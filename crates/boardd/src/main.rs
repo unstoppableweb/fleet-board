@@ -890,6 +890,20 @@ async fn run_owned(
     // Set before a signal or parent exit requests shutdown, so a shutdown
     // without it came from the shutdown request (`board daemon stop`).
     let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_stop = board.store().writer_stop();
+    let watched_stop = writer_stop.clone();
+    let writer_board = Arc::downgrade(&board);
+    let writer_signalled = Arc::clone(&signalled);
+    tokio::spawn(async move {
+        lock_stopped(watched_stop).await;
+        if let Some(board) = writer_board.upgrade() {
+            writer_signalled.store(true, std::sync::atomic::Ordering::Release);
+            board.request_shutdown();
+        }
+        tokio::time::sleep(EXIT_WATCHDOG).await;
+        log_queue::flush(LOG_FLUSH_WAIT);
+        hard_exit(1);
+    });
     let signal_flag = Arc::clone(&signalled);
     let lock_stop = lock.as_ref().map(|lock| lock.stop.clone());
     let signals = tokio::spawn(async move {
@@ -947,6 +961,10 @@ async fn run_owned(
             exit_with_sessions_open();
         }
         return Err(error);
+    }
+    if writer_stop.is_some_and(|stop| *stop.borrow()) {
+        log_queue::flush(LOG_FLUSH_WAIT);
+        hard_exit(1);
     }
     // An error keeps the lock to the end of the process.
     if let Err(error) = result {

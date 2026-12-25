@@ -155,12 +155,14 @@ async fn sqlite_commit_closes_a_writer_with_an_open_transaction() -> TestResult 
             "method": "create_item",
             "params": {"board": "commit-check", "kind": "task", "title": "Task"}
         });
-        let mut keyed = create.clone();
-        keyed["meta"] = json!({"idempotency_key": "write-key"});
+        let mut keyed_create = create.clone();
+        keyed_create["meta"] = json!({"idempotency_key": "write-key"});
         test_support::set_commit_fault(&h.sqlite, CommitFault::OpenTransaction);
         let (release, reached) = test_support::hold_next_batch(&h.sqlite);
-        let (unkeyed, keyed, queued) =
-            tokio::join!(h.tcp_rpc(create.clone()), h.tcp_rpc(keyed), async {
+        let (unkeyed, keyed, queued) = tokio::join!(
+            h.tcp_rpc(create.clone()),
+            h.tcp_rpc(keyed_create.clone()),
+            async {
                 tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(3)))
                     .await??;
                 while test_support::queued_jobs(&h.sqlite) == 0 {
@@ -168,11 +170,18 @@ async fn sqlite_commit_closes_a_writer_with_an_open_transaction() -> TestResult 
                 }
                 release.send(())?;
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-            });
+            }
+        );
         queued?;
         let unkeyed = unkeyed?;
         let keyed = keyed?;
-        let followup = h.tcp_rpc(create).await?;
+        let followup_unkeyed = h.tcp_rpc(create).await?;
+        let followup_keyed = h.tcp_rpc(keyed_create).await?;
+        for reply in [&unkeyed, &keyed, &followup_unkeyed, &followup_keyed] {
+            let reports_restart =
+                reply.1["error"]["message"] == "the board store stopped, the board restarts";
+            assert!(reports_restart, "the write reports a restart");
+        }
         let db = Connection::open(h.temp.path().join("board.db"))?;
         db.busy_timeout(Duration::from_millis(200))?;
         let lock = db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
@@ -192,7 +201,8 @@ async fn sqlite_commit_closes_a_writer_with_an_open_transaction() -> TestResult 
             (
                 error_fields(&unkeyed),
                 error_fields(&keyed),
-                error_fields(&followup),
+                error_fields(&followup_unkeyed),
+                error_fields(&followup_keyed),
                 lock
             ),
             (
@@ -207,6 +217,12 @@ async fn sqlite_commit_closes_a_writer_with_an_open_transaction() -> TestResult 
                     Some("unavailable"),
                     Some("unknown"),
                     Some(true)
+                ),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("unavailable"),
+                    None,
+                    Some(false)
                 ),
                 (
                     StatusCode::SERVICE_UNAVAILABLE,

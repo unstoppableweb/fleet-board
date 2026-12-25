@@ -59,17 +59,24 @@ fn signal_target(child: &Child, info: &DaemonInfo) -> TestResult<String> {
 }
 
 fn start(home: &Path) -> std::io::Result<Child> {
-    Command::new(env!("CARGO_BIN_EXE_boardd"))
+    daemon_command(home).spawn()
+}
+
+fn daemon_command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_boardd"));
+    command
         .arg("--home")
         .arg(home)
         .args(["--http-addr", "127.0.0.1:0"])
         .env("BOARD_HOME", home)
+        .env("BOARD_HTTP_ADDR", "127.0.0.1:0")
+        .env("BOARD_STORE", "sqlite")
         .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    command
 }
 
 async fn call(socket: &Path, value: Option<Value>) -> TestResult<Response<Incoming>> {
@@ -534,6 +541,118 @@ async fn rpc(socket: &Path, value: Value) -> TestResult<Value> {
     Ok(serde_json::from_slice(
         &response.into_body().collect().await?.to_bytes(),
     )?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_stop_exits_and_the_next_start_serves_the_store() -> TestResult {
+    for keyed in [false, true] {
+        let temp = tempfile::Builder::new().prefix("fb-writer-").tempdir()?;
+        let home = temp.path();
+        let mut child = start(home)?;
+        let info = ready(home, &mut child).await?;
+        let registration = rpc(
+            &info.socket,
+            json!({"method":"register_agent","params":{"name":"writer"}}),
+        )
+        .await?;
+        let token = registration["result"]["token"]
+            .as_str()
+            .ok_or("registration token missing")?;
+        assert!(
+            agent_rpc(
+                &info.socket,
+                token,
+                json!({"method":"create_board","params":{"slug":"work"}})
+            )
+            .await?["ok"]
+                == true,
+            "create the board"
+        );
+        rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(8), child.wait())
+                .await??
+                .success()
+        );
+
+        let mut child = daemon_command(home)
+            .env("BOARD_TEST_SQLITE_COMMIT_MODE", "open")
+            .spawn()?;
+        let active = ready(home, &mut child).await?;
+        let mut write = json!({"method":"create_item","params":{"board":"work","kind":"task","title":"Review"}});
+        if keyed {
+            write["meta"] = json!({"idempotency_key":"review-request"});
+        }
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent_rpc(&active.socket, token, write.clone()),
+        )
+        .await??;
+        assert!(
+            reply["error"]["details"]["outcome"] == "unknown",
+            "the write reports an unknown outcome"
+        );
+        let output = tokio::time::timeout(Duration::from_secs(4), child.wait_with_output())
+            .await
+            .map_err(|_| "daemon exit deadline")??;
+        assert_eq!(output.status.code(), Some(1));
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(log.matches("sqlite.writer.stopped").count(), 1);
+        assert_eq!(log.lines().filter(|line| line.contains("ERROR")).count(), 1);
+        let unavailable = reply["error"]["code"] == "unavailable";
+        assert!(unavailable, "the write reports unavailable");
+        let reports_restart =
+            reply["error"]["message"] == "the board store stopped, the board restarts";
+        assert!(reports_restart, "the write reports a restart");
+        assert_eq!(reply["error"]["retryable"].as_bool(), Some(keyed));
+
+        let mut child = start(home)?;
+        let restarted = ready(home, &mut child).await?;
+        assert_eq!(Some(restarted.pid), child.id());
+        let same_store = restarted.store_id == info.store_id;
+        assert!(same_store, "the next start serves the same store");
+        let list = json!({"method":"list_items","params":{"board":"work","kind":"task"}});
+        let result = agent_rpc(&restarted.socket, token, list.clone()).await?;
+        let count = result["result"]["items"]
+            .as_array()
+            .ok_or("item list missing")?
+            .len();
+        assert_eq!(count, 0);
+        if keyed {
+            for _ in 0..2 {
+                let response = agent_rpc(&restarted.socket, token, write.clone()).await?;
+                assert_eq!(response["ok"].as_bool(), Some(true));
+            }
+            let result = agent_rpc(&restarted.socket, token, list).await?;
+            let count = result["result"]["items"]
+                .as_array()
+                .ok_or("item list missing")?
+                .len();
+            assert_eq!(count, 1);
+        }
+        rpc(&restarted.socket, json!({"method":"shutdown","params":{}})).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(8), child.wait())
+                .await??
+                .success()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unopened_store_exits_at_start() -> TestResult {
+    let temp = tempfile::Builder::new().prefix("fb-open-").tempdir()?;
+    tokio::fs::create_dir(temp.path().join("board.db")).await?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(8),
+        start(temp.path())?.wait_with_output(),
+    )
+    .await??;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!temp.path().join("run/daemon.json").exists());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("sqlite.writer.stopped"));
+    Ok(())
 }
 
 /// Where a relay of the probe test stopped, from its three marker files.

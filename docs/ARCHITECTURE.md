@@ -4373,6 +4373,8 @@ One database file `$BOARD_HOME/board.db`.
   `ROLLBACK` leaves the transaction open, or if `COMMIT` reports
   `SQLITE_IOERR` or `SQLITE_FULL`. If the transaction stays open, the writer
   exits and closes the connection. No more jobs run on that connection.
+  The store signals boardd through `Store`. boardd drains briefly and exits
+  with code 1. Affected writes are retryable only with an idempotency key.
   Other commit failures with a confirmed rollback are retryable
   `unavailable`. For an unknown outcome, the writer requests replay on both
   feeds before it replies. Subscribers read from their last cursors to get

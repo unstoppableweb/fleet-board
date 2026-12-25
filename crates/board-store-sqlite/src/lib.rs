@@ -641,6 +641,7 @@ pub struct SqliteStore {
     admin_grants_only: Arc<AtomicBool>,
     sender: Option<mpsc::Sender<Job>>,
     writer: Option<thread::JoinHandle<()>>,
+    writer_stop: tokio::sync::watch::Receiver<bool>,
     feed: broadcast::Sender<FeedMessage<Event>>,
     inbox_feed: broadcast::Sender<FeedMessage<board_core::InboxEvent>>,
     readers: Arc<Mutex<Vec<Connection>>>,
@@ -768,10 +769,11 @@ impl SqliteStore {
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (sender, receiver) = mpsc::channel(1024);
+        let (stop_writer, writer_stop) = tokio::sync::watch::channel(false);
         let inbox_publisher = inbox_feed.clone();
         let publisher = feed.clone();
         #[cfg(feature = "test-support")]
-        let writer_probe = CommitProbeSlot::default();
+        let writer_probe = test_support::startup_commit_probe();
         #[cfg(not(feature = "test-support"))]
         let writer_probe = CommitProbeSlot;
         #[cfg(feature = "test-support")]
@@ -818,6 +820,7 @@ impl SqliteStore {
                     &writer_grants,
                     writer_truncate,
                     writer_compaction,
+                    &stop_writer,
                 );
             })
             .map_err(|e| StoreError::Unavailable(e.to_string()))?;
@@ -826,6 +829,7 @@ impl SqliteStore {
             path: path.to_owned(),
             sender: Some(sender),
             writer: Some(writer),
+            writer_stop,
             feed,
             inbox_feed,
             admin_grants_only,
@@ -1223,6 +1227,7 @@ fn writer_loop(
     admin_grants_only: &AtomicBool,
     mut truncate: WalTruncate,
     mut compaction: Compaction,
+    stopped: &tokio::sync::watch::Sender<bool>,
 ) {
     let mut last_pruned = None;
     // A job that must run alone and arrived while a batch was collecting:
@@ -1459,11 +1464,21 @@ fn writer_loop(
             }
         }
         #[cfg(feature = "test-support")]
-        let fault = commit_probe
-            .6
-            .lock()
-            .ok()
-            .and_then(|mut fault| fault.take());
+        let fault = commit_probe.6.lock().ok().and_then(|mut fault| {
+            if matches!(*fault, Some(test_support::CommitFault::OpenItemTransaction))
+                && !replies.iter().any(|(_, result)| {
+                    result.as_ref().is_ok_and(|outcome| {
+                        outcome
+                            .events
+                            .iter()
+                            .any(|event| matches!(event.body, EventBody::ItemCreated { .. }))
+                    })
+                })
+            {
+                return None;
+            }
+            fault.take()
+        });
         #[cfg(feature = "test-support")]
         let injected = fault.map(|fault| fault.commit(conn));
         #[cfg(not(feature = "test-support"))]
@@ -1579,14 +1594,17 @@ fn writer_loop(
                 } else {
                     StoreError::Unavailable(error.to_string())
                 };
-                for (reply, _) in replies {
-                    let _ = reply.send(Err(error.clone()));
-                }
                 if transaction_open {
                     tracing::error!(
                         action = "Restart the daemon to resume writes",
                         "sqlite.writer.stopped"
                     );
+                    stopped.send_replace(true);
+                }
+                for (reply, _) in replies {
+                    let _ = reply.send(Err(error.clone()));
+                }
+                if transaction_open {
                     // Exit the writer and drop its connection before any more work.
                     break;
                 }
@@ -2202,6 +2220,7 @@ pub mod test_support {
     #[derive(Clone, Copy, Debug)]
     pub enum CommitFault {
         OpenTransaction,
+        OpenItemTransaction,
         IoAfterCommit,
         Full,
     }
@@ -2212,7 +2231,7 @@ pub mod test_support {
             use rusqlite::hooks::TransactionOperation;
 
             let code = match self {
-                Self::OpenTransaction => {
+                Self::OpenTransaction | Self::OpenItemTransaction => {
                     conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
                         AuthAction::Transaction {
                             operation: TransactionOperation::Rollback,
@@ -2235,6 +2254,17 @@ pub mod test_support {
         if let Ok(mut slot) = store.commit_probe.6.lock() {
             *slot = Some(fault);
         }
+    }
+
+    pub(super) fn startup_commit_probe() -> crate::CommitProbeSlot {
+        let probe = crate::CommitProbeSlot::default();
+        if std::env::var_os("BOARD_TEST_SQLITE_COMMIT_MODE").as_deref()
+            == Some(std::ffi::OsStr::new("open"))
+            && let Ok(mut slot) = probe.6.lock()
+        {
+            *slot = Some(CommitFault::OpenItemTransaction);
+        }
+        probe
     }
 
     pub fn hold_next_batch(store: &crate::SqliteStore) -> crate::RevokingCommitHold {

@@ -1241,6 +1241,11 @@ pub struct HostedActivityRequest {
 /// its state change and corresponding events atomically.
 #[async_trait]
 pub trait Store: Send + Sync + std::fmt::Debug + 'static {
+    /// Signals a permanent writer stop. True means writes have stopped.
+    fn writer_stop(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        None
+    }
+
     /// The wire methods and manifest features this store never serves. The
     /// default is no gaps.
     fn gaps(&self) -> StoreGaps {

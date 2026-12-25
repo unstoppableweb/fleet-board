@@ -646,6 +646,8 @@ impl AttachmentService {
                         }
                         error => map_store_error(error),
                     });
+                    let result = result
+                        .map_err(|error| crate::board::write_error(store.as_ref(), &ctx, error));
                     (result, note)
                 }
             };
