@@ -1538,6 +1538,29 @@ impl Board {
         .map_err(|_| ApiError::internal("credential operation interrupted"))?
     }
 
+    /// Runs an `update_agent` channel change on a detached task, keeping the
+    /// agent's delivery stop guard held until the store write returns.
+    async fn update_agent_with_delivery_stop(
+        &self,
+        ctx: &WriteCtx,
+        agent: AgentId,
+        patch: AgentPatch,
+    ) -> Result<Written<Agent>, ApiError> {
+        let board = self.clone();
+        let ctx = ctx.clone();
+        let scope = board_store::write_scope::capture();
+        let delivery_stop = self.disables.begin(agent);
+        // Keep the delivery stop guard attached until the store call returns,
+        // even when the caller drops this reply future.
+        tokio::spawn(board_store::write_scope::resume(scope, async move {
+            let written = board.store.update_agent(&ctx, agent, patch).await;
+            drop(delivery_stop);
+            written.map_err(map_store_error)
+        }))
+        .await
+        .map_err(|_| ApiError::internal("agent update interrupted"))?
+    }
+
     pub(crate) async fn expire_due_agents(&self, limit: u32) -> Result<Vec<AgentId>, ApiError> {
         #[cfg(feature = "test-support")]
         let now = Timestamp(
@@ -2961,21 +2984,23 @@ impl Board {
                     refuse_scrubbed_env(channels)?;
                 }
                 let agent = self.target_agent(p.agent.as_ref(), &ctx.actor).await?;
-                let written = self
-                    .store
-                    .update_agent(
-                        ctx,
-                        agent.id,
-                        AgentPatch {
-                            display_name: p.display_name,
-                            harness: p.harness,
-                            harness_ref: p.harness_ref,
-                            delivery_channels: p.delivery_channels,
-                            delivery_prefs: p.delivery_prefs,
-                        },
-                    )
-                    .await
-                    .map_err(map_store_error)?;
+                let stop_delivery = p.delivery_channels.is_some();
+                let patch = AgentPatch {
+                    display_name: p.display_name,
+                    harness: p.harness,
+                    harness_ref: p.harness_ref,
+                    delivery_channels: p.delivery_channels,
+                    delivery_prefs: p.delivery_prefs,
+                };
+                let written = if stop_delivery {
+                    self.update_agent_with_delivery_stop(ctx, agent.id, patch)
+                        .await?
+                } else {
+                    self.store
+                        .update_agent(ctx, agent.id, patch)
+                        .await
+                        .map_err(map_store_error)?
+                };
                 self.presence.update_agent(&written.value, Timestamp::now());
                 value(&rpc::AgentWritten {
                     agent: written.value,
