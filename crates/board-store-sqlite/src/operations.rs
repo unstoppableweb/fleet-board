@@ -3636,6 +3636,10 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    fn writer_stop(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        Some(self.writer_stop.clone())
+    }
+
     fn supports_activity_filters(&self) -> bool {
         true
     }

@@ -31,6 +31,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+board-store-sqlite = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 tempfile.workspace = true
 hyper.workspace = true

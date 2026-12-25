@@ -144,7 +144,8 @@ impl Board {
                 ApiError::write_outcome_unknown(context.idempotency.is_some())
             }
             error => map_store_error(error),
-        })?;
+        })
+        .map_err(|error| crate::board::write_error(store.as_ref(), &context, error))?;
         if !written.replayed {
             auth.check_session_mismatch(method, context.stored_client_session());
         }

@@ -1073,6 +1073,7 @@ pub async fn heartbeat_steal_race_contract(store: Arc<dyn Store>) -> CaseResult 
 /// emits and on its comment, in the same transaction, and every read returns
 /// it; a write without one (an internal write, an older client) records none.
 pub async fn write_surface_contract(store: Arc<dyn Store>) -> CaseResult {
+    let writer_stop = store.writer_stop();
     let creator = context(store.as_ref(), 1).await?;
     let board = make_board(&store, "write-surface", 1).await?;
     let item = make_item(&store, board.board.id, None, "Surfaced", 2)
@@ -1094,6 +1095,7 @@ pub async fn write_surface_contract(store: Arc<dyn Store>) -> CaseResult {
         )
         .await?;
     assert_ne!(updated.events.len(), 0);
+    assert!(!writer_stop.is_some_and(|stop| *stop.borrow()));
     assert!(
         updated
             .events
