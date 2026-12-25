@@ -470,7 +470,7 @@ async fn hosted_unknown_write_during_rotation(
     let expected = if confirmed {
         StatusCode::OK
     } else {
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::SERVICE_UNAVAILABLE
     };
     assert_eq!(rotated?.0, expected);
     h.finish().await?;

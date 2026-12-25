@@ -203,12 +203,13 @@ Two growth guards follow:
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
   The cap uses the measured total with the board picker (384,811 B), plus
-  100 B of room. Main measured 380,082 B total and 166,775 B for task content
-  after adding the access-end signal. The shared right column measured
-  379,945 B. Before it, main measured 376,698 B with board identity and used a
-  cap of 376,798 B. Before board identity, main measured 371,832 B. Earlier
-  caps used 371,867 B with multiple waits and 370,395 B with deferred drag
-  and the move-message dialog, with 100 B of room in each.
+  100 B of room. Main later measured 380,460 B total and 167,053 B for task
+  content with hosted inbox recovery. The earlier access-end signal build
+  measured 380,082 B total and 166,775 B for task content. The shared right
+  column measured 379,945 B. The board identity build measured 376,698 B and
+  used a cap of 376,798 B. Before board identity, main measured 371,832 B.
+  Earlier caps used 371,867 B with multiple waits and 370,395 B with deferred
+  drag and the move-message dialog, with 100 B of room in each.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
@@ -3381,11 +3382,18 @@ whose manifest lacks the `inbox` feature gets no inbox button.
 - **Reset**: an inbox stream reset invokes the access-end path in hosted
   mode. In local mode the inbox re-lists and
   restarts from the new list's cursor. Replaying events after a reconnect
-  does not itself reload the page. An overflow digest keeps the page open.
+  does not itself reload the page. A hosted overflow digest reads the inbox
+  again. The tab checks its board list before it uses the new cursor.
+  In hosted mode, an inbox stream reset or a manual reload discards a comment
+  or reply draft that is not posted.
 - **Board access**: the server refuses board reads and writes after a hosted
-  grant ends. For daemons that list `board_access_ended`, the tab reads its
-  inbox cursor before it mounts scoped views. The page says “Connecting…”
-  during this read and any retries. Every hosted access-end path clears the
+  grant ends. For daemons that list `board_access_ended`, the tab opens
+  scoped views when the first inbox read succeeds, fails, or reaches five
+  seconds. The inbox shows an error and Retry on failure or timeout.
+  The first cursor prompts a board list check if an error or timeout
+  opened the scoped views.
+  If a check omits a board the tab displayed, the tab uses the access-end
+  path. Every hosted access-end path clears the
   page and shows the notice. For an automatic reload, the tab records its
   reload time and a pending notice in session storage. The next session
   check consumes the flag and displays the notice.

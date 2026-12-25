@@ -2845,8 +2845,12 @@ activity and is never reused:
   share a one-minute guard on automatic reloads. An automatic reload
   records a pending notice for the next session check. If the manifest lists
   this event, the tab waits
-  a random delay of up to three seconds before an automatic reload. It reads
-  its private cursor before it opens scoped views.
+  a random delay of up to three seconds before an automatic reload. The tab
+  opens scoped views when its first inbox read succeeds, fails, or reaches
+  five seconds. A new inbox snapshot prompts a board list check. The first
+  cursor prompts that check when an error or timeout opened the views.
+  If the list omits a board the tab displayed, the tab uses the same
+  access-end path.
 
 Each agent reads only its own rows: `GET /api/v1/inbox/events` (SSE,
 authenticated as that agent; subscribe-before-replay exactly like the board
@@ -6866,12 +6870,13 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
   The cap uses the measured total with the board picker (384,811 B), plus
-  100 B of room. Main measured 380,082 B total and 166,775 B for task content
-  after adding the access-end signal. The shared right column measured
-  379,945 B. Before it, main measured 376,698 B with board identity and used a
-  cap of 376,798 B. Before board identity, main measured 371,832 B. Earlier
-  caps used 371,867 B with multiple waits and 370,395 B with deferred drag
-  and the move-message dialog, with 100 B of room in each.
+  100 B of room. Main later measured 380,460 B total and 167,053 B for task
+  content with hosted inbox recovery. The earlier access-end signal build
+  measured 380,082 B total and 166,775 B for task content. The shared right
+  column measured 379,945 B. The board identity build measured 376,698 B and
+  used a cap of 376,798 B. Before board identity, main measured 371,832 B.
+  Earlier caps used 371,867 B with multiple waits and 370,395 B with deferred
+  drag and the move-message dialog, with 100 B of room in each.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
@@ -7963,6 +7968,10 @@ default is a later step.
     retryable `unavailable` above). An executed write needs no second check: it
     verified the credential inside its own transaction (and a self-rotation's
     answer must carry the new token). Over TCP, every API call needs an agent token.
+  - The daemon reports an unknown outcome if the revocation read fails after
+    a token rotation commits. Rotation rejects idempotency keys, so the error
+    has `retryable: false`. The hosted release check gives priority to a
+    confirmed revocation or expiry.
   The CLI keeps each token in `$BOARD_HOME/agents/<name>.token` (0600).
 - **What this protects.** It is identity between cooperating local agents,
   not a sandbox: any process running as the same OS user can read the token

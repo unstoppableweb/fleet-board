@@ -1522,7 +1522,13 @@ impl Board {
                     .presence
                     .update_agent(&written.value, Timestamp::now());
             }
-            board.revoke_stale(agent).await?;
+            board.revoke_stale(agent).await.map_err(|error| {
+                if disabling || error.code == board_protocol::ErrorCode::Unauthorized {
+                    error
+                } else {
+                    ApiError::write_outcome_unknown(false)
+                }
+            })?;
             pending.known = true;
             drop(pending);
             guard.signalled();
