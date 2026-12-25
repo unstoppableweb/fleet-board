@@ -1,15 +1,17 @@
 import { batch, createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
 import { ApiClient, forgetToken, keepTokenIf, storedToken, stripToken, type LinkToken } from "./api/client";
+import { setHostedRpc, showAccessEndAfterHello } from "./accessEnd";
 import { ADMIN_REQUIRED, type Agent } from "./api/types";
 import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
-import { hasFavoritesView } from "./features";
+import { allowsBoardSelfJoin, hasFavoritesView } from "./features";
 import { parseListedRoute, parseRoute, routeKey, type BoardRoute, type ListedView } from "./route";
 import { loadBoardsOnFailure, Shell } from "./views/Navigation";
 import { BoardView } from "./views/BoardView";
 import { createInbox } from "./views/Inbox";
 import { createPresence } from "./views/Presence";
 import { createWaiting } from "./views/Waiting";
+import { createToast } from "./views/Topbar";
 import { lazyPanel } from "./views/lazy";
 import { arrivedAt, guardMark, historyIndex, indexedState, navigateAnyway, navigationBlocked, setLeavePrompt, setRelocator, traverseAnyway, unsavedOnUnload, unsavedPlaces, type Leave } from "./navGuard";
 import { pushAddress, replaceAddress } from "./egress";
@@ -60,6 +62,7 @@ function route(hash: string, boardId?: string): {
 }
 
 export function Unauthorized(): JSX.Element {
+  showAccessEndAfterHello(false);
   return (
     <div class="app">
       <main class="gate" data-testid="unauthorized">
@@ -74,8 +77,6 @@ export function Unauthorized(): JSX.Element {
     </div>
   );
 }
-
-const TOAST_MS = 5000;
 
 /**
  * A `#token=` link waiting for the viewer's choice: its
@@ -173,12 +174,10 @@ export function App(): JSX.Element {
   // The board settings page shares the task view's key: opening it keeps the view mounted.
   const settings = createMemo(() => current().settings);
   const unifiedItem = createMemo(() => current().unifiedItem, null, { equals: sameItem });
-  /** The 403 toast's text, null when hidden. */
-  const [forbidden, setForbidden] = createSignal<string | null>(null);
+  const { notify, dispose: disposeToast, view: toast } = createToast("alert", true, "forbidden");
+  onCleanup(disposeToast);
   /** Where the viewer asked to go while drafts were unsaved: the unsaved-changes question is open. */
   const [leaving, setLeaving] = createSignal<Leave | null>(null);
-  let forbiddenTimer: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(forbiddenTimer));
 
   let stopRestoring = (): void => undefined;
   onCleanup(() => stopRestoring());
@@ -190,9 +189,7 @@ export function App(): JSX.Element {
       // A 403 leaves the session intact: the agent is known, only this action is refused.
       created.onForbidden = (reason) => {
         if (sessions.client !== created) return;
-        setForbidden(reason === ADMIN_REQUIRED ? "Only board admins can do that on this board." : "Not allowed: this agent may not do that.");
-        clearTimeout(forbiddenTimer);
-        forbiddenTimer = setTimeout(() => setForbidden(null), TOAST_MS);
+        notify(reason === ADMIN_REQUIRED ? "Only board admins can do that on this board." : "Not allowed: this agent may not do that.");
       };
       // A stream (re)connecting means the daemon is back: ask hello again if it never answered.
       created.onStreamConnected = () => {
@@ -201,6 +198,7 @@ export function App(): JSX.Element {
       return created;
     },
     (next, state) => {
+      setHostedRpc(next && !allowsBoardSelfJoin(next.manifest?.features) && next.rpc);
       // Every session, from any source (a link, the stored token, a reload),
       // signs in as a human agent or not at all (`board web` issues human
       // links only; an older build stored any agent's token): once its hello
@@ -249,6 +247,7 @@ export function App(): JSX.Element {
         // another tab stored meanwhile is never overwritten.
         keepTokenIf(vettingFrom, next.token);
       }
+      if (showAccessEndAfterHello(next !== null)) return;
       // A heal remounts the same client's views: keep where the viewer had scrolled.
       const healing = state === "ready" && next !== null && mounted()?.client === next;
       const scrolled = healing ? captureScroll(document.documentElement) : [];
@@ -421,6 +420,7 @@ export function App(): JSX.Element {
   onCleanup(() => {
     window.removeEventListener("focus", onFocus);
     sessions.dispose();
+    setHostedRpc();
   });
 
   /**
@@ -691,6 +691,7 @@ export function App(): JSX.Element {
           const picker = () => BoardPicker(shared);
           return (
             <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()}
+              notify={(text) => { if (sessions.client === c) notify(text); }}
               listedItem={!!unifiedItem() && canList(current().view)} isCurrent={isCurrent} onUnauthorized={unauthorized}>
               <Show when={current().board ?? current().view} keyed fallback={picker()}>
                 {(view) => {
@@ -754,11 +755,7 @@ export function App(): JSX.Element {
         </div>
       )}
     </Show>
-    <Show when={forbidden()}>
-      <div class="toast" role="alert" data-testid="forbidden">
-        {forbidden()}
-      </div>
-    </Show>
+    {toast()}
     </>
   );
 }

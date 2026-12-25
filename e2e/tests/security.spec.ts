@@ -3,7 +3,7 @@ import { expectQuiet, flagsArrived, installBackstop, quietRoutes, test, expect }
 import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { createServer, request as forward, type Server } from "node:http";
-import { pickItemAction, authorize, boardUrl, createBoard, createProjectItem, createTask, frames, gate2Form, gateForm, gateTitle, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
+import { pickItemAction, authorize, boardUrl, createBoard, createProjectItem, createTask, frames, gate2Form, gateForm, gateTitle, holdBoardStream, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
 import { Shown } from "../inject";
 import { PROTOCOL, adminRpc, registerAgent } from "../rpc";
 
@@ -61,6 +61,98 @@ test("serves security and cache headers and loads without CSP violations", async
   await openBoard(page, state, board);
   expect(cspMessages).toEqual([]);
   expect(pageErrors).toEqual([]);
+});
+
+test("board appearance uses only local drawings and validated hex colors", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "appearance-validation");
+  let appearance: { icon?: string; color?: string } = {};
+  await page.route("**/api/v1/rpc", async (route) => {
+    const method = route.request().postDataJSON()?.method;
+    if (method !== "get_board_view" && method !== "list_boards") return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    if (method === "list_boards") {
+      json.result.items = json.result.items.filter((entry: { slug: string }) => entry.slug === board);
+      Object.assign(json.result.items[0], appearance);
+    } else Object.assign(json.result.board, appearance);
+    await route.fulfill({ response, json });
+  });
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (/entityDrawings|appearance-probe/.test(request.url())) requests.push(request.url());
+  });
+  await openBoard(page, state, board);
+  const glyph = page.locator("h1 .entity-icon");
+  const navGlyph = page.locator(`[data-testid="nav-board"][data-slug="${board}"] .entity-icon`);
+  const path = glyph.locator("path");
+  await expect(path).toBeAttached();
+  const fallback = await path.getAttribute("d");
+  const preset = await glyph.getAttribute("style");
+  for (const invalid of [
+    { icon: "constructor", color: "url(/appearance-probe)" },
+    { icon: '<path d="appearance-probe"/>', color: "#12345600" },
+    { icon: "future-icon", color: "#fff; fill: url(/appearance-probe)" },
+  ]) {
+    appearance = invalid;
+    await page.reload();
+    await expect(path).toHaveAttribute("d", fallback!);
+    await expect(glyph).toHaveAttribute("style", preset!);
+    await expect(glyph.locator("*")).toHaveCount(1);
+    await expect(navGlyph.locator("path")).toHaveAttribute("d", fallback!);
+    await expect(navGlyph).toHaveAttribute("style", preset!);
+  }
+  expect(requests).toEqual([]);
+});
+
+test("confirmed board access loss reloads and removes the board identity", async ({ page }) => {
+  const state = readState();
+  const name = "Board before access ends";
+  const board = await createBoard(state, "appearance-access", { name });
+  const viewer = await newAgent(state, "appearance-reader", "human");
+  await joinBoard(state, board, viewer);
+  const { item } = await createTask(state, board, "Item before access ends");
+  await rpc(state, "update_board", { board, icon: "rocket", color: "#12ab34" });
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await openBoard(page, state, board, viewer);
+  const glyph = page.locator("h1 .entity-icon");
+  const rowGlyph = page.locator(`[data-testid="nav-board"][data-slug="${board}"] .entity-icon`);
+  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+  await expect(glyph).toHaveAttribute("style", /#12ab34/);
+  await expect(glyph.locator("path")).toHaveCount(4);
+  await expect(rowGlyph).toHaveAttribute("style", /#12ab34/);
+  await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
+  await page.locator(`article.card[data-ref="${board}#${item.number}"]`).click();
+  await page.getByTestId("item-panel").getByTestId("labels-edit").click();
+  await expect(page.getByTestId("labels-menu")).toBeVisible();
+
+  const reload = page.waitForRequest((request) => request.isNavigationRequest() &&
+    request.frame() === page.mainFrame());
+  await rpc(state, "remove_member", { board, agent: viewer.agent.id });
+  await reload;
+  await expect(page.getByRole("alert")).toHaveText("A board is no longer available to you. Reload the page to continue.");
+  expect(await page.evaluate(() => performance.getEntriesByType("navigation")
+    .map((entry) => (entry as PerformanceNavigationTiming).type))).toEqual(["reload"]);
+  await expect(page.getByText(name, { exact: true })).toHaveCount(0);
+  await expect(page.getByTestId("labels-menu")).toHaveCount(0);
+  await expect(page.locator(".entity-icon")).toHaveCount(0);
+  await expect(page.locator('[style*="#12ab34"]')).toHaveCount(0);
+});
+
+test("boardd serves the drawing license notices", async ({ request }) => {
+  const { httpUrl } = readState();
+  const notice = await request.get(`${httpUrl}/LICENSE-LUCIDE.txt`);
+  expect(notice.ok()).toBe(true);
+  expect(notice.headers()["content-type"]).toContain("text/plain");
+  const text = await notice.text();
+  expect(text).toContain("Lucide Static 0.468.0");
+  expect(text).toContain("ISC License");
+  expect(text).toContain("The MIT License (MIT)");
 });
 
 // An access link to this daemon (its origin, or a host
@@ -1983,7 +2075,7 @@ test("the task page copies a clean link after a token link, and a hostile title 
 // The property pickers show names, titles and the typed filter that
 // agents and the user wrote: an access link or a board-format token in any of
 // them is redacted in the menu's text and in its markup (`data-*` included).
-test("the property pickers show no token: label, group, agent and item names, the typed filter and the creation row", async ({ page }) => {
+test("the property pickers show no token in label, group, agent and item names or the filter", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "token-pickers");
   const link = `${state.httpUrl}/#token=${SECRET}`;
@@ -2025,13 +2117,12 @@ test("the property pickers show no token: label, group, agent and item names, th
   expect(await inMenus(), "labels menu and group submenu").toEqual(clean);
   await page.keyboard.press("Escape");
   await expect(page.locator('[role="menu"]')).toHaveCount(1);
-  // The typed filter and the creation row it offers.
-  await page.keyboard.type(`new ${link}`);
-  await expect(labels.getByRole("menuitem", { name: /^Create/ })).toBeVisible();
   const filter = labels.getByRole("searchbox");
-  expect((await filter.inputValue()).includes("token=…"), "the filter shows the typed text redacted").toBe(true);
+  await filter.fill(`new ${link}`);
+  await expect(labels.getByRole("menuitem", { name: /^Create/ })).toHaveCount(0);
+  expect((await filter.inputValue()).includes(SECRET), "the filter's value").toBe(false);
   expect(await filter.evaluate((el, secret) => el.outerHTML.includes(secret), SECRET), "the filter's markup").toBe(false);
-  expect(await inMenus(), "typed filter and creation row").toEqual(clean);
+  expect(await inMenus(), "typed filter").toEqual(clean);
   for (let i = 0; i < 3 && (await page.locator('[role="menu"]').count()) > 0; i += 1) await page.keyboard.press("Escape");
   await expect(page.locator('[role="menu"]')).toHaveCount(0);
 
@@ -2055,6 +2146,111 @@ test("the property pickers show no token: label, group, agent and item names, th
   await page.keyboard.type("Plan");
   await expect(projects.getByTestId("project-option")).toHaveCount(1);
   expect(await inMenus(), "project menu").toEqual(clean);
+});
+
+test("property search sends a normalized query", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "property-query");
+  const { item } = await createTask(state, board, "Find a project");
+  const { item: project } = await createProjectItem(state, board, "Plan");
+  const sample = ["bat", seededBody(0x893a)].join("_");
+  const queries: boolean[] = [];
+  const edited: boolean[] = [];
+  await page.route("**/api/v1/rpc", (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method !== "find_items" || params.kind !== "project" || !params.title) return route.fallback();
+    if (params.title.startsWith("Plan ")) queries.push(params.title.includes("token=…") && !params.title.includes(SECRET));
+    else if (params.title.endsWith("z")) edited.push(!params.title.includes(sample));
+    return route.fulfill({ json: { ok: true, result: { items: [project] } } });
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  await page.getByTestId("project-edit").click();
+  const field = page.getByTestId("project-menu").getByRole("searchbox");
+  await field.evaluate((node: HTMLInputElement, text) => {
+    node.focus();
+    node.setRangeText(text);
+    node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
+  }, `Plan ${state.httpUrl}/#token=${SECRET}`);
+  await expect.poll(() => queries).toEqual([true]);
+  await field.evaluate((node: HTMLInputElement, text) => {
+    node.focus();
+    node.select();
+    node.setRangeText(text);
+    node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
+  }, `${sample} `);
+  expect((await field.inputValue()).includes("…")).toBe(true);
+  const option = page.getByTestId("project-option");
+  await field.press("ArrowDown");
+  await expect(option).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("z");
+  await expect.poll(() => edited).toEqual([true]);
+});
+
+test("label creation rejects pasted input that fails the query check", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "label-query-check");
+  const { item } = await createTask(state, board, "Check label input");
+  const input = ["bat", seededBody(0x32c1)].join("_");
+  let writes = 0;
+  await page.route("**/api/v1/rpc", async (route) => {
+    const request = route.request().postDataJSON();
+    if (request?.method === "create_label" || (request?.method === "update_item" && request.params?.create_missing)) {
+      writes += 1;
+      return route.abort();
+    }
+    return route.fallback();
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  await page.getByTestId("labels-edit").click();
+  const menu = page.getByTestId("labels-menu");
+  const search = menu.getByRole("searchbox");
+  await search.evaluate((node: HTMLInputElement, text) => {
+    node.focus();
+    node.setRangeText(text);
+    node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
+  }, input);
+  await expect(menu.getByRole("menuitem", { name: /^Create/ })).toHaveCount(0);
+  await search.press("Enter");
+  await frames(page);
+  expect(writes).toBe(0);
+  const catalog = (await rpc(state, "list_labels", { board, limit: 500 })).items as { name: string }[];
+  expect(catalog.length).toBe(0);
+});
+
+test("item copy feedback follows the panel's access state", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const state = readState();
+  const board = await createBoard(state, "copy-access");
+  const { item } = await createTask(state, board, "Draft release notes");
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  const gap = await holdBoardStream(page);
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  const panel = page.getByTestId("item-panel");
+  const toast = panel.getByTestId("toast");
+  await expect(panel.getByTestId("item-title")).toHaveText(item.title);
+  await pickItemAction(page, "page-copy-branch");
+  await expect(toast).toContainText("Copied branch");
+  let denied = true;
+  await page.route("**/api/v1/rpc", (route) => denied && route.request().postDataJSON()?.method === "get_item"
+    ? route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Item unavailable", retryable: false } } })
+    : route.fallback());
+  gap.end();
+  await expect(panel.getByTestId("item-missing")).toContainText("This item is unavailable");
+  await expect(toast).toHaveCount(0, { timeout: 1_000 });
+  denied = false;
+  await panel.getByTestId("item-retry").click();
+  await expect(panel.getByTestId("item-title")).toHaveText(item.title);
+  await expect(toast).toHaveCount(0);
 });
 
 // PR #106 gate: every surface the gate named, visited with board-format fakes: board names (the
@@ -2925,11 +3121,16 @@ test("unified board names and list row links redact token-shaped text", async ({
 
     await page.getByTestId("board-filter-toggle").click();
     const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+    // Type the slug so the menu filters the inventory before it caps the rows.
+    await menu.focus();
+    await page.keyboard.type(slug);
     const board = menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`);
     const redacted = `Unified ${prefix}…`;
     await expect.poll(async () => (await board.locator(".ui-menu-label").textContent()) === redacted).toBe(true);
     await expect.poll(async () => (await board.getAttribute("title")) === `${redacted} (${slug})`).toBe(true);
     await board.click();
+    // The first Escape clears the menu filter. The second closes the menu.
+    await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
 
     const piece = body.slice(0, 20);
@@ -3027,11 +3228,16 @@ test("unified list server-mode filter notices redact token-shaped error messages
     const page = await context.newPage();
     await authorize(page, state);
 
-    // Intercept query_items to reply with a 400 error that includes the token-shaped string.
     await page.route("**/api/v1/rpc", async (route) => {
-      const req = route.request();
-      const pd = req.postData() ?? "";
-      if (req.method() === "POST" && pd.includes("query_items")) {
+      const method = route.request().postDataJSON()?.method;
+      // Render only this board so other tests' fixtures cannot reach the backstop.
+      if (method === "list_boards") {
+        const response = await route.fetch();
+        const json = await response.json();
+        json.result.items = json.result.items.filter((board: { slug: string }) => board.slug === slug);
+        return route.fulfill({ response, json });
+      }
+      if (method === "query_items") {
         await route.fulfill({
           status: 400,
           contentType: "application/json",

@@ -175,6 +175,7 @@ impl Client {
                 ClientError::Io(_) | ClientError::Protocol(_) if write => {
                     ClientError::ResponseLost {
                         method,
+                        retryable: true,
                         source: io::Error::other("could not read the wiki write response"),
                     }
                 }
@@ -182,5 +183,6 @@ impl Client {
             })
         })
         .await
+        .map_err(|error| error.with_retryable(!write || self.options.idempotency_key.is_some()))
     }
 }

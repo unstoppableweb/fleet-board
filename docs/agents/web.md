@@ -163,20 +163,24 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 164,837 B**: what a typical task open loads (the first load,
+- **Task content ≤ 166,658 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
-  is measured, never listed: the Playwright case "a typical task open loads
-  at most 164,837 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
+  is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
   and stylesheet through the point when the sections and rail appear
-  and asset requests stop for two frames. It reports content, shell and sum.
+  and asset requests stop for two frames. It runs with a default and a
+  configured board icon and reports content, shell, drawings and sum
+  (`e2e/tests/item-detail.spec.ts`).
   Navigation belongs to the app shell because every view shares it. A task
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
   cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
-  build hash in each name. Count all other files against the 164,837 B
-  content cap (164,737 B measured, plus 100 B of room). This includes
-  the drag code that the board requests on mount.
+  build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
+  cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
+  configured icon to load that chunk and the default icon to skip it.
+  Count all other files against the 166,658 B
+  content cap (166,598 B measured for the shared right column, plus 60 B of room).
+  This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
   stylesheet it imports statically, from Vite's module graph:
@@ -185,22 +189,25 @@ everywhere; it fails above a checked limit:
   `scripts/build-ui.sh` moves the manifest out of `dist/` into
   `dist-manifest/` once checked: it is neither embedded nor served.
 
-The first load, task content and navigation shell have separate limits.
+The first load, task content, navigation shell and drawings have separate limits.
 Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 375,678 B** (about 366.9 KB) covers all JS and CSS in
+  The drawing chunk also keeps its 3,393 B cap and counts in the total.
+- **Total at most 380,045 B** (about 371.1 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total (375,578 B) with the right-column
-  refinements, plus 100 B of room.
-  The previous cap was 371,151 B. The 369,202 B cap used
-  368,528 B plus 574 B for the
+  The shared right column measures 379,945 B, with 100 B of room in the
+  cap. Main measures 376,698 B with board identity and used a cap of
+  376,798 B. Before board identity, main measured 371,832 B.
+  Earlier caps used 371,867 B with multiple waits and 370,395 B with
+  deferred drag and the move-message dialog, with 100 B of room in each.
+  The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
   plus 100 B of room. The cap before it (365,460 B) was main's
@@ -829,6 +836,8 @@ Every board UI response except the fixed report shell carries
   `//` (`http://<listener>//other.example/`) would otherwise write an
   address of another origin, which history refuses (a SecurityError, the
   token left in the address; PR #93 gate).
+  While the hosted access-end notice is active, `main.tsx` calls `stripToken`
+  on `popstate` and `hashchange`. It discards the result.
 - **The questions are a lazy chunk** (`views/prompts.ts`: `TokenSwitch` and
   `UnsavedPrompt`). App starts fetching it as soon as a link is being
   checked or a draft blocks a move, so the question usually shows with the
@@ -1461,18 +1470,18 @@ activity feed (history with values and comments interleaved by time; see
   There is one kind of comment: no kind picker, and a
   `progress` note from an older client renders exactly like a comment (no
   label, no border; history says "commented").
-- Priority (`item-priority`): a select of the levels in
+- Priority (`item-priority`): a menu of the levels in
   Linear's order (No priority, Urgent, High, Medium, Low; a level this
   client does not know shows as "Unknown" until changed) with the level's
   `PriorityIcon`, editable like the owner picker: disabled while a write or
   a reload is pending, refusals worded like the other writes (a non-member
   gets the join prompt). `update_item { priority }` with one idempotency key
   per choice (`DraftKey`: a retry of the same choice replays its answer) and
-  the item's version as `if_version`, sent by the pickers' write queue (a
-  conflict reads the item again; `setPriority` requires the version). The
+  the displayed item's version as `if_version`. A conflict reads the item
+  again before the panel accepts another pick. The
   e2e priority path checks it on the wire. The answer applies
   on its timeline and the live `item_updated` by the card's version rule;
-  after a failure the select shows the item's priority again.
+  after a failure the row shows the item's priority.
 - Pickers: owner (`set_owner`) and subscribers (`add_subscribers`,
   `remove_subscribers`) from `list_agents` (active agents; the owner is not
   offered as a subscriber), and Watch / Unsubscribe for the signed-in human (hidden
@@ -2411,23 +2420,32 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   open board's events that
   change a wait on the agent or touch a listed item (cleared, re-asked,
   renamed, deleted).
-  Who asked comes from the card (`waiting_by`), so nothing else is read.
+  With `wait.multi`, select the viewer's `waits` entry before sorting or
+  reconciling rows. Use its asker, age, preview and question count, not
+  the oldest wait's. With choices, answer in the list. With only a count,
+  the row says “2 questions: open the task” (or project) and links to the
+  item panel. Only the panel loads choices. Keep an old draft read-only.
   A wait on the agent that changes on a board it does not have open
   reaches the view only through that notice (one is sent when someone else
   clears or re-asks it; an answer by the agent's own comment happens in an
   open board, whose event refreshes the view).
-- **Card**: "waiting on @x" (`waiting-chip`) in the meta row; the question
-  only in its tooltip and accessible label; the card's own label names the
-  wait too.
+- **Card**: one `waiting-chip` for the viewer's question or the oldest,
+  with `+N` for other recipients, also in the accessible name. Local
+  filters and board move previews include every recipient.
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
-  kinds): who is waited on, who asked (`waiting_by`), when, the question;
+  kinds): show each open question by ID, who asked whom and when.
   Clear appears only for the asker and recipient
   (`clear_waiting` with the shown wait's id under `wait.identity` and the item
   version at the press; the button belongs to the shown question, so a press
   begun before a replacement clears nothing); "Ask…" (an agent picker
-  without the signed-in human, a question, `set_waiting`). Only the asker
-  can replace the displayed wait with "Ask someone else…". If the question
-  changed, the panel asks for confirmation before replacement. A question
+  without the signed-in human, a question, `set_waiting`). With `wait.multi`,
+  Ask adds a recipient. Confirm rewriting your question for the same
+  recipient. Only Redirect sends `replace`, for your sole question.
+  Check the ID and start time for both: a restored question keeps its ID.
+  Guard both with `if_version`. Show the former recipient and the `replaced_wait` preview; keep its ID in `data-wait`.
+  Show the count while loading choices. Offer Try again only when the latest
+  read for that activation ends without choices. Keep the panel and drafts.
+  Never send `force`. Older daemons keep the single-question flow. A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other
   failures as the panel's notice; the panel's write rules apply. Answering
@@ -2441,7 +2459,8 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   posts a text-only comment through the lazy `store/quickReply.ts`. Use
   the normal comment box to reply with files. Quick reply requires the
   daemon's `comment.if_version` feature and sends the exact version of
-  the item read that verified the draft's wait. If the panel already
+  the item read that verified the draft's wait, plus that question's ID
+  in `clear_wait` with `wait.multi`. If the panel already
   holds a newer version, it reads the item again first. A changed question
   or confirmed version conflict keeps the draft and settles its key;
   the panel applies the full item read and returns focus to the editor.
@@ -2472,10 +2491,9 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   another column", **off by default**, stored per viewer in `localStorage`
   (`board.settings`); unavailable storage falls back to off and keeps a
   change for the open view only.
-- **Drop message**: with the setting on, a drop into another column loads
-  and opens a dialog (optional markdown, at most 4 KiB) before the move.
-  Escape and Cancel work while the form loads.
-  If the dialog fails to load, the view shows an error and cancels the drop.
+- **Drop message**: with the setting on, a drop into another column opens
+  a dialog (optional markdown, at most 4 KiB) before the move. The dialog
+  ships in the entry bundle.
   `move_item { message }` keeps it in the status-change event (history,
   notifications). Cancel leaves the card. Reorders within a column never ask (under the
   activity sort they are off, see "Board filters and sort").
@@ -3008,10 +3026,11 @@ follows Linear's in-view filter and `⌘K`:
   prefix, substring, subsequence (3+ letters, not spread out), one typo (4+
   letters; two from 8), each word scored and averaged; it returns the
   matched spans for highlighting. `src/search/cards.ts` applies it to a card.
-- **The address:** the query is `?q=` on the view's hash (`#/b/web?q=login`,
+- **The address:** in local mode, the query is `?q=` on the view's hash (`#/b/web?q=login`,
   `#/unified?q=login`, kept when an item opens or closes), one free-text
   criterion that the filter text can carry later (the free-text
-  chip). `route.ts` strips it before matching a route.
+  chip). `route.ts` strips it before matching a route. Hosted mode keeps
+  the query in page memory.
 - **Quick open:** `⌘K` / `Ctrl+K` (from anywhere in the view, a field too)
   opens the palette (`src/search/Palette.tsx`, a lazy chunk): a modal
   combobox over providers (`src/search/providers.ts`). The board view's are
@@ -3096,14 +3115,13 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
     read again).
   - **Priority**: above.
   - **Owner** (`owner-me` "Assign to me", `owner-none`, `owner-option`): the
-    board's active agents. The menu opens at once with its two quick rows;
-    the agents join when they are read (once per page). From a card, `set_owner` with `if_owner` (the
+    board's active agents. Card menus share a directory read and can
+    refresh it on reopening. The panel uses its current directory. From a card, `set_owner` with `if_owner` (the
     owner as shown): another agent's item is never taken over from a card;
     the refusal says "Someone else owns demo#4 now. Open the task to take it
-    over." The panel's owner select keeps its take-over confirmation, and
-    `A` there opens the menu at the select, writing through the same path.
-    The panel's Priority and Owner selects and `I` pick through the queue
-    too.
+    over." The panel's Owner row and `A` open the same menu.
+    Its take-over confirmation stays open through a refresh. A change of
+    owner or access closes the question and gives the reason.
   - **Labels** (`label-option`, `label-group`): multi-select (the menu stays
     open). A label group is a nested submenu of radio rows: picking another
     label of the group swaps it in (the daemon's exclusive groups). A
@@ -3114,47 +3132,30 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
     (`create_label`), then applied; a name another session took meanwhile is
     read back from `list_labels` and used. A name the board already has in
     another group (or a grouped label named as the group) is refused, never
-    reused: names are unique on a board. An inline creation is one write in
-    the queue from the pick, its catalog writes included. A group shows its
+    reused: names are unique on a board. The same choice runs the catalog
+    writes and applies the label. A group shows its
     labels that apply to the item even when the group label itself applies
     to the other kind.
   - **Project and parent** (`project-option`, `parent-option`,
     `project-none`, `parent-none`): #27's title search (`find_items`
     through `searchItems`), this board first; "No project" / "No parent"
     detaches.
-- **Write order** (`properties/queue.ts`, a race guard): every picker write
-  of an item (a card's menus and keys, the panel's menus and selects) goes
-  through one queue per item, one at a time, in pick order, across menus,
-  surfaces and reopenings.
-  - A pick shows at once (the menu's check), until the item shows a version
-    at or after the write's answer. So a pick back to the value the item
-    shows is still sent while an earlier pick is unseen: it undoes it (the
-    answer can come before the event).
-  - A write is bound to the board the pick was made on. Before it is sent,
-    the queue waits (at most 2 s) until the item shows the previous write,
-    reads the item again when what it shows is older than the queue knows,
-    checks the board, and sends the item's version as `if_version`.
-  - A version conflict reads the item again. On another board, the write is
-    dropped ("demo#4 moved to another board, so the change was not sent").
-    The panel shows it even when the panel that showed it was replaced by
-    the one that follows the task to its new board (an item's notices are
-    kept by item id for 10 s; a closed panel's notice goes with it).
-    A status is never sent again. Another property is sent once more only
-    if it still holds the value the pick was made against (labels are
-    deltas: sent again); else the refusal shows and the other change stays.
-  - Labels, project and parent go over the board's RPC: closing the panel
-    does not cancel them. Status, priority and owner from the panel go
-    through its controller (which applies the answer at once): closing the
-    panel aborts one in flight, and one still queued then fails.
-- **Redaction**: names, titles, the group count, the typed filter and the
-  creation row are shown through `redactText`, in `data-*` attributes too:
-  an access link or a board-format token in them never reaches the page.
-  Raw values stay in memory for matching and writes.
-- **Panel**: Status is a button (`status-edit`, the name in `item-status`);
-  Labels show their chips and a `labels-edit` button ("Add label" when
-  none); a task's Project and Parent rows always show, with `project-edit`
-  and `parent-edit`. Priority and Owner keep their selects (disabled while
-  a write is in flight). Refusals show as the panel's notices.
+- **Writes**: card pickers use the existing per-item queue
+  (`properties/queue.ts`). Task and project panels use one in-flight
+  property write. Their rows disable during a write or refresh and while
+  card choices are pending for the item. An open picker keeps its filter
+  and shows “Saving…” while its choices wait. A refresh updates the
+  current choice and item version before it enables picks again.
+  A pick uses the displayed item version at the time of selection. A
+  refusal shows by the property. The panel applies successful answers
+  before their events arrive.
+- **Input**: menu searches and inline creation share a query check.
+  Search requests use the normalized text. Creation accepts complete
+  valid input. Names, titles and the typed filter are shown through
+  `redactText`, including when used in attributes.
+- **Panel**: the menus edit status, priority, owner, labels, project,
+  parent and estimate. Due and target dates use the date picker.
+  Subscriber actions use the same write state and version precondition.
 - **Shortcuts** (the registry, scope `card`): `S` status, `P` priority, `A`
   owner, `I` assign to me (at once), `L` labels, `Shift P` project. They act
   on the focused card; else on the open item when focus is in its panel;
@@ -3164,8 +3165,7 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
   project does nothing (a project has no project).
 - **Linear**: followed: the keys, the menus' shape, groups as submenus,
   inline creation, "Assign to me". Departures: a card never takes an item
-  over from its owner (the panel asks first); the panel keeps the Priority
-  and Owner selects; parent has no key (Linear's is a command-menu action).
+  over from its owner (the panel asks first); Parent is a More actions item.
 
 ## Unified view
 
@@ -3363,8 +3363,17 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   first). After a burst of events it is confirmed with `inbox_counts`;
   that answer, and `X-Board-Unread` on any RPC response, are dropped when an
   event was applied after their request was sent.
-- **Reset**: a stream `reset`, a 410 or an event from another store re-lists
-  and restreams from the new list's cursor.
+- **Reset**: when the server resets the inbox stream (no replay from the cursor), the hosted page
+  reloads through the same access-end path as a removal notice, with the
+  same one-minute reload limit. In local mode the inbox re-lists and
+  restarts from the new list's cursor. Replaying events after a reconnect
+  does not itself reload the page. An overflow digest keeps the page open.
+- **Board access**: after a hosted grant ends, the server refuses every
+  read and write for that board in all cases. The tab stores its reload time
+  and pending notice in session storage. The session check consumes the
+  pending notice and keeps the reload time. The navigation list reads
+  again on focus, certain view changes, board changes and stream recovery.
+  The hosted unified view also checks every 15 seconds.
 - Opening a message calls `read_messages`; its body (and, for
   `board_joined`/`instructions_changed`, the referenced instructions) is
   shown as plain text. Its `ref` links to the item's detail panel on its

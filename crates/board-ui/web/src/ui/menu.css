@@ -64,6 +64,15 @@
   color: var(--fg-tertiary);
 }
 
+.prop-dot {
+  --dot: var(--fg-quaternary);
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dot);
+}
+
 .ui-menu-count {
   flex: none;
   color: var(--fg-quaternary);
@@ -150,4 +159,8 @@
 .ui-menu-trigger-chevron {
   display: inline-flex;
   color: var(--fg-tertiary);
+}
+
+.ui-menu-notice {
+  min-height: var(--text-xs--line-height);
 }

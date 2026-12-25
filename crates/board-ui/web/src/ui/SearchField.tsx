@@ -27,6 +27,8 @@ export interface SearchFieldProps {
   maxLength?: number;
   testid?: string;
   ref?: (el: HTMLInputElement) => void;
+  normalize?: (value: string) => string;
+  readOnly?: boolean;
 }
 
 export function SearchField(props: SearchFieldProps): JSX.Element {
@@ -56,8 +58,11 @@ export function SearchField(props: SearchFieldProps): JSX.Element {
         aria-keyshortcuts={props.shortcut}
         placeholder={props.placeholder}
         value={props.value}
+        readOnly={props.readOnly}
         onInput={(e) => {
           const field = e.currentTarget;
+          const value = props.normalize?.(field.value);
+          if (value !== undefined && value !== field.value) field.value = value;
           const limit = props.maxLength ?? 256;
           if (field.value.length > limit) {
             field.value = redactText(redactText(field.value).slice(0, limit));
@@ -65,7 +70,7 @@ export function SearchField(props: SearchFieldProps): JSX.Element {
           props.onInput(field.value);
         }}
         onKeyDown={(e) => {
-          if (e.isComposing) return;
+          if (e.isComposing || props.readOnly) return;
           if (e.key === "Escape") {
             // Esc clears first (and stops there, so no panel closes under it); then leaves.
             if (props.value !== "") {
@@ -89,6 +94,7 @@ export function SearchField(props: SearchFieldProps): JSX.Element {
           class="ui-search-clear"
           size="sm"
           label="Clear search"
+          disabled={props.readOnly}
           testid={props.testid ? `${props.testid}-clear` : undefined}
           icon={() => <CloseIcon />}
           onClick={() => {

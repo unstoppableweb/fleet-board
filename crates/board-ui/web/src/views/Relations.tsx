@@ -20,7 +20,7 @@ import type { ItemPickerProps } from "./ItemPicker";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { capped } from "./capped";
-import { addForm, SectionAdd, SectionHeading, SectionRemove, type AddForm } from "./addForm";
+import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
 import { dismissPending, onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
 import { TaskReference } from "./TaskReference";
 
@@ -31,7 +31,6 @@ export interface RelationsProps {
   track: () => void;
   write: Write;
   frozen: () => boolean;
-  adder: AddForm;
   action: ItemActionRequest;
   /** This board's slug and id. */
   slug: () => string;
@@ -80,7 +79,7 @@ function loadPicker(): Promise<PickerModule> {
 export default function RelationsSection(p: RelationsProps): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [relateInput, setRelateInput] = createSignal("");
-  const adder = p.adder;
+  const adder = addForm();
   const [relateError, setRelateError] = createSignal<string | null>(null);
   const duplicate = addForm();
   /** The picker's module once loaded; a form shows only with it. */

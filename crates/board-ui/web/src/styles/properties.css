@@ -1,6 +1,4 @@
-/* The property pickers: the item panel's field buttons and the
-   label dots in the menus. Lazy: linked with the item panel and the
-   pickers' chunk, never in the first load. */
+/* The property rows load with the item panel. */
 
 /* A field's value as a quiet button (Linear's property rows): a wash on
    hover and press, the focus ring on keyboard focus. */
@@ -44,9 +42,12 @@
   outline-offset: 1px;
 }
 
+.prop-btn:disabled,
+.prop-row[data-unset] {
+  color: var(--fg-tertiary);
+}
 .prop-btn:disabled {
   cursor: default;
-  color: var(--fg-tertiary);
   background: none;
 }
 
@@ -56,12 +57,9 @@
   height: 14px;
 }
 
-.prop-row[data-unset] {
-  color: var(--fg-tertiary);
-}
-
 .item-properties {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: start;
 }
 
@@ -84,19 +82,15 @@
   margin-bottom: var(--space-tight);
 }
 
-.due-property {
-  max-width: 100%;
-}
-
 .prop-row .owner-active::before {
   content: "· ";
 }
 
 .project-property {
   display: flex;
+  min-width: 0;
   align-items: center;
 }
-
 .project-open {
   flex: none;
 }
@@ -137,15 +131,4 @@
   --space-dot: 6px;
 
   margin-inline-end: var(--space-dot);
-}
-
-/* A label's color in a menu row (a checked hex color, or the quiet default). */
-.prop-dot {
-  --dot: var(--fg-quaternary);
-
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--dot);
 }

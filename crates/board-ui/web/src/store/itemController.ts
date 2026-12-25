@@ -378,6 +378,8 @@ export class ItemController {
   private depTick = 0;
   /** Re-reads (`repull`) in flight. Load reads hold their events and replay them on the adopted rows. */
   private detailReads = 0;
+  private latestRead = 0;
+  settledWaits?: ItemCard["waits"];
   /** Unlisted items with an event while a read was in flight: id → tick of the latest. */
   private depEvents = new Map<string, number>();
   /** The tick at which `depEvents` was full and an event was not remembered (-1: never). */
@@ -504,6 +506,8 @@ export class ItemController {
     if (this.disposed) return;
     const epoch = ++this.epoch;
     const first = !this.everLoaded;
+    const waits = this.store.card?.waits;
+    const read = this.latestRead;
     // Events wait for the read, then apply on top of it. Events held before
     // this read was sent are covered by it, so the buffer starts empty; the
     // recovery obligation of an earlier overflow stays until this read
@@ -554,6 +558,7 @@ export class ItemController {
       } else if (hadError) this.store.touch();
     } catch (error) {
       if (epoch !== this.epoch) return;
+      if (read === this.latestRead) this.settledWaits = waits;
       if (!first) this.endReloadPending();
       if (this.requiresGrant && errorCode(error) === "not_found") {
         this.markUnavailable(error);
@@ -672,8 +677,7 @@ export class ItemController {
     // Before any read this event starts, so that read counts as after it.
     this.noteDependencyEvent(event);
     if (effect.repull) void this.repull();
-    else if (this.store.concernsDependency(event)) this.refreshDependencies();
-    else if (this.concernsRelated(event)) this.refreshDependencies();
+    else if (effect.waits || this.store.concernsDependency(event) || this.concernsRelated(event)) this.refreshDependencies();
   }
 
   /**
@@ -1055,14 +1059,18 @@ export class ItemController {
 
   /**
    * Sets the priority (`update_item { priority }`) under the caller's
-   * idempotency key, guarded by `ifVersion`: every caller (the select and
-   * the menus, through the pickers' write queue) sends the item's version,
+   * idempotency key, guarded by `ifVersion`. The caller sends the item's version,
    * so a change by another client meanwhile is a conflict, not a lost update.
    */
   async setPriority(priority: Priority, key: string, ifVersion: number): Promise<ItemCard> {
-    const id = this.requireId();
+    return this.updateProperties({ priority, if_version: ifVersion }, key);
+  }
+
+  /** Applies a property write's answer even before its event arrives. */
+  async updateProperties(params: Omit<ParamsOf<"update_item">, "item">, key: string, boardItem?: string): Promise<ItemCard> {
     const timeline = this.timelineCount;
-    const result = await this.call("update_item", { item: id, priority, if_version: ifVersion }, undefined, { idempotency_key: key });
+    const send = boardItem === undefined ? this.call : this.rpc;
+    const result = await send("update_item", { ...params, item: boardItem ?? this.requireId() }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -1075,11 +1083,7 @@ export class ItemController {
    * The daemon refuses a value off the board's scale (`invalid_request`).
    */
   async setEstimate(estimate: number | null, key: string, ifVersion: number): Promise<ItemCard> {
-    const id = this.requireId();
-    const timeline = this.timelineCount;
-    const result = await this.call("update_item", { item: id, estimate, if_version: ifVersion }, undefined, { idempotency_key: key });
-    this.written(result.item, timeline);
-    return result.item;
+    return this.updateProperties({ estimate, if_version: ifVersion }, key);
   }
 
   /**
@@ -1088,11 +1092,7 @@ export class ItemController {
    * another client meanwhile is `conflict`, not a date on the wrong item state.
    */
   async setDue(due: string | null, key: string, ifVersion: number): Promise<ItemCard> {
-    const id = this.requireId();
-    const timeline = this.timelineCount;
-    const result = await this.call("update_item", { item: id, due, if_version: ifVersion }, undefined, { idempotency_key: key });
-    this.written(result.item, timeline);
-    return result.item;
+    return this.updateProperties({ due, if_version: ifVersion }, key);
   }
 
   /** The board's statuses (both kinds, in board order), for the status picker; empty until read. */
@@ -1249,10 +1249,10 @@ export class ItemController {
    * carries it as its idempotency key, so a retry of the same draft (a lost
    * answer) posts one comment and replays the first answer.
    */
-  async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number): Promise<CommentWritten> {
-    const params = { item: this.requireId(), body, kind, ...(ifVersion === undefined ? {} : { if_version: ifVersion }) };
+  async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number, clear_wait?: string): Promise<CommentWritten> {
+    const params = { item: this.requireId(), body, kind, if_version: ifVersion, clear_wait };
     const timeline = this.timelineCount;
-    const result = await (key === undefined ? this.call("add_comment", params) : this.call("add_comment", params, undefined, { idempotency_key: key }));
+    const result = await this.call("add_comment", params, undefined, key === undefined ? undefined : { idempotency_key: key });
     if (this.current(timeline)) this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
     return result;
   }
@@ -1266,7 +1266,7 @@ export class ItemController {
    * meanwhile (`owner_mismatch`, `version_mismatch`, `already_owned`) reads
    * the item again and asks again; no leaves the item unchanged. Without
    * `confirm` every refusal rejects as before. `ifVersion` (always sent: the
-   * pickers' write queue passes the item's version) guards the first write;
+   * panel captures the item's version at the pick) guards the first write;
    * a version refusal of it rejects.
    */
   async setOwner(owner: string | null, confirm: ConfirmSteal | undefined, ifVersion: number): Promise<OwnerOutcome> {
@@ -1329,27 +1329,20 @@ export class ItemController {
   }
 
   /** Subscribes `agents`; with `level` (manifest `item.subscription_levels`) at that level. */
-  async addSubscribers(agents: string[], level?: SubscriptionLevel): Promise<void> {
+  async addSubscribers(agents: string[], level?: SubscriptionLevel, ifVersion?: number): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.call("add_subscribers", { item: id, agents, ...(level === undefined ? {} : { level }) });
+    const result = await this.call("add_subscribers", { item: id, agents, if_version: ifVersion, ...(level === undefined ? {} : { level }) });
     this.written(result.item, timeline);
     if (level !== undefined && this.current(timeline)) for (const agent of agents) this.store.applyWrittenLevel(agent, level, result.item.version);
   }
 
-  /**
-   * Asks `agent` a question about the item (`set_waiting`; manifest
-   * `item.waiting`): return a different active wait for confirmation. The daemon refuses asking
-   * oneself or an inactive agent (`invalid_request`, rejected for the panel
-   * to show).
-   */
-  async setWaiting(agent: string, question: string, expected?: string): Promise<string | undefined> {
+  async setWaiting(agent: string, question: string, replace?: boolean) {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const card = this.store.card;
-    const wait = card?.wait_id;
-    if (wait && wait !== expected) return wait;
-    this.written((await this.call("set_waiting", { item: id, agent, question, replace: !!wait, if_version: card?.version })).item, timeline);
+    const result = await this.call("set_waiting", { item: id, agent, question, replace, if_version: this.store.card?.version });
+    this.written(result.item, timeline);
+    return result.replaced_wait;
   }
 
   /**
@@ -1374,22 +1367,22 @@ export class ItemController {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const version = target === undefined ? this.store.card?.version : target.version;
-    this.written((await this.call("clear_waiting", { item: id, ...(target?.wait === undefined ? {} : { wait: target.wait }), ...(version === undefined ? {} : { if_version: version }) })).item, timeline);
+    this.written((await this.call("clear_waiting", { item: id, wait: target?.wait, if_version: version })).item, timeline);
   }
 
   /** Changes a current subscriber's level (`set_subscription_level`). */
-  async setSubscriptionLevel(agent: string, level: SubscriptionLevel): Promise<void> {
+  async setSubscriptionLevel(agent: string, level: SubscriptionLevel, ifVersion?: number): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.call("set_subscription_level", { item: id, agent, level });
+    const result = await this.call("set_subscription_level", { item: id, agent, level, if_version: ifVersion });
     this.written(result.item, timeline);
     if (this.current(timeline)) this.store.applyWrittenLevel(agent, level, result.item.version);
   }
 
-  async removeSubscribers(agents: string[]): Promise<void> {
+  async removeSubscribers(agents: string[], ifVersion?: number): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    this.written((await this.call("remove_subscribers", { item: id, agents })).item, timeline);
+    this.written((await this.call("remove_subscribers", { item: id, agents, if_version: ifVersion })).item, timeline);
   }
 
   /**
@@ -1534,6 +1527,11 @@ export class ItemController {
     return found;
   }
 
+  retryQuestions(retryLoad: () => void): void {
+    if (this.loadError !== null) retryLoad();
+    else void this.repull();
+  }
+
   /**
    * Applies a full item read and returns the exact detail it read, or false if
    * it could not apply it. The held card may already be newer than the read.
@@ -1546,6 +1544,10 @@ export class ItemController {
     const epoch = this.epoch;
     const start = this.depTick;
     this.detailReads += 1;
+    const read = ++this.latestRead;
+    const waits = this.store.card?.waits;
+    this.settledWaits = undefined;
+    if (waits?.length) this.store.touch();
     let adopted = false;
     try {
       const result = await this.call("get_item", { item: id });
@@ -1565,6 +1567,10 @@ export class ItemController {
       if (rethrow) throw error;
       return false;
     } finally {
+      if (epoch === this.epoch && read === this.latestRead && waits?.length) {
+        this.settledWaits = waits;
+        this.store.touch();
+      }
       this.settleDetailRead(start, adopted);
     }
   }

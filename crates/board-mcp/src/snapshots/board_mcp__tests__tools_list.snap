@@ -1985,7 +1985,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Atomically claim the next unblocked, unowned task in a board's ready statuses. Use an `idempotency_key` when retrying.",
+    "description": "Atomically claim the next unblocked, unowned task in a board's ready statuses. Give the original call an `idempotency_key` if you may retry it.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `claim_next_task`.",
@@ -2099,7 +2099,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Atomically move the next unblocked task you already own, excluding the destination. Preserves owner and claim age. Use an `idempotency_key` when retrying.",
+    "description": "Atomically move the next unblocked task you already own, excluding the destination. Preserves owner and claim age. Give the original call an `idempotency_key` if you may retry it.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `claim_next_owned_task`.",

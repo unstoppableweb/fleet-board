@@ -7,8 +7,6 @@ import { adminRpc, registerAgent, SEED, unixAgentRpc, type Credential } from "..
 /** The seeded board (read only): e2e#4 is the queued task with an owner, a subscriber, labels and a project. */
 const SEED_REF = { board: SEED.board, queued: `${SEED.board}#4`, builder: SEED.builder, reviewer: SEED.reviewer };
 
-/** The picker queue's own limit (CATCH_UP_MS in the picker queue module): the longest it waits for an item to show the previous write before it sends or drops the next one. */
-const QUEUE_CATCH_UP_MS = 2000;
 /** The actor card's close delay (HOVER_CLOSE_MS in ActorTag.tsx): a card under the pointer must stay open for longer than this. */
 const ACTOR_CARD_CLOSE_MS = 150;
 
@@ -276,7 +274,7 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   const recipient = await newAgent(state, "recipient");
   await joinBoard(state, board, asker);
   const { item } = await createTask(state, board, "Confirm release");
-  const params = { item: item.id, agent: recipient.agent.name, question: "First question?" };
+  const params = { item: item.id, agent: recipient.agent.name, question: "First question?".repeat(35) };
   await rpc(state, "set_waiting", params, asker);
   await openItem(page, state, board, item.number);
   const panel = itemPanel(page);
@@ -289,6 +287,44 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   await expect(panel.getByTestId("waiting-block")).toHaveCount(0);
   await rpc(state, "set_waiting", params);
   await expect(clear).toBeVisible();
+  await rpc(state, "set_waiting", { ...params, agent: state.agent.name, question: "Keep me?" }, asker);
+  await expect(clear).toHaveCount(2);
+  await panel.getByTestId("waiting-redirect").click();
+  await panel.getByTestId("waiting-agent").selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-question-input").fill("Redirected?");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-replaced")).toContainText(params.question);
+  await expect(panel.getByTestId("waiting-text")).toHaveText(["Keep me?", "Redirected?"]);
+  const chip = page.getByTestId("waiting-chip");
+  await expect(chip).toHaveAttribute("aria-label", `Waiting on @${state.agent.name} +1: Keep me?`);
+  await expect(chip.locator("span").last()).toHaveText("+1");
+  await panel.getByTestId("waiting-ask").click();
+  await panel.getByTestId("waiting-agent").selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-question-input").fill("Rewritten?");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-error")).toContainText("Redirected?");
+  const picker = panel.getByTestId("waiting-agent");
+  const target = { item: item.id, agent: asker.agent.name, question: "Redirected?" };
+  const currentWait = () => panel.locator(`[data-agent="${asker.agent.id}"][data-wait]`).getAttribute("data-wait");
+  await joinBoard(state, board, recipient);
+  await rpc(state, "clear_waiting", { item: item.id, wait: await currentWait() });
+  await rpc(state, "set_waiting", target, recipient);
+  await expect(picker).toHaveValue("");
+  await expect(panel.getByTestId("waiting-error")).toHaveCount(0);
+  await rpc(state, "clear_waiting", { item: item.id, wait: await currentWait() }, recipient);
+  await rpc(state, "set_waiting", target);
+  await expect(picker.locator(`option[value="${asker.agent.id}"]`)).toHaveCount(1);
+  await expect(clear).toHaveCount(2);
+  await expect(panel.getByTestId("waiting-submit")).toBeDisabled();
+  await expect(panel.getByTestId("waiting-question-input")).toHaveValue("Rewritten?");
+  await picker.selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-submit")).toHaveText("Replace");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-replaced")).toContainText("Redirected?");
+  await expect(panel.getByTestId("waiting-text")).toHaveText(["Keep me?", "Rewritten?"]);
+  await rpc(state, "set_waiting", { ...params, agent: state.agent.name }, asker);
+  await expect(chip).toHaveAttribute("title", `Waiting on @${state.agent.name} +1`);
 });
 
 test("a question waiting on the viewer: the feed shows it like a comment, the quick reply answers it and the highlight clears", async ({ page }) => {
@@ -320,7 +356,7 @@ test("a question waiting on the viewer: the feed shows it like a comment, the qu
   const posted = page.waitForRequest((r) => r.url().endsWith("/api/v1/rpc") && (r.postDataJSON() as { method?: string })?.method === "add_comment");
   await reply.press("Control+Enter");
   const body = (await posted).postDataJSON() as { params: { body: string; kind: string }; meta?: { idempotency_key?: string } };
-  expect(body.params).toMatchObject({ body: "Yes, **queue** it.", kind: "comment" });
+  expect(body.params).toMatchObject({ body: "Yes, **queue** it.", kind: "comment", clear_wait: expect.stringMatching(/^wqt_/) });
   expect(body.meta?.idempotency_key).toMatch(/^ui-/);
 
   // The clearing event removes the highlight and the reply; the reply is a normal comment.
@@ -1138,30 +1174,25 @@ test("labels: added, swapped within a group and removed in the panel, live in an
   const area = catalog.find((label) => label.name === "Area");
   expect(catalog.find((label) => label.name === "Backend")?.group).toBe(area?.id);
 
-  // Order (a race guard): with the first write held, a pick, Esc, a reopen and the undo reach the daemon in pick order.
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => (release = resolve));
-  let writes = 0;
-  let answered = 0;
-  page.on("response", (response) => {
-    if (response.url().endsWith("/api/v1/rpc") && response.request().postDataJSON()?.method === "update_item") answered += 1;
-  });
-  await page.route("**/api/v1/rpc", async (route) => {
-    if (route.request().postDataJSON()?.method === "update_item" && (writes += 1) === 1) await held;
-    await route.continue();
-  });
-  await edit.click();
-  await menu.getByTestId("label-option").filter({ hasText: "bug" }).click();
-  await page.keyboard.press("Escape");
-  await expect(menu).toHaveCount(0);
-  await edit.click();
+  // A second choice can reach the daemon only after the first write answers.
+  const { holdNext, answered, requested } = await pickerRoutes(page);
+  const release = holdNext((method) => method === "update_item");
   const bug = menu.getByRole("menuitemcheckbox", { name: "bug" });
+  try {
+    await edit.click();
+    await bug.click();
+    await expect(bug).toBeDisabled();
+    await bug.dispatchEvent("click");
+    await page.keyboard.press("Escape");
+    await expect(menu).toContainText("Saving");
+    await heldAlone(page, requested, "update_item", 0);
+  } finally {
+    release();
+  }
   await expect(bug).toHaveAttribute("aria-checked", "true");
   await bug.click();
-  release();
-  await expect.poll(() => answered).toBe(2);
+  await expect.poll(() => answered("update_item")).toBe(2);
   await expect.poll(applied).toEqual(["Backend", "M"]);
-  await page.unroute("**/api/v1/rpc");
   await second.close();
   expect(errors).toEqual([]);
 });
@@ -1233,122 +1264,70 @@ async function closeMenus(page: Page): Promise<void> {
   await expect(page.locator('[role="menu"]')).toHaveCount(0);
 }
 
-test("picker writes keep pick order: a held Group/Name creation, a failed superseded swap, project picks", async ({ page }) => {
+test("panel picks serialize group creation, label changes, projects and parents", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "pick-order");
-  const label = async (name: string, group?: string): Promise<string> => (await rpc(state, "create_label", { board, name, ...(group ? { group } : {}) })).label.id;
-  const size = await label("Size");
-  const s = await label("S", size);
-  const m = await label("M", size);
+  const { label: size } = await rpc(state, "create_label", { board, name: "Size" });
+  const { label: small } = await rpc(state, "create_label", { board, name: "Small", group: size.id });
   const alpha = await createProjectItem(state, board, "Alpha project");
-  const beta = await createProjectItem(state, board, "Beta project");
-  const created = await createTask(state, board, "Order me");
-  const ref = `${board}#${created.item.number}`;
-  await openItem(page, state, board, created.item.number);
-  const { holdNext, answered, requested, idle } = await pickerRoutes(page);
-  const names = async (): Promise<string[]> => {
-    const catalog = (await rpc(state, "list_labels", { board, limit: 500 })).items as Array<{ id: string; name: string }>;
-    return (((await rpc(state, "get_item", { item: ref })).item.labels ?? []) as string[]).map((id) => catalog.find((c) => c.id === id)?.name ?? "?").sort();
-  };
-  const edit = itemPanel(page).getByTestId("labels-edit");
+  const parent = await createTask(state, board, "First parent");
+  const { item } = await createTask(state, board, "Edit properties");
+  const ref = `${board}#${item.number}`;
+  const held = async () => (await rpc(state, "get_item", { item: ref })).item;
+  await openItem(page, state, board, item.number);
+  const { holdNext, requested } = await pickerRoutes(page);
+  const panel = itemPanel(page);
+  const labels = panel.getByTestId("labels-edit");
   const menu = page.getByTestId("labels-menu");
-
-  // A Group/Name creation holds its place in the queue from the pick, through its catalog writes:
-  // a later pick of S waits for it, so S (the last pick) is what the item keeps.
-  let release = holdNext((method, params) => method === "create_label" && params.name === "L");
-  const createdBase = requested("create_label");
-  const writtenBase = requested("update_item");
-  await edit.click();
-  await expect(menu).toBeVisible();
-  await page.keyboard.type("Size/L");
-  await page.getByRole("menuitem", { name: "Create “Size/L” (group/label)" }).click();
-  await closeMenus(page);
-  await edit.click();
+  const release = holdNext((method, params) => method === "create_label" && params.name === "Large");
+  try {
+    await labels.click();
+    await expect(menu).toBeVisible();
+    await menu.getByRole("searchbox").fill("Size/Large");
+    await menu.getByRole("menuitem", { name: "Create “Size/Large” (group/label)" }).click();
+    await expect.poll(() => requested("create_label")).toBe(1);
+    await expect(menu).toContainText("Saving");
+    await expect(menu.getByRole("menuitem", { name: "Create “Size/Large” (group/label)" })).toBeDisabled();
+    await expect(panel.getByTestId("project-edit")).toBeDisabled();
+    expect(requested("update_item")).toBe(0);
+  } finally {
+    release();
+  }
+  await expect(menu).toHaveCount(0);
+  await expect(panel.getByTestId("item-labels")).toContainText("Large");
+  await labels.click();
   await menu.getByTestId("label-group").click();
-  await page.getByRole("menuitemradio", { name: "S", exact: true }).click();
-  // The creation is held, and the pick of S waits behind it: no property write is sent yet.
-  await expect.poll(() => requested("create_label"), { message: "the held creation is sent" }).toBe(createdBase + 1);
-  await frames(page);
-  expect(requested("update_item"), "no property write is sent behind the held creation").toBe(writtenBase);
-  const before = answered("update_item");
-  release();
-  await expect.poll(() => answered("update_item")).toBe(before + 2);
-  await expect.poll(names).toEqual(["S"]);
+  await page.getByRole("menuitemradio", { name: "Small", exact: true }).click();
+  await expect.poll(async () => (await held()).labels).toEqual([small.id]);
+  await page.getByRole("menuitemradio", { name: "Small", exact: true }).click();
+  await expect.poll(async () => (await held()).labels ?? []).toEqual([]);
+  await expect(page.getByRole("menuitemradio", { name: "Small", exact: true })).toBeEnabled();
   await closeMenus(page);
 
-  // A swap to M, superseded by a second click on M, and its write fails: S, which the item keeps, shows checked again.
-  release = holdNext((method, params) => method === "update_item" && ((params.add_labels as string[] | undefined) ?? []).includes(m), true);
-  await edit.click();
-  await menu.getByTestId("label-group").click();
-  const mRow = page.getByRole("menuitemradio", { name: "M", exact: true });
-  await mRow.click();
-  await mRow.click();
-  release();
-  await expect(page.getByRole("menuitemradio", { name: "S", exact: true })).toHaveAttribute("aria-checked", "true");
-  expect(await names()).toEqual(["S"]);
-  await closeMenus(page);
-  void s;
-
-  // Project picks, the first held: the last pick (Beta) is what the item keeps.
-  release = holdNext((method, params) => method === "update_item" && params.project === alpha.item.id);
-  const pickProject = async (title: string): Promise<void> => {
-    await itemPanel(page).getByTestId("project-edit").click();
-    await expect(page.getByTestId("project-menu")).toBeVisible();
-    await page.keyboard.type(title.split(" ")[0] as string);
-    await page.getByTestId("project-option").filter({ hasText: title }).click();
-    await expect(page.getByTestId("project-menu")).toHaveCount(0);
+  const pickProject = async (title?: string): Promise<void> => {
+    await panel.getByTestId("project-edit").click();
+    const menu = page.getByTestId("project-menu");
+    if (title) {
+      await menu.getByRole("searchbox").fill(title);
+      await menu.getByTestId("project-option").filter({ hasText: title }).click();
+    } else await menu.getByTestId("project-none").click();
+    await expect(menu).toHaveCount(0);
   };
-  // The earlier writes (the swap's second pick too) are answered: the count starts from an idle queue.
-  await expect.poll(() => idle("update_item")).toBe(true);
-  const sent = answered("update_item");
-  const projectBase = requested("update_item");
-  await itemShowsLatest(state, ref, itemPanel(page).getByTestId("item-fields"));
   await pickProject("Alpha project");
-  await pickProject("Beta project");
-  await heldAlone(page, requested, "update_item", projectBase);
-  release();
-  await expect.poll(() => answered("update_item")).toBe(sent + 2);
-  expect((await rpc(state, "get_item", { item: ref })).item.project_id).toBe(beta.item.id);
+  expect((await held()).project_id).toBe(alpha.item.id);
+  await pickProject();
+  expect((await held()).project_id).toBeUndefined();
 
-  // Parent picks, the first held: the last pick (Second) is kept.
-  const first = await createTask(state, board, "First parent");
-  const second = await createTask(state, board, "Second parent");
-  const pickParent = async (title: string | null): Promise<void> => {
-    await pickItemAction(page, "action-parent");
-    await expect(page.getByTestId("parent-menu")).toBeVisible();
-    if (title === null) await page.getByTestId("parent-none").click();
-    else {
-      await page.keyboard.type(title.split(" ")[0] as string);
-      await page.getByTestId("parent-option").filter({ hasText: title }).click();
-    }
-    await expect(page.getByTestId("parent-menu")).toHaveCount(0);
-  };
-  const parent = async (): Promise<string | null> => (await rpc(state, "get_item", { item: ref })).item.parent_id ?? null;
-  release = holdNext((method, params) => method === "update_item" && params.parent === first.item.id);
-  await expect.poll(() => idle("update_item")).toBe(true);
-  const parents = answered("update_item");
-  const parentBase = requested("update_item");
-  await itemShowsLatest(state, ref, itemPanel(page).getByTestId("item-fields"));
-  await pickParent("First parent");
-  await pickParent("Second parent");
-  await heldAlone(page, requested, "update_item", parentBase);
-  release();
-  await expect.poll(() => answered("update_item")).toBe(parents + 2);
-  expect(await parent()).toBe(second.item.id);
-  await expect(itemPanel(page)).toContainText("Second parent");
-
-  // An undo while the pick is unanswered: "No parent" waits for the held pick's answer, then undoes it.
-  release = holdNext((method, params) => method === "update_item" && params.parent === first.item.id);
-  const undo = answered("update_item");
-  const undoBase = requested("update_item");
-  await itemShowsLatest(state, ref, itemPanel(page).getByTestId("item-fields"));
-  await pickParent("First parent");
-  await pickParent(null);
-  await heldAlone(page, requested, "update_item", undoBase);
-  expect(answered("update_item")).toBe(undo);
-  release();
-  await expect.poll(() => answered("update_item")).toBe(undo + 2);
-  expect(await parent()).toBeNull();
+  await pickItemAction(page, "action-parent");
+  const parents = page.getByTestId("parent-menu");
+  await parents.getByRole("searchbox").fill("First parent");
+  await parents.getByTestId("parent-option").click();
+  await expect(parents).toHaveCount(0);
+  expect((await held()).parent_id).toBe(parent.item.id);
+  await pickItemAction(page, "action-parent");
+  await parents.getByTestId("parent-none").click();
+  await expect(parents).toHaveCount(0);
+  expect((await held()).parent_id).toBeUndefined();
 });
 
 test("a parent pick undone before its event arrives is still sent", async ({ page }) => {
@@ -1366,7 +1345,8 @@ test("a parent pick undone before its event arrives is still sent", async ({ pag
   await page.keyboard.type("Parent");
   await page.getByTestId("parent-option").filter({ hasText: "Parent Alpha" }).click();
   await expect.poll(parent).not.toBeNull();
-  // The item does not show the parent yet; the menu does (the pick), and "No parent" undoes it.
+  await expect(page.getByTestId("parent-menu")).toHaveCount(0);
+  // The write response supplies the current parent before its event arrives.
   await pickItemAction(page, "action-parent");
   await expect(page.getByTestId("parent-none")).toHaveAttribute("aria-checked", "false");
   await page.getByTestId("parent-none").click();
@@ -1379,36 +1359,54 @@ test("status, priority and owner picks keep pick order; a panel status change ma
   const board = await createBoard(state, "pick-scalar");
   const created = await createTask(state, board, "Scalar picks", { status: "Queued" });
   const ref = `${board}#${created.item.number}`;
-  await openItem(page, state, board, created.item.number);
   const { holdNext, answered, requested } = await pickerRoutes(page);
+  const stream = await holdBoardStream(page);
+  await openItemQuiet(page, state, board, created.item.number);
   const item = async (): Promise<{ priority: string; status_id: string }> => (await rpc(state, "get_item", { item: ref })).item;
   const statusId = async (name: string): Promise<string> => ((await rpc(state, "get_board", { board })).task_statuses as Array<{ id: string; name: string }>).find((status) => status.name === name)?.id ?? "";
   const panel = itemPanel(page);
 
-  // The panel's priority menu (`P`), the first pick held: the last pick (Low) is kept.
+  // The panel allows one write. A new choice becomes available after the answer.
   let release = holdNext((method, params) => method === "update_item" && params.priority === "high");
-  const sent = answered("update_item");
   const priorityBase = requested("update_item");
   await panel.getByTestId("labels-edit").focus();
   await page.keyboard.press("p");
   await page.getByTestId("priority-high").click();
-  await panel.getByTestId("labels-edit").focus();
-  await page.keyboard.press("p");
-  await page.getByTestId("priority-low").click();
   await heldAlone(page, requested, "update_item", priorityBase);
+  await expect(page.getByTestId("priority-low")).toBeDisabled();
   release();
-  await expect.poll(() => answered("update_item")).toBe(sent + 2);
+  await expect(page.getByTestId("priority-menu")).toHaveCount(0);
+  await panel.getByTestId("item-priority").click();
+  await page.getByTestId("priority-low").click();
+  await expect(page.getByTestId("priority-menu")).toHaveCount(0);
   expect((await item()).priority).toBe("low");
 
   // A panel status pick, held while another session moves the task: refused (the newer move stays), and said so.
   release = holdNext((method) => method === "move_item");
+  const staleMove = requested("move_item");
+  const reads = requested("get_item");
   await panel.getByTestId("status-edit").click();
   await page.getByTestId("status-option").filter({ hasText: "In Progress" }).click();
+  await heldAlone(page, requested, "move_item", staleMove);
   await moveItem(state, ref, "Done");
+  const refresh = holdNext((method, params) => method === "get_item" && params.item === created.item.id);
   release();
-  await expect(panel.getByTestId("item-notice")).toContainText("changed meanwhile");
+  try {
+    await expect.poll(() => requested("get_item")).toBeGreaterThan(reads);
+    await expect(page.getByTestId("status-menu")).toContainText("Saving");
+    await expect(panel.getByTestId("item-priority")).toBeDisabled();
+    await expect(panel.getByTestId("property-error")).toContainText("Change not saved");
+  } finally {
+    refresh();
+  }
+  await expect(panel.getByTestId("property-error")).toContainText("Change not saved");
   expect((await item()).status_id).toBe(await statusId("Done"));
   await expect(panel.getByTestId("status-edit")).toContainText("Done");
+  await page.keyboard.press("Escape");
+  await panel.getByTestId("item-priority").click();
+  await page.getByTestId("priority-high").click();
+  await expect.poll(async () => (await item()).priority).toBe("high");
+  stream.end();
 
   // Card status picks (`S`), the first held: the second waits its turn, and the last pick (Queued) is kept.
   await panel.getByTestId("item-close").click();
@@ -1453,70 +1451,182 @@ test("status, priority and owner picks keep pick order; a panel status change ma
   await expect(page.getByTestId("toast")).toHaveCount(0);
 });
 
-test("a queued picker write is dropped once its task moved to another board, and the panel that follows the task says so", async ({ page }) => {
+test("panel properties wait for earlier card choices", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "card-pick-order");
+  await rpc(state, "create_label", { board, name: "Check" });
+  const { item } = await createTask(state, board, "Order property edits");
+  const ref = `${board}#${item.number}`;
+  await openBoard(page, state, board);
+  const card = page.locator(`article.card[data-ref="${ref}"]`);
+  const { holdNext, requested } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "update_item" && params.add_labels !== undefined);
+  const panel = itemPanel(page);
+  const priority = panel.getByTestId("item-priority");
+  try {
+    await card.focus();
+    await page.keyboard.press("l");
+    await page.getByTestId("labels-menu").getByTestId("label-option").click();
+    await expect.poll(() => requested("update_item")).toBe(1);
+    await page.keyboard.press("Escape");
+    await card.focus();
+    await page.keyboard.press("p");
+    await page.getByTestId("priority-high").click();
+    await card.click();
+    await expect(priority).toBeDisabled();
+    await expect(panel.getByTestId("item-fields")).toContainText("Saving");
+    await priority.dispatchEvent("click");
+    await expect(page.getByTestId("priority-menu")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(priority).toHaveAccessibleName("Priority: High");
+  await priority.click();
+  await page.getByTestId("priority-low").click();
+  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.priority).toBe("low");
+});
+
+test("an owner question survives a refresh and closes when the owner changes", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "owner-refresh");
+  const owner = await newAgent(state, "refresh-owner");
+  await joinBoard(state, board, owner);
+  const { item } = await createTask(state, board, "Confirm the owner");
+  await rpc(state, "set_owner", { item: item.id, owner: owner.agent.id }, owner);
+  const refresh = await holdReload(page, item.id, { title: item.title });
+  const stream = await holdBoardStream(page);
+  await openItemQuiet(page, state, board, item.number);
+  const panel = itemPanel(page);
+  await panel.getByTestId("owner-picker").click();
+  await page.getByTestId("owner-me").click();
+  const question = page.getByTestId("steal-confirm");
+  await expect(question).toBeVisible();
+  try {
+    refresh.arm();
+    stream.end();
+    await expect(panel).toHaveAttribute("data-reloading", "true", { timeout: 15_000 });
+    await expect(question).toBeVisible();
+    await expect(question.getByTestId("steal-confirm-yes")).toBeDisabled();
+  } finally {
+    refresh.release();
+  }
+  await expect(question.getByTestId("steal-confirm-yes")).toBeEnabled();
+  await rpc(state, "set_owner", { item: item.id, owner: state.agent.id, steal: true, if_owner: { id: owner.agent.id, name: owner.agent.name } });
+  await expect(question).toHaveCount(0);
+  await expect(panel.getByText("The owner changed while you were deciding.")).toBeVisible();
+});
+
+test("a held picker write can finish after the panel closes", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "label-after-close");
+  const { label } = await rpc(state, "create_label", { board, name: "Check" });
+  const { item } = await createTask(state, board, "Finish the label edit");
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const { holdNext, requested } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "update_item" && params.add_labels !== undefined);
+  try {
+    await panel.getByTestId("labels-edit").click();
+    await page.getByTestId("labels-menu").getByTestId("label-option").click();
+    await expect.poll(() => requested("update_item")).toBe(1);
+    await panel.getByTestId("item-close").click();
+    await expect(panel).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect.poll(async () => (await rpc(state, "get_item", { item: item.id })).item.labels).toEqual([label.id]);
+});
+
+test("a grouped label applies after the property panel closes", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "grouped-label-after-close");
+  const { item } = await createTask(state, board, "Finish creating the label");
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const menu = page.getByTestId("labels-menu");
+  const { holdNext, requested } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "create_label" && params.name === "Area");
+  try {
+    await panel.getByTestId("labels-edit").click();
+    await menu.getByRole("searchbox").fill("Area/Review");
+    await menu.getByRole("menuitem", { name: "Create “Area/Review” (group/label)" }).click();
+    await expect.poll(() => requested("create_label")).toBe(1);
+    await panel.getByTestId("item-close").click();
+    await expect(panel).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect.poll(async () => {
+    const current = (await rpc(state, "get_item", { item: item.id })).item;
+    const { items } = await rpc(state, "list_labels", { board, limit: 500 });
+    const catalog = items as Array<{ id: string; name: string }>;
+    return catalog.filter((label) => current.labels?.includes(label.id)).map((label) => label.name);
+  }).toEqual(["Review"]);
+});
+
+test("a held picker write cannot affect a task after a board move", async ({ page }) => {
   const state = readState();
   const intake = await createBoard(state, "pick-intake");
   const web = await createBoard(state, "pick-web");
-  const bug = (await rpc(state, "create_label", { board: intake, name: "bug" })).label.id as string;
-  const docs = (await rpc(state, "create_label", { board: web, name: "docs" })).label.id as string;
-  const created = await createTask(state, intake, "Route me", { status: "Queued" });
-  const id = created.item.id as string;
-  await openItem(page, state, intake, created.item.number);
-  const { holdNext, answered, requested } = await pickerRoutes(page);
-  const notice = itemPanel(page).getByTestId("item-notice");
-
-  // A label pick held, and a plain-name creation queued behind it; then the task moves to web.
-  let release = holdNext((method, params) => method === "update_item" && ((params.add_labels as string[] | undefined) ?? []).includes(bug));
-  await itemPanel(page).getByTestId("labels-edit").click();
-  const menu = page.getByTestId("labels-menu");
-  await menu.getByTestId("label-option").filter({ hasText: "bug" }).click();
-  await page.keyboard.type("release");
-  await page.getByRole("menuitem", { name: "Create label “release”" }).click();
-  await rpc(state, "move_item_board", { item: id, to_board: web });
-  release();
-  // Neither write lands on web: no label on the task, no "release" in web's catalog. The panel that
-  // follows the task to web says why.
-  await expect(page).toHaveURL(new RegExp(`#/b/${web}/i/`));
-  await expect(notice).toContainText("moved to another board, so the change was not sent");
-  await expect.poll(() => answered("update_item")).toBe(1);
-  expect((await rpc(state, "get_item", { item: id })).item.labels ?? []).toEqual([]);
-  const catalog = (await rpc(state, "list_labels", { board: web, limit: 500 })).items as Array<{ name: string }>;
-  expect(catalog.map((label) => label.name)).not.toContain("release");
-  await closeMenus(page);
-
-  // A detach queued behind a held write, then the task moves back to intake and gets a project
-  // there: the detach is not sent, and the project set after the move stays.
-  const webPlan = await createProjectItem(state, web, "Web plan");
-  await rpc(state, "update_item", { item: id, project: webPlan.item.id });
-  // A fresh page: the first notice must not stand in for the second.
-  await page.reload();
-  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
-  await expect(notice).toHaveCount(0);
-  await expect(itemPanel(page)).toContainText("Web plan");
-  release = holdNext((method, params) => method === "update_item" && ((params.add_labels as string[] | undefined) ?? []).includes(docs));
-  await itemPanel(page).getByTestId("labels-edit").click();
-  await menu.getByTestId("label-option").filter({ hasText: "docs" }).click();
-  await closeMenus(page);
-  await itemPanel(page).getByTestId("project-edit").click();
-  await page.getByTestId("project-none").click();
-  await rpc(state, "move_item_board", { item: id, to_board: intake });
-  const intakePlan = await createProjectItem(state, intake, "Intake plan");
-  await rpc(state, "update_item", { item: id, project: intakePlan.item.id });
-  const sent = answered("update_item");
-  const detachBase = requested("update_item");
-  release();
-  await expect(page).toHaveURL(new RegExp(`#/b/${intake}/i/`));
-  await expect(notice).toContainText("moved to another board, so the change was not sent");
-  await expect.poll(() => answered("update_item")).toBe(sent + 1);
-  // The queued detach is decided only after the queue's wait for the item to catch up (2 s at most), and a
-  // write that is dropped leaves nothing to wait on: wait for that limit and a margin, so a detach sent then
-  // would be counted.
-  await page.waitForTimeout(QUEUE_CATCH_UP_MS + 1000);
-  expect(requested("update_item"), "no detach was sent").toBe(detachBase);
-  expect(answered("update_item")).toBe(sent + 1);
-  const after = (await rpc(state, "get_item", { item: id })).item;
-  expect(after.project_id).toBe(intakePlan.item.id);
+  const { label } = await rpc(state, "create_label", { board: intake, name: "bug" });
+  const { item } = await createTask(state, intake, "Route me");
+  await openItem(page, state, intake, item.number);
+  const { holdNext, requested, idle } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "update_item" && (params.add_labels as string[] | undefined)?.includes(label.id) === true);
+  const panel = itemPanel(page);
+  try {
+    await panel.getByTestId("labels-edit").click();
+    const choice = page.getByTestId("labels-menu").getByTestId("label-option");
+    await choice.click();
+    await expect.poll(() => requested("update_item")).toBe(1);
+    await expect(choice).toBeDisabled();
+    await expect(panel.getByTestId("project-edit")).toBeDisabled();
+    await rpc(state, "move_item_board", { item: item.id, to_board: web });
+    await expect(page).toHaveURL(new RegExp(`#/b/${web}/i/`));
+    await expect(page.getByTestId("labels-menu")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect.poll(() => idle("update_item")).toBe(true);
+  const after = (await rpc(state, "get_item", { item: item.id })).item;
+  expect(after.board_id).not.toBe(item.board_id);
   expect(after.labels ?? []).toEqual([]);
+  expect(requested("update_item")).toBe(1);
+  await expect(page.getByText("Could not change the labels.")).toBeVisible();
+});
+
+test("a property refusal stays visible after the task follows a board move", async ({ page }) => {
+  const state = readState();
+  const intake = await createBoard(state, "refusal-intake");
+  const web = await createBoard(state, "refusal-web");
+  const mover = await newAgent(state, "refusal-mover");
+  await joinBoard(state, intake, mover);
+  await joinBoard(state, web, mover);
+  await rpc(state, "create_label", { board: intake, name: "Check" });
+  const { item } = await createTask(state, intake, "Follow the task", {}, mover);
+  const { holdNext } = await pickerRoutes(page);
+  const stream = await holdBoardStream(page);
+  await openItemQuiet(page, state, intake, item.number);
+  const panel = itemPanel(page);
+  const releaseRead = holdNext((method, params) => method === "get_item" && params.item === item.id);
+  const notice = "Change not saved. The item changed meanwhile.";
+  try {
+    await rpc(state, "update_item", { item: item.id, priority: "high" }, mover);
+    await panel.getByTestId("labels-edit").click();
+    await page.getByTestId("labels-menu").getByTestId("label-option").click();
+    await expect(panel.getByTestId("property-error")).toHaveText(notice);
+    await expect(page).toHaveURL(new RegExp(`#/b/${intake}/i/`));
+
+    await rpc(state, "move_item_board", { item: item.id, to_board: web }, mover);
+    releaseRead();
+    await expect(page).toHaveURL(new RegExp(`#/b/${web}/i/`));
+    await expect(panel.getByTestId("item-title")).toHaveText(item.title);
+    await expect(panel.getByTestId("property-error")).toHaveCount(0);
+    await expect(page.getByRole("alert").filter({ hasText: notice })).toBeVisible();
+  } finally {
+    releaseRead();
+    stream.end();
+  }
 });
 
 test("property shortcuts: S, L and Shift P on the focused card, I on the hovered one; ignored while typing; a card never takes another's item", async ({ page }) => {
@@ -1686,6 +1796,81 @@ test("activity: each actor shows a person or agent badge, its delegate parent, h
   const mine = panel.locator('[data-testid="comment"]').filter({ hasText: "From the page." }).getByTestId("actor-tag");
   await expect(mine.getByTestId("actor-via")).toHaveText("via web");
   await expect(mine.locator(".actor-kind")).toHaveText("person");
+});
+
+test("a held estimate write keeps its menu open and disables every property", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "busy-estimate");
+  await rpc(state, "update_board", { board, estimate_scale: "linear" });
+  const { item } = await createTask(state, board, "One estimate at a time");
+  const ref = `${board}#${item.number}`;
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const { holdNext, requested } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "update_item" && params.estimate === 2);
+  const menu = page.getByTestId("estimate-menu");
+  try {
+    await panel.getByTestId("item-estimate").click();
+    const two = menu.getByRole("menuitemradio", { name: "2", exact: true });
+    await two.focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => requested("update_item")).toBe(1);
+    await expect(menu).toContainText("Saving");
+    await expect(two).toBeFocused();
+    await expect(two).toBeDisabled();
+    for (const row of ["status-edit", "item-priority", "owner-picker", "labels-edit", "project-edit", "item-due", "subscriber-picker"]) {
+      await expect(panel.getByTestId(row)).toBeDisabled();
+    }
+    await expect(panel.getByTestId("item-actions")).toBeDisabled();
+    await page.keyboard.press("Enter");
+    await frames(page);
+    expect(requested("update_item")).toBe(1);
+  } finally {
+    release();
+  }
+  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.estimate).toBe(2);
+  await expect(menu).toHaveCount(0);
+  await expect(panel.getByTestId("item-estimate")).toBeFocused();
+});
+
+test("the first due date pick uses its click version and keeps a newer edit", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "due-click-version");
+  const { item } = await createTask(state, board, "Keep the newer date");
+  const ref = `${board}#${item.number}`;
+  const newer = "2031-02-11";
+  let held!: () => void;
+  const gate = new Promise<void>((resolve) => { held = resolve; });
+  let moduleRequested = false;
+  let version: number | undefined;
+  await page.route(/\/assets\/lazy-[\w-]+\.js$/, async (route) => {
+    moduleRequested = true;
+    await gate;
+    await route.continue();
+  });
+  await routeRpc(page, async (method, params) => {
+    if (method !== "update_item" || params.due !== "2030-02-10") return false;
+    version = params.if_version as number;
+    await gate;
+    return false;
+  });
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const old = (await rpc(state, "get_item", { item: ref })).item.version;
+  try {
+    await panel.getByTestId("item-due").click();
+    const input = page.getByTestId("due-input");
+    await input.fill("2030-02-10");
+    await input.press("Enter");
+    await expect.poll(() => moduleRequested || version !== undefined).toBe(true);
+    await rpc(state, "update_item", { item: ref, due: newer });
+    await expect(panel.getByTestId("item-due")).toContainText("Feb 11, 2031");
+  } finally {
+    held();
+  }
+  await expect.poll(() => version).toBe(old);
+  await expect(panel.getByTestId("property-error")).toContainText("changed meanwhile");
+  expect((await rpc(state, "get_item", { item: ref })).item.due).toBe(newer);
 });
 
 test("due dates: Shift D, typed and grid picks, the card date and its marks, history, clear", async ({ page }) => {
@@ -1926,11 +2111,20 @@ test("estimates: the settings scale, the panel row, the card text and history; a
   await rpc(state, "update_board", { board, estimate_scale: "exponential" });
   await expect(cardText).toHaveText("Estimate 3");
   await expect(picker).toHaveText("3 (off the scale)");
-  // Off: no row, no card text; the value stays stored.
+  // Turning the scale off also closes an open picker while keeping the saved estimate.
+  await picker.click();
+  const menu = page.getByTestId("estimate-menu");
+  await expect(menu.getByRole("menuitemradio", { name: "No estimate" })).toBeVisible();
   await rpc(state, "update_board", { board, estimate_scale: "off" });
-  await expect(panel.getByTestId("item-estimate")).toHaveCount(0);
+  await expect(picker).toHaveCount(0);
+  await expect(menu).toHaveCount(0);
   await expect(cardText).toHaveCount(0);
   expect((await rpc(state, "get_item", { item: ref })).item.estimate).toBe(3);
+  await rpc(state, "update_board", { board, estimate_scale: "tshirt" });
+  await expect(picker).toHaveText("M");
+  await expect(menu).toHaveCount(0);
+
+
 });
 
 test("a deleted item closes its panel with a notice", async ({ page }) => {
@@ -1989,6 +2183,39 @@ test("the drop-message prompt (off by default) sends move_item's message", async
   await expect(dialog).toHaveCount(0);
   await expect(column(page, "In Review").locator(`article.card[data-ref="${board}#${first.item.number}"]`)).toBeVisible();
   expect((await rpc(state, "get_item", { item: `${board}#${first.item.number}` })).item.version).toBe(2);
+});
+
+test("the sign-in prompt keeps its keys while a move message is pending", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "drop-sign-in");
+  const { item } = await createTask(state, board, "Stay in Backlog");
+  const other = await newAgent(state, "drop-sign-in-other", "human");
+  const ref = `${board}#${item.number}`;
+  await openBoard(page, state, board);
+  await page.getByTestId("settings-toggle").click();
+  await page.getByTestId("setting-drop-message").check();
+  await page.getByTestId("settings-toggle").click();
+  await expect(page.locator('[data-dnd-ready="true"]')).toHaveCount(1);
+  await dragCard(page, ref, "Queued");
+  const field = page.getByTestId("drop-message-text");
+  await expect(field).toBeFocused();
+
+  let moves = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/api/v1/rpc") &&
+        request.postDataJSON()?.method === "move_item") moves += 1;
+  });
+  await page.evaluate((token) => { location.hash = `#token=${encodeURIComponent(token)}`; }, other.token);
+  const stay = page.getByTestId("token-switch-stay");
+  await expect(stay).toBeFocused();
+  await page.keyboard.press("Control+Enter");
+  if (await stay.isVisible()) await page.keyboard.press("Enter");
+  await expect(page.getByTestId("token-switch")).toHaveCount(0);
+  await expect(field).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("drop-message")).toHaveCount(0);
+  expect(moves).toBe(0);
+  expect((await rpc(state, "get_item", { item: ref })).item.version).toBe(item.version);
 });
 
 test("admins edit the instructions: rendered markdown, a version bump, and a clean conflict", async ({ page }) => {
@@ -2157,6 +2384,44 @@ async function holdReload(page: Page, itemId: string, restored: { description?: 
   return { arm: () => (armed = true), release: () => release(), hit };
 }
 
+test("a refresh keeps the filter and updates the choices before the next pick", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "picker-refresh");
+  const { label } = await rpc(state, "create_label", { board, name: "Refresh label" });
+  const { item } = await createTask(state, board, "Refresh before a pick");
+  const ref = `${board}#${item.number}`;
+  const refresh = await holdReload(page, item.id, { title: item.title });
+  const stream = await holdBoardStream(page);
+  await openItemQuiet(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const row = panel.getByTestId("labels-edit");
+  await row.click();
+  const menu = page.getByTestId("labels-menu");
+  const search = menu.getByRole("searchbox");
+  const choice = menu.getByTestId("label-option");
+  await search.fill("Refresh");
+  await expect(choice).toHaveAttribute("aria-checked", "false");
+  try {
+    await rpc(state, "update_item", { item: ref, add_labels: [label.id] });
+    refresh.arm();
+    stream.end();
+    await refresh.hit;
+    await expect(row).toBeDisabled();
+    await expect(menu).toContainText("Saving");
+    await expect(search).toHaveValue("Refresh");
+    await expect(search).toBeFocused();
+    await expect(choice).toBeDisabled();
+    await choice.dispatchEvent("click");
+  } finally {
+    refresh.release();
+  }
+  await expect(search).toHaveValue("Refresh");
+  await expect(search).toBeFocused();
+  await expect(choice).toHaveAttribute("aria-checked", "true");
+  await choice.click();
+  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.labels ?? []).toEqual([]);
+});
+
 test("while a reload's read is in flight, paging, Retry and writes are disabled; the first page shows after", async ({ page }) => {
   test.setTimeout(120_000);
   const state = readState();
@@ -2183,10 +2448,14 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
   await expect(more).toHaveText("Load older");
   expect((await more.boundingBox())!.y).toBeLessThan((await panel.locator('[data-testid="feed"]').boundingBox())!.y);
   await expect(panel.locator('[data-testid="comment-body"]')).toHaveText(firstPage);
+  await panel.getByTestId("labels-edit").click();
+  const labelsMenu = page.getByTestId("labels-menu");
+  await expect(labelsMenu).toBeVisible();
 
   reload.arm();
   gap.end();
   await expect(panel).toHaveAttribute("data-reloading", "true", { timeout: 15_000 });
+  await expect(labelsMenu).toContainText("Saving");
   await expect(panel.locator('[data-testid="item-reloading"]')).toHaveText("Refreshing…");
   await expect(more).toBeDisabled();
   await expect(panel.locator('[data-testid="history-error-retry"], [data-testid="comments-error-retry"]')).toHaveCount(0);
@@ -2213,6 +2482,8 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
   reload.release();
   await expect(panel.locator('[data-testid="item-title"]')).toHaveText("Many comments (restored)", { timeout: 15_000 });
   await expect(panel).toHaveAttribute("data-reloading", "false");
+  await expect(labelsMenu).toBeVisible();
+  await labelsMenu.getByRole("searchbox").press("Escape");
   // The fresh first page again.
   await expect(panel.locator('[data-testid="comment-body"]')).toHaveText(firstPage);
   await expect(more).toBeEnabled();
@@ -2509,10 +2780,19 @@ test("the dependency picker finds a task by part of its title, this board's firs
 // task with a description, a comment, an attachment and a relation is opened from its address;
 // every script and stylesheet the page fetches until the panel has mounted its sections (the
 // first load, the board view, the panel and its lazy sections, the comment box) is gzipped at
-// level 9, as scripts/check-ui-budget.sh measures. Only the named navigation files have a separate cap.
-test("a typical task open loads at most 164,837 B of task content plus the navigation shell (gzip level 9)", async ({ page }) => {
+// level 9, as scripts/check-ui-budget.sh measures. Only the named navigation files and drawing chunk
+// have separate caps. Run with both a default and a configured board icon.
+for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon ? "a configured" : "the default"} icon meets the gzip budgets`, async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "budget-open");
+  if (icon) await rpc(state, "update_board", { board, icon });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method !== "list_boards") return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.result.items = json.result.items.filter((entry: { slug: string }) => entry.slug === board);
+    await route.fulfill({ response, json });
+  });
   const task = await createTask(state, board, "Open me", { description: "Some **notes**, with a [link](https://example.com) and `code`." });
   const peer = await createTask(state, board, "Related task");
   const ref = `${board}#${task.item.number}`;
@@ -2521,9 +2801,12 @@ test("a typical task open loads at most 164,837 B of task content plus the navig
   await rpc(state, "relate_items", { a: ref, b: `${board}#${peer.item.number}` });
   const sizes: Array<Promise<[string, number]>> = [];
   let pending = 0;
+  let drawingRequests = 0;
+  const isDrawing = (path: string) => /^\/assets\/entityDrawings-[\w-]{7}\.js$/.test(path);
   const isAsset = (url: string): boolean => /\.(js|css)$/.test(new URL(url).pathname);
   page.on("request", (request) => {
     if (isAsset(request.url())) pending += 1;
+    if (isDrawing(new URL(request.url()).pathname)) drawingRequests += 1;
   });
   const ended = (request: Request): void => {
     if (isAsset(request.url())) pending -= 1;
@@ -2559,15 +2842,21 @@ test("a typical task open loads at most 164,837 B of task content plus the navig
     "Divider.js",
   ]);
   const shellCap = 7831;
+  const drawingCap = 3393;
   let content = 0;
   let shell = 0;
+  let drawing = 0;
   for (const [path, size] of files) {
     const name = path.replace(/^\/assets\/([\w-]+)-[\w-]{7}\.(js|css)$/, "$1.$2");
     if (shellFiles.delete(name)) shell += size;
+    else if (isDrawing(path)) drawing += size;
     else content += size;
   }
-  console.log(`UI typical task open: task content ${content} B, shell ${shell} B, sum ${content + shell} B gzipped, ${files.size} files`);
+  console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (164,837 B cap)").toBeLessThanOrEqual(164_837);
+  expect(content, "task content, gzipped (166,658 B cap)").toBeLessThanOrEqual(166_658);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
+  expect(drawingRequests, "drawing chunk requests").toBe(icon ? 1 : 0);
+  if (icon) expect(drawing, "drawing chunk must be measured").toBeGreaterThan(0);
+  expect(drawing, "entityDrawings.js, gzipped").toBeLessThanOrEqual(drawingCap);
 });

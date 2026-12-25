@@ -152,6 +152,7 @@ delivery, connect as the owner. Apply these changes to enable favorites,
 board, item and comment deletes, and revision purges:
 
 ```sql
+BEGIN;
 GRANT SELECT, INSERT, DELETE ON SCHEMA.favorites TO RUNTIME;
 GRANT DELETE ON SCHEMA.boards, SCHEMA.instruction_revisions TO RUNTIME;
 GRANT UPDATE (data, redacted) ON SCHEMA.events TO RUNTIME;
@@ -161,6 +162,7 @@ REVOKE UPDATE ON SCHEMA.deliveries FROM RUNTIME;
 GRANT UPDATE (state, created_at, next_at, batch_key, batch_data, attempt,
     started_at, finished_at, failing_ms, interval_at, waits, lane)
     ON SCHEMA.deliveries TO RUNTIME;
+COMMIT;
 ```
 
 ## Run `boardd migrate`
@@ -352,6 +354,13 @@ exits 3. The lock does not replace the offline upgrade.
   server sessions on its own, and the end of the writer and the release
   of the lock can be at different times. The result of a COMMIT that
   the server did not acknowledge can be unknown to the caller.
+- **Read outage:** an unresolved COMMIT can hold the write lock and block
+  all reads, including token checks. Readers share a five-second barrier
+  attempt and reuse a failure for 250 ms. Set the role keepalives below to
+  limit the outage if the server loses contact with the client.
+  A stream closes after five seconds of recovery. Resume from its cursor.
+- **COMMIT deadline:** the writer closes its session if COMMIT takes more
+  than 30 seconds. The result is an unknown write outcome.
 - **Server-side keepalives:** the `ALTER ROLE` lines above for both the
   `OWNER` and the `RUNTIME` role make the server probe an idle client
   every 10 seconds after 30 seconds, and end the session after 3 missed

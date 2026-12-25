@@ -36,6 +36,67 @@ async function stillSameDocument(page: Page): Promise<void> {
   expect(await page.evaluate(() => (window as unknown as { __inboxMark?: number }).__inboxMark)).toBe(1);
 }
 
+for (const scenario of ["hosted reset", "local reset", "replaying reconnect", "overflow digest"] as const) {
+  const reloads = scenario === "hosted reset";
+  test(`an inbox ${scenario} ${reloads ? "reloads" : "keeps"} the page`, async ({ page }) => {
+    const state = readState();
+    const board = await createBoard(state, "inbox-resume");
+    const reader = await newAgent(state, "inbox-resume", "human");
+    await joinBoard(state, board, reader);
+    if (scenario !== "local reset") await page.route("**/api/v1/hello", async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.manifest.features.push("board.join_requires_grant");
+      await route.fulfill({ response, json });
+    });
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const stream = (url: URL) => url.pathname === "/api/v1/inbox/events";
+    await page.route(stream, async (route) => {
+      await held;
+      if (scenario === "replaying reconnect") return route.abort();
+      const after = route.request().headers()["last-event-id"];
+      let body = 'event: reset\ndata: {"reason":"snapshot_required"}\n\n';
+      if (scenario === "overflow digest") {
+        const { events: [event] } = await rpc(state, "inbox_after", { after, limit: 1 }, reader);
+        event.data.message.topic = "overflow";
+        body = `id: ${event.cursor}\nevent: ${event.kind}\ndata: ${JSON.stringify(event)}\n\n`;
+      }
+      await route.fulfill({ contentType: "text/event-stream", body });
+    }, { times: 1 });
+    const first = page.waitForRequest((request) => stream(new URL(request.url())));
+    try {
+      await openBoard(page, state, board, reader);
+      const after = (await first).headers()["last-event-id"];
+      await markDocument(page);
+      const reset = scenario.endsWith("reset");
+      if (!reset) await rpc(state, "send_message", { recipients: [reader.agent.name], body: "Inbox replay message" });
+      if (reloads) {
+        const navigation = page.waitForRequest(
+          (request) => request.isNavigationRequest() && request.frame() === page.mainFrame(), { timeout: 8_000 },
+        );
+        release();
+        await navigation;
+        await expect(page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true })).toBeVisible();
+        return;
+      }
+      const replaying = scenario === "replaying reconnect";
+      const resumed = page.waitForRequest((request) => {
+        if (!request.url().endsWith("/api/v1/rpc")) return false;
+        const call = request.postDataJSON();
+        return replaying ? call.method === "inbox_after" && call.params.after === after : call.method === "list_inbox";
+      });
+      release();
+      await resumed;
+      await inboxReady(page, reset ? 0 : 1);
+      await stillSameDocument(page);
+    } finally {
+      release();
+    }
+  });
+}
+
 /** A board with one task the reader subscribes to, and a commenter who joined it. */
 async function subscribedTask(state: E2EState) {
   const reader = await newAgent(state, "inbox-reader", "human", "Rita Reader");

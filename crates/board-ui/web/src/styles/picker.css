@@ -85,6 +85,13 @@
   white-space: nowrap;
 }
 
+.board-item .ui-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--fg-secondary);
+}
+
 .board-item-name {
   font-weight: var(--font-weight-medium);
 }

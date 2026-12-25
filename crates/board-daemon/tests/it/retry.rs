@@ -39,6 +39,9 @@ pub(super) struct GateStore {
     credential_gate: AtomicBool,
     before_credential_gate: AtomicBool,
     delete_before_create: Option<ItemId>,
+    report_unknown_create: bool,
+    report_unknown_touch: AtomicBool,
+    report_unknown_upload: bool,
     key_miss_gate: AtomicBool,
     ledger: LedgerGate,
 }
@@ -69,6 +72,9 @@ impl GateStore {
             credential_gate: AtomicBool::new(false),
             before_credential_gate: AtomicBool::new(false),
             delete_before_create: None,
+            report_unknown_create: false,
+            report_unknown_touch: AtomicBool::new(false),
+            report_unknown_upload: false,
             key_miss_gate: AtomicBool::new(false),
             ledger: LedgerGate::default(),
         }
@@ -83,6 +89,12 @@ impl GateStore {
     /// Fails idempotency lookup `number` (0 is the first) once.
     pub(super) fn fail_lookup(mut self, number: usize) -> Self {
         self.ledger.fail = Some(number);
+        self
+    }
+
+    pub(super) fn report_unknown_upload(mut self) -> Self {
+        self.report_unknown_upload = true;
+        self.committed.notify_one();
         self
     }
 
@@ -422,6 +434,9 @@ impl Store for GateStore {
         agent: board_core::AgentId,
         now: Timestamp,
     ) -> Result<(), StoreError> {
+        if self.report_unknown_touch.swap(false, Ordering::Relaxed) {
+            return Err(StoreError::WriteOutcomeUnknown);
+        }
         self.inner.touch_agent(agent, now).await
     }
 
@@ -907,7 +922,12 @@ impl Store for GateStore {
                 .delete_item(&deletion, id, false, false, Precondition::default())
                 .await?;
         }
-        self.inner.create_item(ctx, item, key_fingerprint).await
+        let written = self.inner.create_item(ctx, item, key_fingerprint).await?;
+        if self.report_unknown_create {
+            Err(StoreError::WriteOutcomeUnknown)
+        } else {
+            Ok(written)
+        }
     }
     async fn replay_item_key(
         &self,
@@ -1121,7 +1141,11 @@ impl Store for GateStore {
         ctx: &WriteCtx,
         new: board_store::NewAttachment,
     ) -> Result<Written<board_core::Attachment>, StoreError> {
-        self.inner.add_attachment(ctx, new).await
+        let written = self.inner.add_attachment(ctx, new).await?;
+        if self.report_unknown_upload {
+            return Err(StoreError::WriteOutcomeUnknown);
+        }
+        Ok(written)
     }
     async fn delete_attachment(
         &self,
@@ -1229,6 +1253,130 @@ fn request(value: Value) -> TestResult<Request> {
     Ok(serde_json::from_value(value)?)
 }
 
+#[tokio::test]
+async fn sign_in_timestamp_preserves_list_and_keyed_claim_replies() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("board.db");
+    let store: Arc<dyn Store> =
+        Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    let normal = Board::new(Arc::clone(&store), meta());
+    let registered = normal
+        .dispatch(
+            request(json!({"method":"register_agent","params":{"name":"reader"}}))?,
+            &ActorRef::LocalAdmin,
+        )
+        .await?;
+    let token = registered["token"].as_str().ok_or("expected a token")?;
+    let actor = normal.authenticate(token).await?.actor();
+    normal
+        .dispatch(
+            request(json!({"method":"create_board","params":{"slug":"work"}}))?,
+            &actor,
+        )
+        .await?;
+    let created = normal
+        .dispatch(
+            request(json!({
+                "method":"create_item","params":{"board":"work","kind":"task","title":"Task"}
+            }))?,
+            &actor,
+        )
+        .await?;
+    let item = &created["item"]["id"];
+    let mut ok = Vec::new();
+    for (rpc, item_pointer) in [
+        (
+            json!({"method":"list_items","params":{"board":"work","kind":"task"}}),
+            "/result/items/0/id",
+        ),
+        (
+            json!({
+                "method":"claim_item","params":{"item":item},
+                "meta":{"idempotency_key":"claim"}
+            }),
+            "/result/item/id",
+        ),
+    ] {
+        let gate = GateStore::around(Arc::clone(&store));
+        gate.report_unknown_touch.store(true, Ordering::Relaxed);
+        gate.committed.notify_one();
+        let gate = Arc::new(gate);
+        let board = Board::new(gate.clone(), meta());
+        let result = match board.authenticate(token).await {
+            Ok(auth) => board.dispatch(request(rpc)?, &auth.actor()).await,
+            Err(error) => Err(error),
+        };
+        assert!(!gate.report_unknown_touch.load(Ordering::Relaxed));
+        let response = match result {
+            Ok(value) => board_protocol::Response::Ok(value),
+            Err(error) => board_protocol::Response::Err(error),
+        };
+        let reply = serde_json::to_value(response)?;
+        let success = reply["ok"].as_bool();
+        ok.push(success);
+        if success == Some(true) {
+            let item_matches = reply.pointer(item_pointer) == Some(item);
+            assert!(item_matches, "expected the requested item");
+            if item_pointer == "/result/item/id" {
+                assert_eq!(reply["result"]["item"]["owner"]["name"], "reader");
+            }
+        }
+    }
+    assert_eq!(ok, [Some(true), Some(true)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_create_reply_permits_retry_only_with_an_idempotency_key() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("board.db");
+    let store = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    let actor = test_actor(store.as_ref()).await?;
+    let mut gate = GateStore::around(store);
+    gate.report_unknown_create = true;
+    gate.committed.notify_one();
+    let board = Board::new(Arc::new(gate), meta());
+    board
+        .dispatch(
+            request(json!({"method":"create_board","params":{"slug":"work"}}))?,
+            &actor,
+        )
+        .await?;
+
+    for keyed in [false, true] {
+        let mut write =
+            json!({"method":"create_item","params":{"board":"work","kind":"task","title":"Task"}});
+        if keyed {
+            write["meta"] = json!({"idempotency_key":"create"});
+        }
+        let write = request(write)?;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            board.dispatch(write.clone(), &actor),
+        )
+        .await?;
+        let Err(error) = reply else {
+            return Err("expected an error reply".into());
+        };
+        let reply = serde_json::to_value(board_protocol::Response::Err(error))?;
+        assert_eq!(reply["error"]["code"], "unavailable");
+        let outcome_is_unknown = reply["error"]["details"]["outcome"] == "unknown";
+        assert!(outcome_is_unknown, "expected unknown outcome");
+        assert_eq!(reply["error"]["retryable"], keyed);
+        let message_matches =
+            reply["error"]["message"] == "This may have been stored. Read first, then decide.";
+        assert!(message_matches, "expected the read-first message");
+
+        if keyed {
+            let replay =
+                tokio::time::timeout(Duration::from_secs(5), board.dispatch(write, &actor))
+                    .await??;
+            assert_eq!(replay["replayed"], true);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retries_lookup_again_when_a_concurrent_delete_removes_the_reference() -> TestResult {
     let temp = tempfile::tempdir()?;
@@ -1253,6 +1401,9 @@ async fn retries_lookup_again_when_a_concurrent_delete_removes_the_reference() -
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
+        report_unknown_create: false,
+        report_unknown_touch: AtomicBool::new(false),
+        report_unknown_upload: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
@@ -1885,6 +2036,9 @@ async fn key_deleted_between_lookup_and_create_cannot_insert_with_unresolved_def
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: Some(id),
+        report_unknown_create: false,
+        report_unknown_touch: AtomicBool::new(false),
+        report_unknown_upload: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
@@ -1963,6 +2117,9 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
+        report_unknown_create: false,
+        report_unknown_touch: AtomicBool::new(false),
+        report_unknown_upload: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
@@ -2089,6 +2246,9 @@ async fn cancelled_credential_requests_still_revoke_after_commit() -> TestResult
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
+        report_unknown_create: false,
+        report_unknown_touch: AtomicBool::new(false),
+        report_unknown_upload: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
@@ -2187,6 +2347,9 @@ async fn held_self_rotation_cannot_replace_an_admin_rotation_or_disable() -> Tes
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
+        report_unknown_create: false,
+        report_unknown_touch: AtomicBool::new(false),
+        report_unknown_upload: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
@@ -2283,6 +2446,9 @@ async fn key_created_after_preflight_miss_replays_across_reference_changes() -> 
             credential_gate: AtomicBool::new(false),
             before_credential_gate: AtomicBool::new(false),
             delete_before_create: None,
+            report_unknown_create: false,
+            report_unknown_touch: AtomicBool::new(false),
+            report_unknown_upload: false,
             key_miss_gate: AtomicBool::new(true),
             ledger: LedgerGate::default(),
         });
@@ -2353,6 +2519,9 @@ async fn keyed_retry_replays_when_its_key_now_names_the_other_kind() -> TestResu
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
+        report_unknown_create: false,
+        report_unknown_touch: AtomicBool::new(false),
+        report_unknown_upload: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });

@@ -9,7 +9,7 @@ use std::{
 };
 
 use board_core::{BoardId, Cursor, Event, Seq, StoreId};
-use board_store::{EventFeed, EventFilter, FeedError, Store, StoreError};
+use board_store::{EventFeed, EventFilter, FeedError, Store, StoreError, replay_read};
 use futures::{Stream, StreamExt, stream};
 
 const REPLAY_PAGE_SIZE: u32 = 500;
@@ -84,6 +84,7 @@ impl EventHub {
             replay_until: None,
             replay: VecDeque::new(),
             replay_page_start: None,
+            recovery_deadline: None,
             generation,
             initialized: false,
             done: false,
@@ -124,6 +125,7 @@ struct Subscription {
     replay_until: Option<Cursor>,
     replay: VecDeque<Arc<Event>>,
     replay_page_start: Option<Seq>,
+    recovery_deadline: Option<tokio::time::Instant>,
     /// The store's finished redaction generation, noted before the oldest
     /// copy that this subscription may still hand off: the first read, or
     /// the last reload. The replay page and the feed queue share it.
@@ -210,10 +212,12 @@ impl Subscription {
                 // hold events copied before a delete that commits before this
                 // read, and they are checked against this same generation.
                 // Only a reload, which drops every buffered copy, notes it.
-                match self
-                    .store
-                    .events_after(&self.cursor, &self.filter, REPLAY_PAGE_SIZE)
-                    .await
+                match replay_read(
+                    self.recovery_deadline,
+                    self.store
+                        .events_after(&self.cursor, &self.filter, REPLAY_PAGE_SIZE),
+                )
+                .await
                 {
                     Ok(events) if events.is_empty() => {
                         // No matching events remain before the captured head.
@@ -242,6 +246,7 @@ impl Subscription {
                 continue;
             }
 
+            self.recovery_deadline = None;
             match self.feed.recv().await {
                 Ok(event) => {
                     if event.seq <= self.cursor.seq {
@@ -279,10 +284,16 @@ impl Subscription {
                     // This synchronous handoff must precede all reads so writes
                     // during recovery are either replayed or buffered here.
                     self.feed = self.store.feed();
+                    self.recovery_deadline = self.store.recovery_deadline();
                     self.replay.clear();
                     self.replay_until = None;
                     self.replay_page_start = None;
-                    match self.store.check_cursor(&self.cursor).await {
+                    match replay_read(
+                        self.recovery_deadline,
+                        self.store.check_cursor(&self.cursor),
+                    )
+                    .await
+                    {
                         Ok(()) => {}
                         Err(StoreError::SnapshotRequired) => {
                             return self.reset_to_head("head_after_lag_reset").await;
@@ -333,7 +344,8 @@ impl Subscription {
 
     async fn initialize(&mut self) -> Option<HubItem> {
         if let Some(resume) = self.resume {
-            match self.store.check_cursor(&resume).await {
+            self.recovery_deadline = self.store.recovery_deadline();
+            match replay_read(self.recovery_deadline, self.store.check_cursor(&resume)).await {
                 Ok(()) => self.cursor = resume,
                 Err(StoreError::SnapshotRequired) => {
                     return self.reset_to_head("head_after_invalid_cursor").await;
@@ -364,7 +376,7 @@ impl Subscription {
     }
 
     async fn scoped_head(&mut self, operation: &'static str) -> Result<Cursor, Option<HubItem>> {
-        let read = async {
+        let read = replay_read(self.recovery_deadline, async {
             let head = self.store.head().await?;
             let allowed = if let Some(member) = self.filter.member {
                 let grants = self
@@ -381,7 +393,7 @@ impl Subscription {
                 true
             };
             Ok((head, allowed))
-        }
+        })
         .await;
         match read {
             Ok((head, true)) => Ok(head),
@@ -397,7 +409,7 @@ impl Subscription {
     }
 
     async fn reset_to_head(&mut self, operation: &'static str) -> Option<HubItem> {
-        match self.store.head().await {
+        match replay_read(self.recovery_deadline, self.store.head()).await {
             Ok(head) => {
                 self.done = true;
                 Some(HubItem::Reset(head))
@@ -513,6 +525,7 @@ mod tests {
         replay_gates: Mutex<VecDeque<Arc<ReplayGate>>>,
         head_gates: Mutex<VecDeque<Arc<HeadGate>>>,
         replay_errors: Mutex<VecDeque<StoreError>>,
+        recovery_limit: Option<std::time::Duration>,
         gaps: board_store::StoreGaps,
         grants_only: bool,
     }
@@ -536,6 +549,7 @@ mod tests {
                 replay_gates: Mutex::new(VecDeque::new()),
                 head_gates: Mutex::new(VecDeque::new()),
                 replay_errors: Mutex::new(VecDeque::new()),
+                recovery_limit: None,
                 gaps: board_store::StoreGaps::default(),
                 grants_only: false,
             }
@@ -886,6 +900,11 @@ mod tests {
 
         fn feed(&self) -> EventFeed {
             EventFeed::from_messages(self.feed.subscribe())
+        }
+
+        fn recovery_deadline(&self) -> Option<tokio::time::Instant> {
+            self.recovery_limit
+                .map(|limit| tokio::time::Instant::now() + limit)
         }
 
         async fn head(&self) -> StoreResult<Cursor> {
@@ -1784,6 +1803,69 @@ mod tests {
         for seq in 3..=4 {
             let item = tokio::time::timeout(limit, resumed.next()).await.unwrap();
             assert_eq!(event_seq(item), seq);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_without_a_deadline_keeps_the_stream_open() {
+        let store = Arc::new(TestStore::new());
+        let hub = EventHub::new(store.clone());
+        let mut live = Box::pin(hub.subscribe(EventFilter::default(), None));
+        assert!(futures::poll!(live.next()).is_pending());
+
+        let gate = Arc::new(ReplayGate::new());
+        store.arm_replay(Arc::clone(&gate));
+        store.record(None, None);
+        store.feed.send(FeedMessage::Resync).unwrap();
+
+        let mut next = Box::pin(live.next());
+        assert!(futures::poll!(&mut next).is_pending());
+        gate.entered.notified().await;
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        assert!(futures::poll!(&mut next).is_pending());
+        gate.release.notify_one();
+        assert_eq!(event_seq(next.await), 1);
+
+        store.append(None, None);
+        assert_eq!(event_seq(live.next().await), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_deadline_ends_the_stream_at_the_client_cursor() {
+        for resync in [true, false] {
+            let store = Arc::new(TestStore {
+                recovery_limit: Some(std::time::Duration::from_secs(5)),
+                ..TestStore::new()
+            });
+            let hub = EventHub::new(store.clone());
+            let mut live = Box::pin(hub.subscribe(EventFilter::default(), None));
+            assert!(futures::poll!(live.next()).is_pending());
+            let first = store.append(None, None);
+            assert_eq!(event_seq(live.next().await), 1);
+            let cursor = Cursor {
+                store_id: store.store_id,
+                seq: first.seq,
+                tag: first.tag,
+            };
+            let gate = Arc::new(ReplayGate::new());
+            store.arm_replay(Arc::clone(&gate));
+            if resync {
+                store.record(None, None);
+                store.feed.send(FeedMessage::Resync).unwrap();
+            } else {
+                for _ in 0..3 {
+                    store.append(None, None);
+                }
+            }
+            let mut next = Box::pin(live.next());
+            assert!(futures::poll!(&mut next).is_pending());
+            gate.entered.notified().await;
+            assert!(matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(6), next).await,
+                Ok(None)
+            ));
+            let mut resumed = Box::pin(hub.subscribe(EventFilter::default(), Some(cursor)));
+            assert_eq!(event_seq(resumed.next().await), 2);
         }
     }
 

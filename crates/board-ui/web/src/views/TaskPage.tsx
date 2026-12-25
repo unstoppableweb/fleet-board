@@ -12,7 +12,6 @@ import { registerShortcut } from "../ui/shortcuts";
 import { IconButton } from "../ui/Button";
 import { BoardsIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, MoreIcon } from "../ui/icons";
 import { dismissPending, type ItemAction } from "./itemActions";
-import { lazyPanel } from "./lazy";
 import "../styles/task-page.css";
 import { writeClipboard } from "../egress";
 
@@ -85,9 +84,11 @@ export function pageLink(hash: string): string {
 
 export type CopyAction = "copy-ref" | "copy-branch" | "copy-link";
 type ActionProps = {
+  disabled: () => boolean;
   available: (action: ItemAction) => boolean;
   act: (action: ItemAction, trigger: HTMLElement) => void;
   failed: () => void;
+  beforeOpen: () => void;
 };
 
 export interface PageHeaderProps {
@@ -108,29 +109,40 @@ export interface PageHeaderProps {
   /** Says what was copied (or that copying failed). */
   notify: (text: string, ok: boolean) => void;
   actions: ActionProps;
-  /** Favorite and status feedback. */
   children?: JSX.Element;
 }
 
-const ItemActions = lazyPanel(() => import("./ItemActionsMenu").then((m) => m.default), "the menu", (p) => {
-  p.close();
-  p.failed();
-}, (p) => {
-  onCleanup(dismissPending(p.anchor(), p.close));
-  return null;
-});
-
-/** The menu and its icons load on the first open. */
 export function ItemActionsTrigger(p: ActionProps & { copy?: (id: CopyAction) => void }): JSX.Element {
   let trigger!: HTMLButtonElement;
   const [open, setOpen] = createSignal(false);
+  const [menu, setMenu] = createSignal<typeof import("./ItemActionsMenu").default>();
+  const close = (): void => { setOpen(false); };
+  createEffect(() => {
+    if (!open() || menu()) return;
+    const stop = dismissPending(trigger, close);
+    let active = true;
+    onCleanup(() => {
+      active = false;
+      stop();
+    });
+    void import("./ItemActionsMenu").then(
+      (module) => { if (active) setMenu(() => module.default); },
+      () => { if (active) { close(); p.failed(); } },
+    );
+  });
   return (
     <>
       <IconButton ref={(el) => (trigger = el)} size="sm" label="More actions" icon={MoreIcon} testid="item-actions"
-        aria-haspopup="menu" aria-expanded={open()} onClick={() => setOpen(!open())} />
-      <Show when={open()}>
-        <ItemActions anchor={() => trigger} close={() => setOpen(false)} available={p.available}
-          act={(id) => p.act(id, trigger)} copy={p.copy} failed={p.failed} />
+        aria-haspopup="menu" aria-expanded={open()} disabled={!open() && p.disabled()} onClick={() => {
+          if (!open()) p.beforeOpen();
+          setOpen(!open());
+        }} />
+      <Show when={open() ? menu() : undefined}>
+        {(loaded) => {
+          const Menu = loaded();
+          return <Menu anchor={() => trigger} close={close} available={p.available}
+            act={(id) => p.act(id, trigger)} copy={p.copy} />;
+        }}
       </Show>
     </>
   );
@@ -215,7 +227,7 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
       </nav>
       {props.children}
       <Show when={!props.blocked}>
-        <ItemActionsTrigger available={props.actions.available} act={props.actions.act} failed={props.actions.failed} copy={(id) => copies[id]()} />
+        <ItemActionsTrigger {...props.actions} copy={(id) => copies[id]()} />
       </Show>
       <span class="spacer" />
       <Show when={props.siblings}>

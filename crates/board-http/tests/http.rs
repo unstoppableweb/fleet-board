@@ -1,5 +1,7 @@
 //! Real HTTP/1.1 transport tests over both listeners, with isolated databases.
 
+#[path = "http/sqlite_commit.rs"]
+mod sqlite_commit;
 #[path = "http/wiki_write.rs"]
 mod wiki_write;
 
@@ -11006,7 +11008,8 @@ async fn hosted_read_messages_keeps_a_readable_moved_task_but_hides_the_notice_t
 
 /// A join, instruction or role notice names a board and no item. After the
 /// grant on that board ends, `read_messages` (a first run and a keyed
-/// replay), `inbox_hook`, `list_inbox` and `inbox_after` give no board
+/// replay), `inbox_hook`, `list_inbox`, `inbox_after` and the
+/// `/api/v1/inbox/events` stream give no board
 /// reference, subject, text or saved instructions. A member with the grant
 /// reads each notice as stored. The removal notice keeps its board and
 /// subject and gives the number of the claims with no task key or title,
@@ -11072,10 +11075,32 @@ async fn hosted_inbox_hides_a_board_notice_after_the_grant_on_its_board_ends() -
         .filter(|event| event["kind"] == "message_received")
         .map(|event| event["data"]["message"].clone())
         .collect();
+    let cursor = before.as_str().ok_or("cursor")?;
+    let path = format!("/api/v1/inbox/events?after={cursor}");
+    let bearer = format!("Bearer {token}");
+    let mut stream = h.tcp(&path, &[("Authorization", &bearer)]).await?;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let mut parser = SseParser::new();
+    let mut sent: Vec<Value> = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sent.iter().filter(|row| ids.contains(&row["id"])).count() < ids.len() {
+            let frame = stream.body_mut().frame().await.ok_or("stream ended")??;
+            for message in parser.feed(&frame.into_data().unwrap_or_default()) {
+                let event: Value = serde_json::from_str(&message.data)?;
+                if event["kind"] == "message_received" {
+                    sent.push(event["data"]["message"].clone());
+                }
+            }
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    drop(stream);
     let full = [&replay, &fresh].map(|reply| (reply["result"]["messages"].as_array(), true));
     let summaries = [
         (listed["result"]["items"].as_array(), false),
         (Some(&streamed), false),
+        (Some(&sent), false),
     ];
     for (rows, has_body) in full.into_iter().chain(summaries) {
         let rows: Vec<&Value> = rows

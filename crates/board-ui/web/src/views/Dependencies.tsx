@@ -152,6 +152,7 @@ export function DependenciesSection(p: {
       title={dep.title} board={dep.board && (dep.board.name ?? "Another board")} category={status(dep)?.category ?? (dep.done ? "done" : "unknown")}
       status={status(dep)?.name ?? (dep.done ? "Done" : "Open")} testid={testid} />
   );
+  const visible = (): boolean => deps().length > 0 || dependents().length > 0 || adder.open();
   return (
     <section class="item-section" aria-label="Task dependencies" data-testid="deps-section" hidden={deps().length === 0 && dependents().length === 0 && !adder.open()}>
       <Show when={deps().length || adder.open()}>

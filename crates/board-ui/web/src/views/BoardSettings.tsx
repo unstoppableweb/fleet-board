@@ -8,6 +8,7 @@
 // Linear's team settings: a section nav on the left, one section at a time,
 // the danger zone at the end of General.
 import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX } from "solid-js";
+import { reloadOnAccessEnd } from "../accessEnd";
 import { Button } from "../ui/Button";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
 import { errorCode, errorReason, newIdempotencyKey, type ApiClient } from "../api/client";
@@ -438,6 +439,7 @@ function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; control
 
 function Members(props: {
   ctx: SettingsCtx;
+  rpc: ApiClient["rpc"];
   list: MembersList;
   tick: () => void;
   presence: PresenceUi | null;
@@ -499,9 +501,9 @@ function Members(props: {
       if (result === undefined) return;
       if (props.ctx.accept(result)) {
         props.list.applyLeft(id, result.cursor);
-        // Removing oneself is leaving: the page turns read-only.
         if (id === props.self) props.ctx.store.applyMembership(false, cursorSeq(result.cursor));
       }
+      if (id === props.self) reloadOnAccessEnd(props.rpc);
       if (removing()?.agent.id === id) setRemoving(null);
     });
   };
@@ -1197,6 +1199,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
                 <Match when={section() === "members"}>
                   <Members
                     ctx={ctx}
+                    rpc={props.client.rpc}
                     list={members}
                     tick={tick}
                     presence={props.presence}

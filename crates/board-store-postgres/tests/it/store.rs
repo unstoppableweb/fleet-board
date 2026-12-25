@@ -44,7 +44,10 @@ cases! {
     writer_recovers_after_plan_invalidation_and_reconnect,
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     first_read_waits_for_the_workspace_lock,
+    recovery_readers_share_the_barrier_result, recovery_reuses_readers_after_rollback,
+    commit_deadline_requests_replay,
     recovery_reads_events_after_commit, recovery_reads_no_events_after_rollback,
+    commit_cancel_reports_unknown_outcome, fatal_commit_conflict_has_no_retry_hint, localized_fatal_commit_conflict_has_no_retry_hint,
     recovery_publishes_only_durable_rows, recovery_snapshot_follows_the_workspace_lock,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
@@ -123,7 +126,7 @@ mod items {
     // The cases that these item methods carry end to end. The others need
     // methods that this backend does not have yet.
     contracts! {
-        board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
+        board_delete_favorites_contract, board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
         default_categories_contract, due_write_contract, estimate_write_contract,
         expired_item_owner_release_contract, favorites_contract, heartbeat_idempotency_contract,
         heartbeat_steal_race_contract, hosted_existing_key_replay_contract,
@@ -205,7 +208,8 @@ mod items {
         delivery_wait_accounting_contract,
         hosted_delivery_scope_contract, hosted_delivery_watch_contract,
         hosted_notice_scope_contract, hosted_duplicate_summary_contract,
-        wait_delivery_source_deletion_contract,
+        hosted_delivery_notice_text_contract, wait_delivery_source_deletion_contract,
+        hosted_new_comment_notice_grant_contract,
         hosted_delivery_retry_scope_contract,
         hosted_wait_delivery_retry_contract,
         attachment_usage_contract, attachment_quota_contract, delete_blob_erasure_contract,
@@ -2482,12 +2486,14 @@ mod graph {
     use std::{error::Error, future::Future, sync::Arc, time::Duration};
 
     use board_core::{
-        ActivityScope, AgentLookup, AnswerWait, BoardId, BoardRef, CommentKind, ConflictReason,
-        Event, EventBody, EventKind, ItemId, ItemRef, PageRequest, SetWaiting, WaitState,
+        ActivityScope, ActorRef, AgentLookup, AgentPatch, AnswerWait, BoardId, BoardRef,
+        CommentKind, ConflictReason, DeliveryChannelRegistration, DeliveryContent, Event,
+        EventBody, EventKind, ItemId, ItemRef, MessageBody, MessageRef, PageRequest, SetWaiting,
+        Timestamp, WaitState,
         input::{ItemPatch, MarkDuplicate, Precondition},
     };
     use board_store::{
-        Store, StoreError, WriteCtx,
+        ChannelExclusion, DeliveryOutcome, SendMessage, Store, StoreError, WriteCtx,
         write_scope::{Target, run},
     };
     use board_store_postgres::{conformance_store, store_tests::capturing_store};
@@ -2525,11 +2531,32 @@ mod graph {
     }
 
     #[test]
-    fn delete_redacts_all_history_and_keyed_result_batches() -> TestResult {
+    fn delete_redacts_history_with_batched_scans() -> TestResult {
         let workspace = workspace()?;
         let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
         runtime()?.block_on(async {
             let owner = agent(&store, "history-owner", 41).await?;
+            let recipient = id(&owner)?;
+            store
+                .update_agent(
+                    &WriteCtx {
+                        actor: ActorRef::LocalAdmin,
+                        ..owner.clone()
+                    },
+                    recipient,
+                    AgentPatch {
+                        delivery_channels: Some(vec![DeliveryChannelRegistration::Exec {
+                            argv: vec!["relay".to_owned()],
+                            cwd: None,
+                            timeout_secs: 30,
+                            env: vec![],
+                            content: DeliveryContent::Notice,
+                            escalate_to: None,
+                        }]),
+                        ..AgentPatch::default()
+                    },
+                )
+                .await?;
             let board = board(&store, &owner, "history-batches").await?;
             let item = task(&store, &owner, board, "original").await?;
             let before = store.get_item(item).await?.cursor;
@@ -2541,12 +2568,53 @@ mod graph {
                     .update_item(&ctx, item, patch.clone(), Precondition::default())
                     .await?;
                 writes.push((ctx, patch));
+                store
+                    .send_message(
+                        &owner,
+                        SendMessage {
+                            recipients: vec![recipient],
+                            subject: None,
+                            body: MessageBody::parse("Check this item")?,
+                            reference: Some(MessageRef {
+                                board: Some(board),
+                                item: Some(item),
+                                ..MessageRef::default()
+                            }),
+                            urgent: false,
+                        },
+                    )
+                    .await?;
+                let now = Timestamp(owner.now.0 + 60_000 + i64::from(index) * 1_000);
+                let batch = store
+                    .claim_delivery(now, &ChannelExclusion::default())
+                    .await?
+                    .ok_or("expected a frozen delivery batch")?;
+                store
+                    .finish_delivery(&batch, DeliveryOutcome::Delivered, now)
+                    .await?;
             }
-            let recording = capture.start("SELECT agent,key,result FROM");
+            let recording = capture.start("");
             store
                 .delete_item(&owner, item, false, false, Precondition::default())
                 .await?;
-            assert!(recording.take()?.len() > 1);
+            let statements = recording.take()?;
+            let count = |prefix: &str| {
+                statements
+                    .iter()
+                    .filter(|sql| sql.starts_with(prefix))
+                    .count()
+            };
+            // Four rows per page. A full page needs a final read to find the end.
+            assert_eq!(
+                [
+                    count("SELECT seq,item_id,data,board_id FROM"),
+                    count("SELECT recipient,seq,data FROM"),
+                    count("SELECT seq,batch_data FROM"),
+                    count("SELECT agent,key,result FROM"),
+                ],
+                [7, 4, 3, 3],
+                "scan counts for events, inbox events, deliveries, and keyed results"
+            );
             let events = store
                 .events_after(&before, &board_store::EventFilter::default(), 32)
                 .await?;
@@ -2554,7 +2622,7 @@ mod graph {
             for event in events {
                 if let EventBody::ItemUpdated { item, .. } = &event.body {
                     assert!(event.redacted);
-                    assert_eq!(item.title.as_str(), "(deleted item)");
+                    assert!(matches!(item.title.as_str(), "(deleted item)"));
                     count += 1;
                 }
             }
@@ -2564,7 +2632,7 @@ mod graph {
                     .update_item(&ctx, item, patch, Precondition::default())
                     .await?;
                 assert!(replay.replayed);
-                assert_eq!(replay.value.item.title.as_str(), "(deleted item)");
+                assert!(matches!(replay.value.item.title.as_str(), "(deleted item)"));
             }
             Ok(())
         })
@@ -2743,6 +2811,71 @@ mod graph {
         })??;
         assert_eq!(received, committed[0]);
         Ok(())
+    }
+
+    #[test]
+    fn favorite_delete_event_failure_rolls_back_item_and_board() -> TestResult {
+        let workspace = workspace()?;
+        let schema = &workspace.schema;
+        let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+        let runtime = runtime()?;
+        let (owner, source, item) = runtime.block_on(async {
+            let owner = agent(&store, "reader", 31).await?;
+            let source = board(&store, &owner, "delete-favorites").await?;
+            let item = task(&store, &owner, source, "Task").await?;
+            store.favorite(&owner, ItemRef::Id(item)).await?;
+            Ok::<_, Box<dyn Error>>((owner, source, item))
+        })?;
+        // Reject at commit so both DELETE paths already ran inside the transaction.
+        workspace
+            .migrator()?
+            .batch_execute(&format!(
+                "CREATE FUNCTION {schema}.reject_favorite() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE SQLSTATE '23P98'; END $$;
+                 CREATE CONSTRAINT TRIGGER reject_favorite AFTER INSERT ON {schema}.inbox_events
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                 WHEN (NEW.kind = 'favorites_changed')
+                 EXECUTE FUNCTION {schema}.reject_favorite()"
+            ))
+            .map_err(crate::harness::safe("set the deferred event constraint"))?;
+        runtime.block_on(async {
+            let recipient = id(&owner)?;
+            let before = store
+                .list_favorites(&owner.actor, false, None, None)
+                .await?;
+            assert_eq!(before.items, [item]);
+            let board_before = store.get_board(source).await?.value;
+            let item_before = store.get_item(item).await?.value;
+            let head = store.head().await?;
+            let mut shared = store.feed();
+            let mut private = store.inbox_feed();
+            for delete_board in [false, true] {
+                let result = if delete_board {
+                    store.delete_board(&owner, source).await
+                } else {
+                    store.delete_item(&owner, item, false, false, NONE).await
+                };
+                assert!(
+                    matches!(result, Err(StoreError::Internal(text)) if text.contains("23P98")),
+                    "expected the event constraint to reject delete (board={delete_board})"
+                );
+                assert_eq!(store.get_board(source).await?.value, board_before);
+                assert_eq!(store.get_item(item).await?.value, item_before);
+                assert_eq!(store.head().await?, head);
+                let after = store
+                    .list_favorites(&owner.actor, false, None, None)
+                    .await?;
+                assert_eq!(after.items, before.items);
+                assert_eq!(after.inbox_cursor, before.inbox_cursor);
+                let events = store
+                    .inbox_after(recipient, &before.inbox_cursor, 1)
+                    .await?;
+                assert_eq!(events.len(), 0);
+                assert_eq!(shared.drain_ready(1), board_store::DrainStatus::Idle);
+                assert_eq!(private.drain_ready(1), board_store::DrainStatus::Idle);
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -4218,10 +4351,12 @@ mod statements {
     use std::{future::Future, sync::Arc, time::Duration};
 
     use board_core::{
-        ItemId, PageRequest, RepointReason, Timestamp,
-        input::{MarkDuplicate, Precondition, SetOwner},
+        ActorRef, AgentPatch, CommentBody, CommentKind, DeliveryChannelRegistration,
+        DeliveryContent, DeliveryMessage, ItemId, ItemKind, PageRequest, Position, RepointReason,
+        SubscriptionLevel, Timestamp, Topic,
+        input::{MarkDuplicate, MoveTo, Precondition, SetOwner},
     };
-    use board_store::{Store, WriteCtx};
+    use board_store::{ChannelExclusion, DeliveryOutcome, Store, WriteCtx};
     use board_store_postgres::store_tests::{Capture, capturing_store};
     use serde_json::json;
 
@@ -4270,6 +4405,98 @@ mod statements {
                 let lookups = recording.take()?;
                 assert_eq!(lookups.len(), 2, "{rows} rows: {lookups:?}");
                 assert!(scoped == page, "{rows} rows: the reader holds the grant");
+            }
+            Ok(())
+        }))
+    }
+
+    /// One scoping pass of a delivery runs the same two statements, the
+    /// workspace check and one lookup, for 2 and for 40 comment and status
+    /// notices, and gives each its author or status names.
+    #[test]
+    fn delivery_scoping_statements_do_not_grow_with_the_notices() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        runtime()?.block_on(within(async {
+            let owner = agent(&store, "batch-owner", 92).await?;
+            let reader = agent(&store, "batch-reader", 93).await?;
+            let reader_id = reader.actor.id().ok_or("agent")?;
+            let board = board(&store, &owner, "batch-page").await?;
+            let item = input(json!({
+                "board": board, "kind": "task", "title": "Item",
+                "creator_level": "none", "subscribers": [reader_id],
+            }))?;
+            let item = store.create_item(&owner, item, None).await?.value.item.id;
+            let pre = Precondition::default;
+            let level = SubscriptionLevel::All;
+            store
+                .set_subscription_level(&reader, item, reader_id, level, pre())
+                .await?;
+            let channel = DeliveryChannelRegistration::Exec {
+                argv: vec!["/unused/test-relay".to_owned()],
+                cwd: None,
+                timeout_secs: 30,
+                env: vec![],
+                content: DeliveryContent::Notice,
+                escalate_to: None,
+            };
+            let patch = AgentPatch {
+                delivery_channels: Some(vec![channel]),
+                ..AgentPatch::default()
+            };
+            let admin = WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                ..owner.clone()
+            };
+            store.update_agent(&admin, reader_id, patch).await?;
+            let statuses = store.list_statuses(board, ItemKind::Task).await?.value;
+            let [first, second, ..] = statuses.as_slice() else {
+                return Err("two statuses expected".into());
+            };
+            let (mut now, mut moves) = (owner.now.0, 0);
+            for rounds in [1, 20] {
+                for _ in 0..rounds {
+                    let body = CommentBody::parse("Note")?;
+                    let kind = CommentKind::Comment;
+                    store
+                        .add_comment(&owner, item, body, kind, None, pre())
+                        .await?;
+                    // Each move changes the status, over both rounds.
+                    let status = if moves % 2 == 0 { second.id } else { first.id };
+                    moves += 1;
+                    let position = Position::default();
+                    let to = MoveTo { status, position };
+                    store.move_item(&owner, item, to, None, pre()).await?;
+                }
+                now += 1_000;
+                let batch = store
+                    .claim_delivery(Timestamp(now), &ChannelExclusion::new())
+                    .await?
+                    .ok_or("batch")?;
+                let notices = batch.payload.messages.len();
+                assert!(notices >= 2 * rounds, "{notices} notices");
+                let recording = capture.start("");
+                let content = DeliveryContent::Notice;
+                let payload = batch.payload.clone();
+                let scoped = store
+                    .scope_delivery_items(reader_id, payload, content)
+                    .await?;
+                let statements = recording.take()?.len();
+                assert_eq!(statements, 2, "statements for {notices} notices");
+                let authored = |m: &&DeliveryMessage| {
+                    m.topic == Some(Topic::Comment)
+                        && m.sender_name.as_deref() == Some("@batch-owner")
+                };
+                let authors = scoped.messages.iter().filter(authored).count();
+                assert_eq!(authors, rounds, "comment authors");
+                let moved =
+                    |m: &&DeliveryMessage| m.topic == Some(Topic::Status) && m.status_to.is_some();
+                let statuses_named = scoped.messages.iter().filter(moved).count();
+                assert_eq!(statuses_named, rounds, "status names");
+                let outcome = DeliveryOutcome::Delivered;
+                store
+                    .finish_delivery(&batch, outcome, Timestamp(now + 1))
+                    .await?;
             }
             Ok(())
         }))
@@ -5710,6 +5937,49 @@ mod query_groups_sub_pair_cap {
                 && att_watch.is_open()
         );
 
+        // An item delete takes the reader savepoint before it marks watches or redaction.
+        let move_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![],
+            ItemVisibility::AllItemMoves,
+        )))?;
+        let bob_ctx = WriteCtx {
+            actor: board_core::ActorRef::Agent {
+                agent: bob.clone(),
+                token_digest: board_core::TokenDigest::new([22; 32]),
+            },
+            ..admin_ctx
+        };
+        rt.block_on(store.favorite(&bob_ctx, board_core::ItemRef::Id(item)))?;
+        let head = rt.block_on(store.head())?;
+        let inbox_head = rt.block_on(store.inbox_head(bob.id))?;
+        let mut events = store.feed();
+        let mut inbox = store.inbox_feed();
+        let generation = store.redaction_generation();
+        store.fail_next_watch_reader_rollback();
+        let deletion = rt.block_on(store.delete_item(
+            &alice_ctx,
+            item,
+            false,
+            false,
+            board_core::input::Precondition::default(),
+        ));
+        assert!(
+            matches!(deletion, Err(board_store::StoreError::Internal(text))
+                if text == "PostgreSQL error (SQLSTATE 3B001)"),
+            "the write must return the savepoint rollback error"
+        );
+        assert!(rt.block_on(store.get_item(item)).is_ok());
+        assert_eq!(rt.block_on(store.head())?, head);
+        assert_eq!(rt.block_on(store.inbox_head(bob.id))?, inbox_head);
+        assert_eq!(events.drain_ready(1), board_store::DrainStatus::Idle);
+        assert_eq!(inbox.drain_ready(1), board_store::DrainStatus::Idle);
+        assert!(item_watch.is_open() && att_watch.is_open() && move_watch.is_open());
+        assert!(item_dep.is_open() && outsider_item_dep.is_open());
+        let after = store.redaction_generation();
+        assert!(after.settled());
+        assert_eq!(after, generation);
+
         // Deleting c1 deletes its attachment and ends the attachment watch,
         // without ending the item-move watches.
         rt.block_on(store.delete_comment(&alice_ctx, c1))?;
@@ -5752,9 +6022,11 @@ mod query_groups_sub_pair_cap {
 /// superseded overflow-digest cancellation, malformed channel JSON during
 /// maintenance, and NULLS FIRST probe ordering.
 mod delivery_r2 {
+    use std::sync::Arc;
+
     use board_core::{
-        ActorRef, AgentLookup, AgentPatch, DeliveryChannelRegistration, DeliveryContent,
-        MessageBody, Timestamp, TokenDigest,
+        ActorRef, AgentLookup, AgentPatch, DeliveryChannelRegistration, DeliveryContent, EventBody,
+        MessageBody, Timestamp, TokenDigest, input::Precondition,
     };
     use board_store::{
         ChannelExclusion, DeliveryOutcome, SendMessage, Store, StoreError, WriteCtx,
@@ -5762,8 +6034,15 @@ mod delivery_r2 {
     use board_store_postgres::{PgStore, migrate};
     use postgres::NoTls;
 
-    use super::items::runtime;
-    use crate::{fixture::Workspace, harness::TestResult};
+    use super::{
+        fixtures::{agent, input},
+        graph::{board, task},
+        items::{runtime, workspace},
+    };
+    use crate::{
+        fixture::Workspace,
+        harness::{TestResult, safe},
+    };
 
     fn exec_channel(tag: &str) -> DeliveryChannelRegistration {
         DeliveryChannelRegistration::Exec {
@@ -5784,6 +6063,340 @@ mod delivery_r2 {
             surface: None,
             client_session: None,
         }
+    }
+
+    #[test]
+    fn fresh_claim_serves_the_next_due_channel_after_an_unreadable_event() -> TestResult {
+        claim_with_unreadable_source(false, "{")
+    }
+
+    #[test]
+    fn fresh_claim_serves_the_next_due_channel_after_an_unreadable_status_source() -> TestResult {
+        claim_with_unreadable_source(true, "{")?;
+        claim_with_unreadable_source(true, "{}")
+    }
+
+    #[test]
+    fn a_mixed_batch_counts_the_unreadable_delivery_and_sends_after_repair() -> TestResult {
+        let workspace = workspace()?;
+        let store: Arc<dyn Store> = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let rt = runtime()?;
+        let (channel, healthy, event_seq, now) = rt.block_on(async {
+            let sender = agent(&store, "mixed-sender", 71).await?;
+            let target = agent(&store, "mixed-recipient", 72).await?;
+            let target_id = target.actor.id().ok_or("recipient ID required")?;
+            let board = board(&store, &sender, "mixed-board").await?;
+            store.join_board(&target, board).await?;
+            let item = task(&store, &sender, board, "Task").await?;
+            store
+                .add_subscribers(
+                    &sender,
+                    item,
+                    vec![target_id],
+                    Some(board_core::SubscriptionLevel::All),
+                    Precondition::default(),
+                )
+                .await?;
+            let channel = store
+                .update_agent(
+                    &admin_ctx(sender.now.0),
+                    target_id,
+                    AgentPatch {
+                        delivery_channels: Some(vec![exec_channel("mixed")]),
+                        ..AgentPatch::default()
+                    },
+                )
+                .await?
+                .value
+                .delivery_channels
+                .into_iter()
+                .next()
+                .ok_or("channel required")?
+                .id;
+            let healthy = store
+                .send_message(
+                    &sender,
+                    SendMessage {
+                        recipients: vec![target_id],
+                        subject: None,
+                        body: MessageBody::parse("Ready for review")?,
+                        reference: None,
+                        urgent: false,
+                    },
+                )
+                .await?
+                .value
+                .ids
+                .first()
+                .copied()
+                .ok_or("message ID required")?;
+            let current = store.get_item(item).await?.value.card.status_id;
+            let status = store
+                .list_statuses(board, board_core::ItemKind::Task)
+                .await?
+                .value
+                .into_iter()
+                .find(|status| status.id != current)
+                .ok_or("destination status required")?;
+            let to = board_core::input::MoveTo {
+                status: status.id,
+                position: board_core::input::Position::Bottom,
+            };
+            let change = store
+                .move_item(&sender, item, to, None, Precondition::default())
+                .await?;
+            let event_seq = change
+                .events
+                .iter()
+                .find(|event| matches!(event.body, EventBody::ItemMoved { .. }))
+                .ok_or("status source required")?
+                .seq;
+            Ok::<_, Box<dyn std::error::Error>>((
+                channel,
+                healthy,
+                i64::try_from(event_seq.0)?,
+                sender.now,
+            ))
+        })?;
+
+        let mut db = workspace.admin()?;
+        let schema = &workspace.schema;
+        let members = db
+            .query(
+                &format!(
+                    "SELECT d.seq,d.message_id,m.event_seq FROM {schema}.deliveries d \
+                     JOIN {schema}.messages m ON m.id=d.message_id \
+                     WHERE d.channel_id=$1 ORDER BY d.seq"
+                ),
+                &[&channel],
+            )
+            .map_err(safe("read batch members"))?;
+        let [first, second] = members.as_slice() else {
+            return Err("two delivery rows required".into());
+        };
+        let first_id: board_core::MessageId = first
+            .try_get::<_, &str>(1)
+            .map_err(safe("read message ID"))?
+            .parse()
+            .map_err(|_| "parse message ID")?;
+        let damaged_seq: i64 = second.try_get(0).map_err(safe("read delivery sequence"))?;
+        let damaged: board_core::MessageId = second
+            .try_get::<_, &str>(1)
+            .map_err(safe("read status notice ID"))?
+            .parse()
+            .map_err(|_| "parse status notice ID")?;
+        let source: i64 = second
+            .try_get(2)
+            .map_err(safe("read status event sequence"))?;
+        assert!(first_id == healthy, "the healthy message leads");
+        assert_eq!(source, event_seq);
+        let original: String = db
+            .query_one(
+                &format!("SELECT data FROM {schema}.events WHERE seq=$1"),
+                &[&event_seq],
+            )
+            .and_then(|row| row.try_get(0))
+            .map_err(safe("read source data"))?;
+        let update = format!("UPDATE {schema}.events SET data=$2 WHERE seq=$1");
+        assert_eq!(
+            db.execute(&update, &[&event_seq, &"{"])
+                .map_err(safe("set source data"))?,
+            1
+        );
+
+        let output = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(output.reopen()?)
+            .finish();
+        let excluded = ChannelExclusion::default();
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                assert!(store.claim_delivery(now, &excluded).await?.is_none());
+                assert_eq!(store.delivery_skipped().await?, Some(1));
+                let first_log = std::fs::read_to_string(output.path())?;
+                assert_eq!(
+                    first_log
+                        .lines()
+                        .filter(|line| line.contains("delivery.claim.head_skipped"))
+                        .count(),
+                    1
+                );
+                assert!(store.claim_delivery(now, &excluded).await?.is_none());
+                assert_eq!(store.delivery_skipped().await?, Some(1));
+                TestResult::Ok(())
+            })
+        })?;
+        let marked: bool = db
+            .query_one(
+                &format!("SELECT EXISTS(SELECT 1 FROM {schema}.settings WHERE key=$1)"),
+                &[&format!("delivery.skipped:{damaged_seq}")],
+            )
+            .and_then(|row| row.try_get(0))
+            .map_err(safe("check the skip marker"))?;
+        assert!(marked, "the skip marker names the unreadable delivery");
+        let text = std::fs::read_to_string(output.path())?;
+        let warnings: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("delivery.claim.head_skipped"))
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        let delivery_field = format!("delivery_seq={damaged_seq}");
+        assert!(
+            warnings[0]
+                .split_whitespace()
+                .any(|field| field == delivery_field)
+                && warnings[0].contains(&channel),
+            "the warning names the unreadable delivery and its channel"
+        );
+
+        assert_eq!(
+            db.execute(&update, &[&event_seq, &original])
+                .map_err(safe("repair source data"))?,
+            1
+        );
+        rt.block_on(async {
+            let batch = store
+                .claim_delivery(now, &excluded)
+                .await?
+                .ok_or("batch required after source repair")?;
+            assert!(
+                batch.payload.message_ids == [healthy, damaged],
+                "the batch keeps both messages in order"
+            );
+            store
+                .finish_delivery_with_failure(&batch, DeliveryOutcome::Delivered, None, now)
+                .await?;
+            assert_eq!(store.delivery_counts().await?.get("delivered"), Some(&2));
+            assert_eq!(store.delivery_skipped().await?, Some(1));
+            TestResult::Ok(())
+        })
+    }
+
+    fn claim_with_unreadable_source(status: bool, data: &str) -> TestResult {
+        let workspace = workspace()?;
+        let store: Arc<dyn Store> = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let rt = runtime()?;
+        let (seq, healthy, now) = rt.block_on(async {
+            let sender = agent(&store, "wait-sender", 71).await?;
+            let target = agent(&store, "wait-recipient", 72).await?;
+            let target_id = target.actor.id().ok_or("wait recipient ID required")?;
+            let healthy = agent(&store, "next-recipient", 73)
+                .await?
+                .actor
+                .id()
+                .ok_or("next recipient ID required")?;
+            let board = board(&store, &sender, "wait-board").await?;
+            store.join_board(&target, board).await?;
+            let item = task(&store, &sender, board, "Task").await?;
+            for (recipient, channel) in [(target_id, "wait"), (healthy, "next")] {
+                store
+                    .update_agent(
+                        &admin_ctx(sender.now.0),
+                        recipient,
+                        AgentPatch {
+                            delivery_channels: Some(vec![exec_channel(channel)]),
+                            ..AgentPatch::default()
+                        },
+                    )
+                    .await?;
+            }
+            let (events, is_source): (_, fn(&EventBody) -> bool) = if status {
+                store
+                    .add_subscribers(
+                        &sender,
+                        item,
+                        vec![target_id],
+                        Some(board_core::SubscriptionLevel::All),
+                        Precondition::default(),
+                    )
+                    .await?;
+                let current = store.get_item(item).await?.value.card.status_id;
+                let next = store
+                    .list_statuses(board, board_core::ItemKind::Task)
+                    .await?
+                    .value
+                    .into_iter()
+                    .find(|status| status.id != current)
+                    .ok_or("a destination status is required")?;
+                let to = board_core::input::MoveTo {
+                    status: next.id,
+                    position: board_core::input::Position::Bottom,
+                };
+                let change = store
+                    .move_item(&sender, item, to, None, Precondition::default())
+                    .await?;
+                (change.events, |body| {
+                    matches!(body, EventBody::ItemMoved { .. })
+                })
+            } else {
+                let wait = input(serde_json::json!({"agent": target_id, "question": "Ready?"}))?;
+                let change = store
+                    .set_waiting(&sender, item, wait, Precondition::default())
+                    .await?;
+                (change.events, |body| {
+                    matches!(body, EventBody::ItemUpdated { .. })
+                })
+            };
+            let seq = events
+                .iter()
+                .find(|event| is_source(&event.body))
+                .ok_or("source event required")?
+                .seq;
+            store
+                .send_message(
+                    &sender,
+                    SendMessage {
+                        recipients: vec![healthy],
+                        subject: None,
+                        body: MessageBody::parse("Ready for review")?,
+                        reference: None,
+                        urgent: false,
+                    },
+                )
+                .await?;
+            Ok::<_, Box<dyn std::error::Error>>((i64::try_from(seq.0)?, healthy, sender.now))
+        })?;
+        let count = workspace
+            .admin()?
+            .execute(
+                &format!(
+                    "UPDATE {}.events SET data=$2 WHERE seq=$1",
+                    workspace.schema
+                ),
+                &[&seq, &data],
+            )
+            .map_err(safe("set event data"))?;
+        assert_eq!(count, 1);
+
+        let batch = rt
+            .block_on(store.claim_delivery(now, &ChannelExclusion::default()))?
+            .ok_or("a due batch is required")?;
+        assert_eq!(batch.agent.id, healthy);
+        assert_eq!(batch.attempt, 1);
+        let kept: bool = workspace
+            .admin()?
+            .query_one(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {}.events WHERE seq=$1 AND data=$2)",
+                    workspace.schema
+                ),
+                &[&seq, &data],
+            )
+            .and_then(|row| row.try_get(0))
+            .map_err(safe("check source event"))?;
+        assert!(kept, "the claim keeps source data");
+        Ok(())
     }
 
     #[test]

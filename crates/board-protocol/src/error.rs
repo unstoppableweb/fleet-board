@@ -98,7 +98,7 @@ pub struct ApiError {
 impl ApiError {
     /// Builds an error with no additional details; rate-limit and timeout errors are retryable.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self::with_details(code, message, None, code == ErrorCode::RateLimited)
+        Self::with_details(code, message, None, code == ErrorCode::Timeout)
     }
 
     /// Builds an error with explicit details and retry guidance.
@@ -112,7 +112,7 @@ impl ApiError {
             code,
             message: message.into(),
             details,
-            retryable: retryable || matches!(code, ErrorCode::RateLimited | ErrorCode::Timeout),
+            retryable: retryable || code == ErrorCode::RateLimited,
         }
     }
 
@@ -170,6 +170,25 @@ impl ApiError {
             Some(serde_json::json!({ "reason": STORE_UNSUPPORTED })),
             false,
         )
+    }
+
+    /// Reports a write that may have committed.
+    pub fn write_outcome_unknown(has_key: bool) -> Self {
+        Self::with_details(
+            ErrorCode::Unavailable,
+            "This may have been stored. Read first, then decide.",
+            Some(serde_json::json!({"outcome": "unknown"})),
+            has_key,
+        )
+    }
+
+    /// Reports whether the outcome is unknown.
+    pub fn outcome_is_unknown(&self) -> bool {
+        self.details
+            .as_ref()
+            .and_then(|details| details.get("outcome"))
+            .and_then(Value::as_str)
+            == Some("unknown")
     }
 
     /// Builds an unavailable error.

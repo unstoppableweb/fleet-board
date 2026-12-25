@@ -5139,26 +5139,40 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
         assert!(is_refused(&error["error"]), "{args:?}: {error}");
     }
 
-    // An upload that went out and got no reply is the unknown outcome: exit 9.
-    let proxy = TestProxy::start(board.home.path(), ProxyMode::LoseUpload)?;
-    let lost = board.cli().with_identity_env(
-        &["--json", "-b", "web", "attach", "add", item_id, file],
-        Some("test"),
-        None,
-        9,
-        &env,
-    )?;
-    // The fixture read the whole upload body before it dropped the connection.
-    assert_eq!(
-        proxy.uploaded_bytes(),
-        usize::try_from(fs::metadata(file)?.len())?
-    );
-    drop(proxy);
-    let lost = serde_json::from_slice::<Value>(&lost.stdout)?;
-    let error = &lost["failed"][0]["error"];
-    assert_eq!(error["code"], "timeout", "{lost}");
-    assert_eq!(error["retryable"], true, "{lost}");
-    assert_eq!(error["details"]["outcome"], "unknown", "{lost}");
+    // An unconfirmed upload exits 9. Only a keyed upload permits a retry.
+    for (name, key, bytes) in [
+        ("a.txt", None, b"alpha".as_slice()),
+        ("b.txt", Some("upload-key"), b"beta".as_slice()),
+    ] {
+        let source = files.path().join(name);
+        fs::write(&source, bytes)?;
+        let source = source.to_str().context("upload path")?;
+        let mut args = vec!["--json", "-b", "web", "attach", "add", item_id, source];
+        if let Some(key) = key {
+            args.extend(["--idempotency-key", key]);
+        }
+        let proxy = TestProxy::start(board.home.path(), ProxyMode::UploadWithoutReply)?;
+        let out = board.cli().run(&args)?;
+        assert_eq!(out.status.code(), Some(9));
+        assert_eq!(proxy.uploaded_bytes(), bytes.len());
+        drop(proxy);
+        let result = serde_json::from_slice::<Value>(&out.stdout)?;
+        let error = &result["failed"][0]["error"];
+        assert_eq!(error["code"], "timeout");
+        assert_eq!(error["retryable"], key.is_some());
+        assert_eq!(error["details"]["outcome"], "unknown");
+
+        let listed = board.json(&["-b", "web", "attach", "list", item_id])?;
+        let attachment = listed["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["name"] == name))
+            .and_then(|item| item["id"].as_str())
+            .context("expected the attachment record")?;
+        board.output(&["attach", "get", attachment, "-o", download], 0)?;
+        let content_matches = fs::read(download)? == bytes;
+        assert!(content_matches, "expected the attachment file");
+        fs::remove_file(download)?;
+    }
 
     // Gate re-check item 3: `board mcp` retries a keyed change once after a
     // stalled reply, so a timeout is at most 24 h: the call stays inside the
@@ -8876,6 +8890,7 @@ enum ProxyMode {
     /// event-stream request there; the other requests are copied.
     ResetFirstEvents,
     WaitReplayReset(Arc<[String; 3]>, Arc<AtomicUsize>),
+    UnknownCreate,
     ProbeError(String, &'static str),
     /// Answers the hello and then stops listening: every later connect to
     /// the socket is refused, so a request after the hello is not sent.
@@ -8884,10 +8899,8 @@ enum ProxyMode {
     /// endpoint at a closed port: an upload or a download of content is
     /// refused at the connect, so nothing is sent.
     RefuseAttachments,
-    /// Points the record's attachment (TCP) endpoint at a listener that reads
-    /// an upload (its head and its whole body) and closes the connection
-    /// without a reply: the request went out.
-    LoseUpload,
+    /// Routes an upload to the daemon and closes the client connection after success.
+    UploadWithoutReply,
     /// Before it forwards the n-th `query_items` request, sends the n-th of
     /// these RPC bodies to the daemon (with the caller's own headers), and
     /// counts the `query_items` requests it saw: a catalog change inside the
@@ -8964,13 +8977,12 @@ struct TestProxy {
     original: Vec<u8>,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
-    /// The body bytes of the last upload that `ProxyMode::LoseUpload` read.
+    /// The body bytes of the last upload that `ProxyMode::UploadWithoutReply` read.
     uploaded: Arc<AtomicUsize>,
 }
 
 impl TestProxy {
-    /// The body bytes of the last upload that `ProxyMode::LoseUpload` read in
-    /// full before it dropped the connection.
+    /// Number of bytes in the upload the daemon accepted.
     fn uploaded_bytes(&self) -> usize {
         self.uploaded.load(Ordering::SeqCst)
     }
@@ -8991,12 +9003,13 @@ impl TestProxy {
             ProxyMode::BrokenParseFilter(_) => "run/broken-parse-filter.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
             ProxyMode::WaitReplayReset(..) => "run/wait-reset.sock",
+            ProxyMode::UnknownCreate => "run/unknown-create.sock",
             ProxyMode::ProbeError(_, "unauthorized") => "run/probe-auth.sock",
             ProxyMode::ProbeError(_, "forbidden") => "run/probe-perm.sock",
             ProxyMode::ProbeError(..) => "run/probe-lost.sock",
             ProxyMode::EndAfterHello => "run/end-after-hello.sock",
             ProxyMode::RefuseAttachments => "run/refuse-attachments.sock",
-            ProxyMode::LoseUpload => "run/lose-upload.sock",
+            ProxyMode::UploadWithoutReply => "run/lose-upload.sock",
             ProxyMode::ChangeCatalog(..) => "run/change-catalog.sock",
             ProxyMode::ChangeLabelsMidScan(..) => "run/change-labels-mid-scan.sock",
             ProxyMode::ChangeInstructions(..) => "run/change-instructions.sock",
@@ -9017,7 +9030,7 @@ impl TestProxy {
             });
         }
         let upload = match &mode {
-            ProxyMode::LoseUpload => {
+            ProxyMode::UploadWithoutReply => {
                 let upload = std::net::TcpListener::bind("127.0.0.1:0")?;
                 upload.set_nonblocking(true)?;
                 info["http_url"] = json!(format!("http://{}", upload.local_addr()?));
@@ -9046,7 +9059,8 @@ impl TestProxy {
                 while !stop.load(Ordering::Relaxed) {
                     if let Some((stream, _)) = upload.as_ref().and_then(|tcp| tcp.accept().ok()) {
                         let uploaded = Arc::clone(&uploaded);
-                        thread::spawn(move || lose_upload(stream, &uploaded));
+                        let upstream = upstream.clone();
+                        thread::spawn(move || upload_without_reply(stream, &upstream, &uploaded));
                     }
                     match listener.accept() {
                         Ok((client, _)) => {
@@ -9112,11 +9126,13 @@ const LOSE_UPLOAD_MAX_HEAD: usize = 16 * 1024;
 /// The most body bytes that `lose_upload` accepts.
 const LOSE_UPLOAD_MAX_BODY: usize = 1024 * 1024;
 
-/// One upload of `ProxyMode::LoseUpload`: reads the head and the whole body
-/// (both bounded), records the body length in `uploaded`, then drops the
-/// connection without a reply.
-fn lose_upload(mut client: std::net::TcpStream, uploaded: &AtomicUsize) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
+/// Forwards a complete upload, verifies success, and closes the client connection.
+fn upload_without_reply(
+    mut client: std::net::TcpStream,
+    upstream: &std::path::Path,
+    uploaded: &AtomicUsize,
+) -> std::io::Result<()> {
+    use std::io::{BufRead, Error, ErrorKind};
     client.set_nonblocking(false)?;
     client.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut head = Vec::new();
@@ -9143,6 +9159,10 @@ fn lose_upload(mut client: std::net::TcpStream, uploaded: &AtomicUsize) -> std::
     if length > LOSE_UPLOAD_MAX_BODY {
         return Err(Error::new(ErrorKind::InvalidData, "the body is too long"));
     }
+    let mut daemon = std::os::unix::net::UnixStream::connect(upstream)?;
+    daemon.set_read_timeout(Some(Duration::from_secs(5)))?;
+    daemon.set_write_timeout(Some(Duration::from_secs(5)))?;
+    daemon.write_all(&head)?;
     let mut chunk = [0_u8; 8192];
     let mut left = length;
     while left > 0 {
@@ -9150,7 +9170,13 @@ fn lose_upload(mut client: std::net::TcpStream, uploaded: &AtomicUsize) -> std::
         if read == 0 {
             return Err(ErrorKind::UnexpectedEof.into());
         }
+        daemon.write_all(&chunk[..read])?;
         left -= read;
+    }
+    let mut reply = String::new();
+    BufReader::new(daemon).read_line(&mut reply)?;
+    if !reply.starts_with("HTTP/1.1 2") {
+        return Err(Error::other("expected an upload success reply"));
     }
     uploaded.store(length, Ordering::SeqCst);
     Ok(())
@@ -9185,6 +9211,29 @@ fn side_rpc(upstream: &std::path::Path, head: &[u8], body: &str) -> std::io::Res
     } else {
         Err(std::io::Error::other("the side RPC was refused"))
     }
+}
+
+#[test]
+fn unknown_write_reply_exits_nine_with_or_without_a_key() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let _proxy = TestProxy::start(board.home.path(), ProxyMode::UnknownCreate)?;
+    for keyed in [false, true] {
+        let mut args = vec!["--json", "-b", "web", "task", "create", "Task"];
+        if keyed {
+            args.extend(["--idempotency-key", "create"]);
+        }
+        let output = board.cli().run(&args)?;
+        assert_eq!(output.status.code(), Some(9));
+        let reply: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(reply["error"]["code"], "unavailable");
+        assert_eq!(reply["error"]["details"]["outcome"], "unknown");
+        assert_eq!(reply["error"]["retryable"], keyed);
+        let message_matches =
+            reply["error"]["message"] == "This may have been stored. Read first, then decide.";
+        assert!(message_matches, "expected the read-first message");
+    }
+    Ok(())
 }
 
 /// One proxied connection: the hello goes upstream with `connection: close`
@@ -9269,6 +9318,34 @@ fn proxy(
                     (4, Some("get_item")) => state.store(5, Ordering::SeqCst),
                     _ => {}
                 }
+            }
+        }
+        if matches!(mode, ProxyMode::UnknownCreate) && head.starts_with(b"POST ") {
+            let length = request_line
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap_or_default();
+            body.resize(length, 0);
+            client.read_exact(&mut body)?;
+            let request: Value = serde_json::from_slice(&body)?;
+            if request["method"] == "create_item" {
+                let response = json!({"ok":false,"error":{
+                    "code":"unavailable",
+                    "message":"This may have been stored. Read first, then decide.",
+                    "details":{"outcome":"unknown"},
+                    "retryable":request["meta"]["idempotency_key"].is_string()
+                }});
+                return reply_with(
+                    &mut client,
+                    b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n",
+                    &serde_json::to_vec(&response)?,
+                );
             }
         }
         if let ProxyMode::ProbeError(channel, failure) = mode
@@ -9389,12 +9466,13 @@ fn proxy(
         | ProxyMode::ResetFirstEvents
         | ProxyMode::WaitReplayReset(..)
         | ProxyMode::ProbeError(..)
+        | ProxyMode::UnknownCreate
         | ProxyMode::EndAfterHello
         | ProxyMode::RefuseAttachments
         | ProxyMode::ChangeCatalog(..)
         | ProxyMode::ChangeLabelsMidScan(..)
         | ProxyMode::ChangeInstructions(..)
-        | ProxyMode::LoseUpload => None,
+        | ProxyMode::UploadWithoutReply => None,
     };
     if let (Some(removed), Some(features)) =
         (removed, welcome["manifest"]["features"].as_array_mut())

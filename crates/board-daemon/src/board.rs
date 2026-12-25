@@ -1311,10 +1311,9 @@ impl Board {
         let previous_seen = agent.last_seen_at;
         let now = Timestamp::now();
         if touch {
-            self.store
-                .touch_agent(agent.id, now)
-                .await
-                .map_err(map_store_error)?;
+            if self.store.touch_agent(agent.id, now).await.is_err() {
+                tracing::warn!("agent.touch.failed");
+            }
             agent.last_seen_at = Some(agent.last_seen_at.map_or(now, |seen| seen.max(now)));
         }
         if *revoked.borrow() {
@@ -1962,7 +1961,12 @@ impl Board {
         // every transport awaits `dispatch` (clippy::large_futures).
         let result = Box::pin(self.dispatch_body(body, &ctx, key_fingerprint)).await;
         let result = if is_mutating {
-            result.map_err(|error| self.membership_error(&ctx.actor, error))
+            result.map_err(|mut error| {
+                if error.outcome_is_unknown() {
+                    error.retryable = ctx.idempotency.is_some();
+                }
+                self.membership_error(&ctx.actor, error)
+            })
         } else {
             result
         };
@@ -5786,6 +5790,7 @@ impl Board {
 
     async fn daemon_status(&self) -> Result<Value, ApiError> {
         let (held, unresolved) = self.delivery_counts.snapshot();
+        let skipped = self.store.delivery_skipped().await;
         value(&DaemonStatus {
             version: self.meta.version.clone(),
             build: self.meta.build.clone(),
@@ -5797,6 +5802,7 @@ impl Board {
             subscribers: self.hub.subscribers(),
             delivery_held: Some(held),
             delivery_unresolved: Some(unresolved),
+            delivery_skipped: skipped.map_err(map_store_error)?,
             fleet_bin: self.meta.fleet_bin.clone(),
         })
     }
@@ -6297,6 +6303,7 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::Invalid(_) | StoreError::TokenInText { .. } => "invalid",
         StoreError::SnapshotRequired => "snapshot_required",
         StoreError::Unavailable(_) => "unavailable",
+        StoreError::WriteOutcomeUnknown => "write_outcome_unknown",
         StoreError::SchemaMismatch(_) => "schema_mismatch",
         StoreError::Unsupported(_) => "unsupported",
         StoreError::QueryBudget(_) => "query_budget",
@@ -6543,6 +6550,7 @@ pub fn map_store_error(error: StoreError) -> ApiError {
         }
         StoreError::SchemaMismatch(message) => ApiError::unavailable(message, false),
         StoreError::Unavailable(message) => ApiError::unavailable(message, true),
+        StoreError::WriteOutcomeUnknown => ApiError::write_outcome_unknown(false),
         StoreError::Unsupported(what) => ApiError::store_unsupported(what),
         StoreError::QueryBudget(message) => ApiError::query_budget(message),
         StoreError::QueryBusy(message) => ApiError::query_busy(message),

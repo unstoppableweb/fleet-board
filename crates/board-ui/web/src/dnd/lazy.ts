@@ -1,4 +1,4 @@
-import { CARD_CONTROL } from "./targets";
+import { CARD_CONTROL, isTouch, MOUSE_SLOP, TOUCH_HOLD_MS } from "./targets";
 import type { DndOptions } from "./dnd";
 
 /** Start loading on mount, while click and Enter keep working. */
@@ -11,7 +11,7 @@ export function attachLazyDnd(options: DndOptions): () => void {
   let crossed = false;
 
   // A grab started before the engine attached cannot lift. Suppress the
-  // trailing click if that pointer moved, including within the source card.
+  // trailing click after a move or a touch hold.
   const onDown = (event: PointerEvent): void => {
     if (!event.isPrimary) return;
     crossed = false;
@@ -20,7 +20,11 @@ export function attachLazyDnd(options: DndOptions): () => void {
   };
   const onMove = (event: PointerEvent): void => {
     if (press?.pointerId === event.pointerId &&
-        Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY) > 4) crossed = true;
+        Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY) > MOUSE_SLOP) crossed = true;
+  };
+  const onUp = (event: PointerEvent): void => {
+    if (press?.pointerId === event.pointerId && isTouch(press) &&
+        event.timeStamp - press.timeStamp >= TOUCH_HOLD_MS) crossed = true;
   };
   const onCancel = (event: PointerEvent): void => {
     if (press?.pointerId === event.pointerId) press = undefined;
@@ -36,17 +40,16 @@ export function attachLazyDnd(options: DndOptions): () => void {
   root.addEventListener("pointerdown", onDown, capture);
   root.addEventListener("click", onClick, capture);
   window.addEventListener("pointermove", onMove, capture);
+  window.addEventListener("pointerup", onUp, capture);
   window.addEventListener("pointercancel", onCancel, capture);
   void import("./dnd").then(({ attachDnd }) => {
     if (listeners.signal.aborted) return;
     detach = attachDnd(options);
-    root.dataset.dndReady = "true";
   }, () => {
     // Drag stays unavailable if this build's chunk cannot load.
   });
   return () => {
     listeners.abort();
-    delete root.dataset.dndReady;
     detach?.();
   };
 }

@@ -257,6 +257,8 @@ pub enum ClientError {
     ResponseLost {
         /// RPC method whose response did not arrive.
         method: &'static str,
+        /// Whether the request is a read or has an idempotency key.
+        retryable: bool,
         /// The transport failure.
         source: io::Error,
     },
@@ -271,11 +273,22 @@ pub enum ClientError {
     Timeout {
         /// Hello or RPC method whose request did not finish.
         method: &'static str,
+        /// Whether the request is a read or has an idempotency key.
+        retryable: bool,
         /// Configured request deadline.
         timeout: Duration,
         /// Daemon log to inspect for the stalled request.
         log: PathBuf,
     },
+}
+
+impl ClientError {
+    fn with_retryable(mut self, value: bool) -> Self {
+        if let Self::Timeout { retryable, .. } | Self::ResponseLost { retryable, .. } = &mut self {
+            *retryable = value;
+        }
+        self
+    }
 }
 
 /// Metadata sent with a streaming attachment upload.
@@ -779,9 +792,9 @@ impl Client {
     ) -> Result<serde_json::Value, ClientError> {
         // A write that was sent and has a reply over the limit has an unknown
         // outcome, as a lost reply has.
-        let mutates = serde_json::from_slice::<board_protocol::Request>(&body)
-            .ok()
-            .is_none_or(|request| request.body.mutates());
+        let decoded = serde_json::from_slice::<board_protocol::Request>(&body).ok();
+        let mutates = decoded.as_ref().is_none_or(|rpc| rpc.body.mutates());
+        let retryable = !mutates || decoded.is_some_and(|rpc| rpc.meta.idempotency_key.is_some());
         let (status, body) = request_until(&self.options, method, deadline, async {
             let request = self.http_request(
                 rpc_request(),
@@ -807,8 +820,12 @@ impl Client {
         })
         .await
         .map_err(|error| match error {
-            ClientError::Io(source) => ClientError::ResponseLost { method, source },
-            error => error,
+            ClientError::Io(source) => ClientError::ResponseLost {
+                method,
+                source,
+                retryable,
+            },
+            error => error.with_retryable(retryable),
         })?;
         rpc_result(status, &body)
     }
@@ -957,6 +974,7 @@ impl Client {
             }
         })
         .await
+        .map_err(|error| error.with_retryable(meta.idempotency_key.is_some()))
     }
 
     /// Opens attachment content while retaining its HTTP connection in `reader`.
@@ -1043,6 +1061,7 @@ impl Client {
     fn unknown_upload_outcome(&self) -> ClientError {
         ClientError::Timeout {
             method: "upload_attachment",
+            retryable: true,
             timeout: self.options.request_timeout,
             log: self.options.home.join("logs/boardd.log"),
         }
@@ -1050,7 +1069,7 @@ impl Client {
 
     /// Opens a resumable SSE stream filtered by boards and an optional item.
     ///
-    /// SSE transport interruptions reconnect with exponential backoff. API and
+    /// The client uses exponential backoff for retryable errors. Other API and
     /// protocol errors terminate the stream after yielding the error. Board
     /// slugs and item numbers or keys are resolved once before opening
     /// SSE; reconnects retain those ids even if names are reused or resources
@@ -1062,7 +1081,7 @@ impl Client {
         item: Option<ItemRef>,
         after: Option<Cursor>,
     ) -> impl Stream<Item = Result<ClientEvent, ClientError>> + Send + 'static {
-        self.events_with_presence(boards, item, after, false)
+        self.events_with_presence(boards, item, after, false, |_| {})
     }
 
     /// Opens a resumable event stream with optional ephemeral presence frames.
@@ -1078,6 +1097,7 @@ impl Client {
         item: Option<ItemRef>,
         after: Option<Cursor>,
         include_presence: bool,
+        report_connection: fn(&'static str),
     ) -> impl Stream<Item = Result<ClientEvent, ClientError>> + Send + 'static {
         let startup_error = if !self.welcome.manifest.has_feature(EVENTS_SSE) {
             Some(ClientError::Unsupported(format!(
@@ -1096,6 +1116,7 @@ impl Client {
             filters: EventFilters::default(),
             after: after.unwrap_or(self.welcome.cursor),
             include_presence,
+            report_connection,
             body: None,
             parser: SseParser::new(),
             pending_messages: VecDeque::new(),
@@ -1797,6 +1818,7 @@ async fn request_until<T>(
         .await
         .map_err(|_| ClientError::Timeout {
             method,
+            retryable: true,
             timeout: options.request_timeout,
             log: options.home.join("logs/boardd.log"),
         })?
@@ -1944,7 +1966,11 @@ async fn post(
             if unwritten {
                 ClientError::NotSent(source)
             } else {
-                ClientError::ResponseLost { method, source }
+                ClientError::ResponseLost {
+                    method,
+                    source,
+                    retryable: true,
+                }
             }
         })
 }
@@ -2240,6 +2266,7 @@ struct EventsState {
     filters: EventFilters,
     after: Cursor,
     include_presence: bool,
+    report_connection: fn(&'static str),
     body: Option<SseBody>,
     parser: SseParser,
     pending_messages: VecDeque<SseMessage>,
@@ -2319,6 +2346,9 @@ async fn next_stream_item(state: &mut EventsState) -> Option<Result<ClientEvent,
         }
 
         if state.wait_before_reconnect {
+            if state.retry_delay == INITIAL_RECONNECT_DELAY {
+                (state.report_connection)("interrupted");
+            }
             sleep(state.retry_delay).await;
             state.retry_delay = (state.retry_delay * 2).min(MAX_RECONNECT_DELAY);
             state.wait_before_reconnect = false;
@@ -2332,13 +2362,16 @@ async fn next_stream_item(state: &mut EventsState) -> Option<Result<ClientEvent,
             Ok(body) => {
                 state.body = Some(body);
                 state.parser = SseParser::new();
+                if state.retry_delay != INITIAL_RECONNECT_DELAY {
+                    (state.report_connection)("resumed");
+                }
                 state.retry_delay = INITIAL_RECONNECT_DELAY;
                 if state.include_presence {
                     return Some(Ok(ClientEvent::PresenceResync));
                 }
             }
             Err(error) => {
-                if matches!(&error, ClientError::Io(_)) {
+                if inbox::is_transient(&error) {
                     state.wait_before_reconnect = true;
                     continue;
                 }
@@ -2685,7 +2718,7 @@ mod tests {
             .to_vec();
         let item = Some("work/release-42".parse::<ItemRef>().unwrap());
         let mut events =
-            std::pin::pin!(client.events_with_presence(boards, item, Some(cursor), true));
+            std::pin::pin!(client.events_with_presence(boards, item, Some(cursor), true, |_| {}));
         let first = timeout(Duration::from_secs(3), events.next())
             .await
             .unwrap()
@@ -2988,6 +3021,7 @@ mod tests {
             method: actual,
             timeout,
             log,
+            ..
         } = error
         else {
             panic!("expected request timeout, got {error}");

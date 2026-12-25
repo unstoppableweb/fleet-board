@@ -52,10 +52,11 @@ The board and unified views' search (`SearchField`) is
 the view's free-text filter: it sits first among the filters, narrows the
 columns live with the fuzzy matcher (`src/search/fuzzy.ts`: title first,
 then the ref, key, labels, owner and PRs; prefix and word starts beat a
-subsequence, which beats a typo), keeps the columns in rank order, and stays
-in the address as `?q=` (at most 256 characters, typed or from a link).
+subsequence, which beats a typo) and keeps the columns in rank order.
+Local mode keeps the query in the address as `?q=` (at most 256 characters).
+Hosted mode keeps the query in page memory.
 `/` focuses it. Clear filters clears it too.
-An address that names a search (Back, Forward, a shared link) brings it;
+In local mode, an address that names a search (Back, Forward, a shared link) brings it;
 one without (an item link in a panel) keeps the current search. If the
 matcher's chunk fails to load, the field says `Search didn't load.` with
 **Retry**, and the query hides nothing.

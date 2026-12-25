@@ -7,6 +7,8 @@ import { boardHash } from "../route";
 import { redactText } from "../safeLinks";
 import type { InboxUi } from "./Inbox";
 import type { Identity } from "../session";
+import { EntityIcon } from "../ui/EntityIcon";
+import { AllTasksIcon } from "../ui/icons";
 import { Topbar } from "./Topbar";
 
 const MAX_PAGES = 20;
@@ -106,7 +108,7 @@ export function boardResource(props: { client: ApiClient; inbox: InboxUi | null;
     }
   });
   if (props.inbox && !allowsBoardSelfJoin(client.manifest?.features)) {
-    onCleanup(props.inbox.onReset((board) => mutate((list) => board ? list?.filter((entry) => entry.id !== board) : undefined)));
+    onCleanup(props.inbox.onReset(() => mutate(undefined)));
   }
   return { boards, searchScope: shared.searchScope, resetSearch: shared.resetSearch, reload: () => { if (enabled()) shared.refresh(); } };
 }
@@ -142,7 +144,10 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
               <ul class="picker-list">
                 <li>
                   <a class="board-item" href="#/unified" data-testid="unified-entry">
-                    <span class="board-item-name">Unified</span>
+                    <span class="entity-label">
+                      <AllTasksIcon />
+                      <span class="board-item-name">Unified</span>
+                    </span>
                     <span class="board-item-desc">Every board's tasks in one view</span>
                   </a>
                 </li>
@@ -154,7 +159,10 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
                     return (
                       <li>
                         <a class="board-item" href={boardHash(slug(), "task")} data-slug={slug()}>
-                          <span class="board-item-name" title={name()}>{name()}</span>
+                          <span class="entity-label">
+                            <EntityIcon icon={board()?.icon} color={board()?.color} fallback={id} />
+                            <span class="board-item-name" title={name()}>{name()}</span>
+                          </span>
                           <span class="board-item-slug" title={slug()}>{slug()}</span>
                           <Show when={board()?.description}>
                             {(description) => <span class="board-item-desc">{redactText(description())}</span>}

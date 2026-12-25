@@ -11,14 +11,17 @@ import {
   dragCard,
   frames,
   getItem,
+  holdBoardStream,
   joinBoard,
   moveItem,
   newAgent,
   openBoard,
+  pickItemAction,
   readState,
   rpc,
   uniqueSlug,
   upload,
+  waitForDrag,
 } from "../helpers";
 import { SEED } from "../rpc";
 
@@ -548,6 +551,7 @@ test("an open move dialog rejoins the source board in place", async ({ page }) =
   const submit = dialog.getByTestId("move-board-submit");
   const join = dialog.getByRole("button", { name: "Join board", exact: true });
   const openMove = async () => {
+    await waitForDrag(card(page, `${source}#${item.number}`));
     await panel.getByTestId("item-board").click();
     await dialog.getByTestId("move-board-target").click();
     await page.keyboard.type(target);
@@ -904,7 +908,7 @@ test("a membership refusal keeps comment files and their upload keys", async ({ 
   expect(uploads[1].key).toBe(uploads[0].key);
 });
 
-test("a queued label creation is dropped when the open item loses membership", async ({ page }) => {
+test("label creation stays disabled when a write is held and membership ends", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "queued-membership");
   const visitor = await newAgent(state, "label-visitor", "human");
@@ -917,7 +921,7 @@ test("a queued label creation is dropped when the open item loses membership", a
   const writes: string[] = [];
   await page.route("**/api/v1/rpc", async (route) => {
     const request = route.request().postDataJSON();
-    if (request?.method === "create_label") writes.push(request.method);
+    if (request?.method === "create_label" || (request?.method === "update_item" && request.params?.create_missing)) writes.push(request.method);
     if (request?.method !== "update_item" || !request.params?.add_labels?.includes(label.id)) return route.continue();
     const response = await route.fetch();
     await held;
@@ -928,18 +932,20 @@ test("a queued label creation is dropped when the open item loses membership", a
     await card(page, ref).click();
     const panel = page.getByTestId("item-panel");
     await panel.getByTestId("labels-edit").click();
-    await page.getByTestId("labels-menu").getByTestId("label-option").filter({ hasText: "bug" }).click();
+    const menu = page.getByTestId("labels-menu");
+    await menu.getByRole("searchbox").fill("bu");
+    await menu.getByTestId("label-option").filter({ hasText: "bug" }).click();
     await expect.poll(async () => (await getItem(state, ref)).item.labels).toEqual([label.id]);
-    await page.keyboard.type("Type/Regression");
-    await page.getByRole("menuitem", { name: "Create “Type/Regression” (group/label)" }).click();
+    const create = menu.getByRole("menuitem", { name: "Create label “bu”" });
+    await expect(create).toBeDisabled();
+    await create.dispatchEvent("click");
     await rpc(state, "leave_board", { board }, visitor);
     await expect(panel.getByTestId("item-join")).toBeVisible();
   } finally {
     release();
   }
-  // The queue may wait up to two seconds for the preceding write's version.
-  await page.waitForTimeout(2500);
-  expect(writes, "The queued label creation sends no write after leaving").toHaveLength(0);
+  await expect(page.getByTestId("labels-menu")).toHaveCount(0);
+  expect(writes, "Label creation sends no write after leaving").toHaveLength(0);
 });
 
 test("a pending owner confirmation does not open after the viewer leaves the board", async ({ page }) => {
@@ -967,9 +973,8 @@ test("a pending owner confirmation does not open after the viewer leaves the boa
     await expect(panel.getByTestId("item-join")).toBeVisible();
     await expect(panel.getByTestId("item-board")).not.toHaveAttribute("aria-haspopup", "dialog");
     await panel.getByTestId("item-actions").press("Enter");
-    await expect(page.getByTestId("item-actions-menu").getByRole("menuitem")).toHaveText([
-      /Copy ID/, /Copy branch name/, /Copy link/,
-    ]);
+    const menu = page.getByTestId("item-actions-menu");
+    await expect(menu.getByRole("menuitem")).toHaveText([/Copy ID/, /Copy branch name/, /Copy link/]);
   } finally {
     release();
   }
@@ -999,6 +1004,114 @@ test("a board that requires an administrator grant does not offer self-join", as
   const prompt = page.locator('[data-testid="join-prompt"]');
   await expect(prompt).toContainText("Ask a board administrator for access.");
   await expect(prompt.locator('[data-testid="join-board"]')).toHaveCount(0);
+});
+
+test("hosted search reads and writes its field in memory", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "legacy-search");
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}?q=Old+task+title`);
+  const search = page.getByTestId("board-search");
+  await expect(search).toHaveValue("");
+  await page.waitForURL(boardUrl(state, board));
+  await search.fill("Typed task title");
+  await expect(search).toHaveValue("Typed task title");
+  await expect(page).toHaveURL(boardUrl(state, board));
+});
+
+test("an access-end reload keeps the history positions and shows the notice", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "access-end");
+  const title = "Text from the open task";
+  const { item } = await createTask(state, board, title);
+  const visitor = await newAgent(state, "access-end-visitor", "human");
+  await joinBoard(state, board, visitor);
+  let access = "open";
+  let releaseHello!: () => void;
+  const hello = new Promise<void>((resolve) => { releaseHello = resolve; });
+  await page.route("**/api/v1/hello", async (route) => {
+    if (access === "ended") await hello;
+    const response = await route.fetch();
+    const welcome = (await response.json()) as { manifest: { features: string[] } };
+    welcome.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json: welcome });
+  });
+  const stream = await holdBoardStream(page);
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (access === "open" || route.request().postDataJSON()?.method !== "get_board_view") return route.fallback();
+    if (access === "offline") return route.abort();
+    await route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board not found" } } });
+  });
+  await authorize(page, state, visitor);
+  await page.goto(boardUrl(state, board));
+  const search = page.getByTestId("board-search");
+  await search.fill(title);
+  await expect(search).toHaveValue(title);
+  await card(page, `${board}#${item.number}`).locator(".card-title").click();
+  const panel = page.getByTestId("item-panel");
+  const draft = panel.getByTestId("comment-text");
+  await expect(panel.getByTestId("item-title")).toHaveText(title);
+  await draft.click();
+  await draft.pressSequentially("A draft that quotes the open task");
+  await pickItemAction(page, "action-links");
+  const linkForm = panel.getByTestId("link-form");
+  const linkTarget = linkForm.getByTestId("link-target");
+  const draftLink = "https://example.com/draft-link";
+  await linkTarget.fill(draftLink);
+  await panel.getByTestId("item-priority").click();
+  const priorityMenu = page.getByTestId("priority-menu");
+  await expect(priorityMenu).toBeVisible();
+  const taskUrl = `${boardUrl(state, board)}/i/${item.number}`;
+  const taskEntry: number = await page.evaluate(() => history.state.i);
+  const atEntry = (i: number) => expect.poll(() => page.evaluate(() => history.state.i)).toBe(i);
+  let reloads = 0;
+  page.on("request", (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) reloads++;
+  });
+
+  access = "offline";
+  stream.end();
+  await expect(page.getByTestId("out-of-sync")).toBeAttached();
+  await expect(draft).toHaveText("A draft that quotes the open task");
+  await expect(linkTarget).toHaveValue(draftLink);
+  await expect(priorityMenu).toBeVisible();
+  expect(reloads).toBe(0);
+
+  await rpc(state, "leave_board", { board }, visitor);
+  access = "ended";
+  await expect.poll(() => reloads, { timeout: 10_000 }).toBe(1);
+  await expect(page.getByTestId("connecting")).toBeVisible();
+  await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+  await expect(linkForm).toHaveCount(0);
+  await expect(priorityMenu).toHaveCount(0);
+  await expect(page).toHaveURL(taskUrl);
+  await atEntry(taskEntry);
+  await page.goBack();
+  await expect(page).toHaveURL(boardUrl(state, board));
+  await atEntry(taskEntry - 1);
+  await expect(page.getByTestId("connecting")).toBeVisible();
+  releaseHello();
+  const notice = page.getByRole("alert");
+  await expect(notice).toHaveText("A board is no longer available to you. Reload the page to continue.");
+  await expect(notice).toBeVisible();
+  await expect(page).toHaveURL(boardUrl(state, board));
+  await atEntry(taskEntry - 1);
+  await expect(page.locator("main.board")).toHaveCount(0);
+  await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+  await expect(draft).toHaveCount(0);
+  await page.goForward();
+  await expect(page).toHaveURL(taskUrl);
+  await atEntry(taskEntry);
+  await expect(notice).toBeVisible();
+  await expect(linkForm).toHaveCount(0);
+  await expect(priorityMenu).toHaveCount(0);
+  expect(reloads).toBe(1);
 });
 
 test("a not_a_member refusal puts the card back and shows the join prompt", async ({ page }) => {
@@ -1057,6 +1170,7 @@ test("board roles: a member sees no instructions editor, and a drag the owner po
 
   // A keyboard drag of an unowned card: the same rollback, worded for no owner.
   const unownedCard = card(page, unownedRef);
+  await waitForDrag(unownedCard);
   await unownedCard.focus();
   await page.keyboard.press("Shift+Space");
   await expect(unownedCard).toHaveClass(/lifted/);

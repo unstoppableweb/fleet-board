@@ -131,5 +131,5 @@ pub use delivery::{
     DeliveryFailureDetail, DeliveryFailureReason, DeliveryMessage, DeliveryPayload, DeliveryReach,
     DeliveryReport, DeliveryReportRow, DeliveryResult, DeliverySummary, FleetSessionState,
     HookCursor, HookSession, LastDelivery, ReachState, RepointRefused, RepointRefusedReason,
-    UNTRUSTED_INPUT_PREAMBLE, WebhookFormat, untrusted_preamble,
+    UNTRUSTED_INPUT_PREAMBLE, WebhookFormat, comment_notice_author, untrusted_preamble,
 };

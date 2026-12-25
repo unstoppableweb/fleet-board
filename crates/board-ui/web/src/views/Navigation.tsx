@@ -3,7 +3,7 @@ import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
 import { allowsBoardSelfJoin, hasFavorites, hasFavoritesView, hasFindItems } from "../features";
-import { readPreference, writePreference } from "../settings";
+import { readPreference } from "../settings";
 import { IconButton } from "../ui/Button";
 import { AllTasksIcon, BoardsIcon, CloseIcon, MyTasksIcon, StarIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
@@ -31,6 +31,7 @@ interface Account {
 export const Navigation = createContext<{
   favoritesInbox: InboxUi | null;
   loadBoards(): void;
+  notify(text: string): void;
   bind(next?: Account, previous?: Account): void;
 }>();
 
@@ -53,23 +54,17 @@ export function Shell(props: {
   isCurrent: (hash: string) => boolean;
   alias?: string;
   onUnauthorized: () => void;
+  notify: (text: string) => void;
   children: JSX.Element;
 }): JSX.Element {
   const desktop = matchMedia("(min-width: 900px)");
   const [wide, setWide] = createSignal(desktop.matches);
   const [drawer, setDrawer] = createSignal(false);
+  const navVisible = () => wide() || drawer();
   const [account, setAccount] = createSignal<Account>();
   const [searchScope, setSearchScope] = createSignal(1);
   const { client, inbox, identity, waiting, onUnauthorized } = props;
   const { agent, manifest } = client;
-  if (inbox) onCleanup(inbox.onReset((board) => {
-    if (!board) return;
-    const saved = readPreference(SECTIONS);
-    if (Array.isArray(saved.expandedIds)) {
-      saved.expandedIds = saved.expandedIds.filter((id) => id !== board);
-      writePreference(SECTIONS, saved);
-    }
-  }));
   const searchKey = () => {
     inbox?.tick();
     return searchScope() + (inbox?.controller.accessEpoch ?? 0);
@@ -100,7 +95,7 @@ export function Shell(props: {
       setDrawer(true);
     }
     queueMicrotask(() => {
-      if (!wide() && !drawer()) return;
+      if (!navVisible()) return;
       const current = nav.querySelector<HTMLElement>('[aria-current="page"], [data-current][aria-expanded="false"]');
       (current ?? nav.querySelector<HTMLElement>(".nav-row:not([aria-disabled=true])"))?.focus();
     });
@@ -161,9 +156,10 @@ export function Shell(props: {
       favoritesInbox: agent && hasFavorites(manifest) ? inbox : null,
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
       loadBoards,
+      notify: props.notify,
     }}>
       <div class="shell">
-        <div class="nav-slot" hidden={!drawer() && !wide()} role={drawer() ? "dialog" : undefined}
+        <div class="nav-slot" hidden={!navVisible()} role={drawer() ? "dialog" : undefined}
           ref={(slot) => slot.style.setProperty("--nav-width", `${navWidth(readPreference(WIDTH_KEY).widthPx, Infinity)}px`)}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined}
           onClick={({ target, currentTarget }) => {
@@ -187,7 +183,7 @@ export function Shell(props: {
             {agent && inbox && hasFavoritesView(manifest) && viewLink("favorites", "Favorites", () => StarIcon(false))}
             <Show when={loaded()}>
               <LeftNav client={client} inbox={inbox} view={props.alias ?? props.route.view} route={props.route} wide={wide()} pageOpen={pageOpen()}
-                connection={account()?.connection} setSearchScope={setSearchScope}
+                visible={navVisible()} connection={account()?.connection} setSearchScope={setSearchScope}
                 onUnauthorized={onUnauthorized} />
             </Show>
             <SettingsMenu />

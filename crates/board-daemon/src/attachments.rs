@@ -640,7 +640,13 @@ impl AttachmentService {
                     let write =
                         board_store::write_scope::resume(scope, store.add_attachment(&ctx, new));
                     let (result, note) = board_store::commit_note::scope(write).await;
-                    (result.map_err(map_store_error), note)
+                    let result = result.map_err(|error| match error {
+                        board_store::StoreError::WriteOutcomeUnknown => {
+                            ApiError::write_outcome_unknown(ctx.idempotency.is_some())
+                        }
+                        error => map_store_error(error),
+                    });
+                    (result, note)
                 }
             };
             if result.is_err()

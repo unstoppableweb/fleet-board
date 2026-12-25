@@ -5,14 +5,15 @@ use super::{CaseResult, board_input, context_as, item_input};
 use crate::{
     ChannelExclusion, DeliveryBatch, DeliveryOutcome, InboxFilter,
     ItemVisibility::{AllItemMoves, Items, PeerLeftSharedBoard},
-    MarkDuplicate, SendMessage, Store, StoreError, VisibilityScope, WriteCtx,
+    MarkDuplicate, MoveTo, SendMessage, Store, StoreError, VisibilityScope, WriteCtx,
     write_scope::{Target, run},
 };
 use board_core::{
     ActorRef, AgentId, AgentLookup, AgentName, AgentPatch, AttachmentId, BoardId, BoardPatch,
-    BoardRef, BoardRole, BoardSlug, DeliveryChannelRegistration, DeliveryContent, Instructions,
-    ItemId, ItemKind, ItemRef, MessageBody, MessageRef, MessageSubject, PageRequest, Position,
-    Precondition, SetWaiting, StatusCategory, TaskId, Timestamp, Topic, WaitingQuestion,
+    BoardRef, BoardRole, BoardSlug, CommentBody, CommentKind, DeliveryChannelRegistration,
+    DeliveryContent, InboxEventBody, Instructions, ItemId, ItemKind, ItemRef, MessageBody,
+    MessageRef, MessageSubject, MessageSummary, PageRequest, Position, Precondition, SetWaiting,
+    StatusCategory, SubscriptionLevel, TaskId, Timestamp, Topic, WaitingQuestion,
 };
 use std::sync::Arc;
 
@@ -628,6 +629,239 @@ pub async fn hosted_delivery_scope_contract(store: Arc<dyn Store>) -> CaseResult
         .await?;
     let deleted = scope().await?;
     assert_eq!(names(&deleted, &queued), [None, None]);
+    Ok(())
+}
+
+/// A delivery gives the status names of a status notice and the author's name
+/// of a comment or mention notice only while the recipient holds a grant on
+/// the item's current board and on the board that the notice stored. This
+/// holds for a new batch, a retried batch and `scope_delivery_items`.
+#[doc(hidden)]
+pub async fn hosted_delivery_notice_text_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "text-owner", 1).await?;
+    let reader_ctx = context_as(s, "text-reader", 1).await?;
+    let reader = id_of(&reader_ctx)?;
+    let stored = board(s, &owner, "ht-stored").await?;
+    let current = board(s, &owner, "ht-current").await?;
+    for board in [stored, current] {
+        grant(s, board, reader).await?;
+    }
+    let content = DeliveryContent::Summary;
+    set_channel(s, reader, content).await?;
+    let item = task(s, &owner, stored, "Followed task", vec![reader]).await?;
+    let statuses = s.list_statuses(stored, ItemKind::Task).await?.value;
+    let to = MoveTo {
+        status: statuses
+            .iter()
+            .find(|status| status.category == StatusCategory::Done)
+            .map(|status| status.id)
+            .ok_or_else(|| StoreError::Internal("done status expected".into()))?,
+        position: Position::default(),
+    };
+    let precondition = Precondition::default;
+    s.move_item(&owner, item, to, None, precondition()).await?;
+    // Comment notices go to subscribers at level `all`.
+    let level = SubscriptionLevel::All;
+    s.set_subscription_level(&reader_ctx, item, reader, level, precondition())
+        .await?;
+    let mut comments = Vec::new();
+    for body in ["Plain note", "A note for @text-reader"] {
+        let body = CommentBody::parse(body)?;
+        let kind = CommentKind::Comment;
+        let added = s
+            .add_comment(&owner, item, body, kind, None, precondition())
+            .await?;
+        comments.push(added.value.comment.id);
+    }
+    let ctx = admin();
+    let end = |board| s.remove_member(&ctx, board, AgentLookup::Id(reader), false);
+    let again = |next_at| DeliveryOutcome::Retry {
+        next_at: Timestamp(next_at),
+    };
+
+    s.set_admin_grants_only(true);
+    end(stored).await?;
+    let queued = claim(s, 10).await?;
+    let ids = &queued.payload.message_ids;
+    let mut failures = Vec::new();
+    let mut check = |payload: &board_core::DeliveryPayload, both_grants, surface| {
+        assert!(payload.message_ids == *ids, "same batch notice IDs");
+        let rows = payload.messages.iter().map(|row| row.id);
+        assert!(rows.eq(ids.iter().copied()), "same notice IDs");
+        for topic in [Topic::Status, Topic::Comment, Topic::Mentioned] {
+            let mut notices = payload.messages.iter().filter(|row| {
+                row.topic == Some(topic)
+                    && row.reference.as_ref().and_then(|r| r.item) == Some(item)
+            });
+            let Some(row) = notices.next() else {
+                panic!("{surface}: {topic:?} notice");
+            };
+            assert!(notices.next().is_none(), "{surface}: one {topic:?} notice");
+            let status = both_grants && topic == Topic::Status;
+            let author = match (both_grants, topic) {
+                (true, Topic::Comment | Topic::Mentioned) => "@text-owner",
+                _ => "fleet-board",
+            };
+            if row.sender_name.as_deref() != Some(author) {
+                failures.push((surface, topic, "sender name"));
+            }
+            if [row.status_from.is_some(), row.status_to.is_some()] != [status; 2] {
+                failures.push((surface, topic, "status names"));
+            }
+        }
+    };
+    check(&queued.payload, false, "new batch");
+
+    grant(s, stored, reader).await?;
+    s.finish_delivery(&queued, again(20), Timestamp(11)).await?;
+    let granted = claim(s, 20).await?;
+    assert_eq!(granted.key, queued.key);
+    check(&granted.payload, true, "retry with grants");
+
+    end(stored).await?;
+    s.finish_delivery(&granted, again(30), Timestamp(21))
+        .await?;
+    let retried = claim(s, 30).await?;
+    assert_eq!(retried.key, queued.key);
+    let scoped = s
+        .scope_delivery_items(reader, granted.payload.clone(), content)
+        .await?;
+    check(&retried.payload, false, "retried batch");
+    check(&scoped, false, "delivery scope");
+
+    // The item is readable on its new board; the stored board is not.
+    move_to(s, item, current).await?;
+    let moved = s
+        .scope_delivery_items(reader, granted.payload.clone(), content)
+        .await?;
+    check(&moved, false, "stored board grant");
+    assert!(names(&moved, &[item])[0].is_some(), "current item names");
+
+    grant(s, stored, reader).await?;
+    let restored = s
+        .scope_delivery_items(reader, retried.payload, content)
+        .await?;
+    check(&restored, true, "delivery scope with grants");
+
+    // The stored board alone is not enough: the grant on the current board ends.
+    end(current).await?;
+    let left = s.scope_delivery_items(reader, restored, content).await?;
+    check(&left, false, "current board grant");
+
+    grant(s, current, reader).await?;
+    let [purged, deleted] = comments[..] else {
+        panic!("two comments");
+    };
+    let author = id_of(&owner)?;
+    let target = |id| Target::Comment(id, None);
+    let delete = s.delete_comment(&owner, deleted);
+    run(author, "delete_comment", target(deleted), delete).await?;
+    let edit = s.edit_comment(&owner, purged, CommentBody::parse("Edited note")?, None);
+    run(author, "edit_comment", target(purged), edit).await?;
+    let purge = s.purge_comment_revisions(&owner, purged);
+    let purged_count = run(author, "purge_comment_revisions", target(purged), purge).await?;
+    assert_eq!(purged_count.value, 1);
+    for (missing, label) in [(current, "current board"), (stored, "stored board")] {
+        end(missing).await?;
+        for (comment, topic) in [(deleted, Topic::Mentioned), (purged, Topic::Comment)] {
+            let mut payload = granted.payload.clone();
+            payload
+                .messages
+                .retain(|row| row.reference.as_ref().and_then(|r| r.comment) == Some(comment));
+            assert_eq!(payload.messages.len(), 1, "{topic:?} notice count");
+            let id = payload.messages[0].id;
+            payload.message_ids = vec![id];
+            let scoped = s.scope_delivery_items(reader, payload, content).await?;
+            let [row] = scoped.messages.as_slice() else {
+                panic!("one {topic:?} notice");
+            };
+            let same_ids = scoped.message_ids == [id] && row.id == id;
+            assert!(same_ids, "{topic:?} notice ID");
+            let key = (missing == stored).then_some("ht-current#1");
+            let title = (missing == stored).then_some("Followed task");
+            let generic_sender = row.sender_name.as_deref() == Some("fleet-board");
+            for (ok, field) in [
+                (generic_sender, "sender name"),
+                (scoped.summary.is_none(), "summary"),
+                (row.item_ref.as_deref() == key, "key"),
+                (row.item_title.as_deref() == title, "title"),
+            ] {
+                if !ok {
+                    failures.push((label, topic, field));
+                }
+            }
+        }
+        grant(s, missing, reader).await?;
+    }
+    assert!(failures.is_empty(), "notice fields: {failures:?}");
+    assert!(names(&left, &[item])[0].is_none(), "current item names");
+    Ok(())
+}
+
+/// A subscriber needs a board grant to receive a new comment notice.
+pub async fn hosted_new_comment_notice_grant_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let mut owner = context_as(s, "comment-author", 1).await?;
+    let author = id_of(&owner)?;
+    let mut reader_ctx = context_as(s, "comment-reader", 1).await?;
+    let reader = id_of(&reader_ctx)?;
+    let board = board(s, &owner, "comment-board").await?;
+    grant(s, board, reader).await?;
+    let item = task(s, &owner, board, "Comment task", vec![reader]).await?;
+    let pre = Precondition::default;
+    let level = SubscriptionLevel::All;
+    s.set_subscription_level(&reader_ctx, item, reader, level, pre())
+        .await?;
+    set_channel(s, reader, DeliveryContent::Summary).await?;
+    s.set_admin_grants_only(true);
+    s.remove_member(&admin(), board, AgentLookup::Id(reader), false)
+        .await?;
+    let listed = || s.list_inbox(reader, InboxFilter::default(), PageRequest::first());
+    let before = listed().await?;
+    owner.now = Timestamp(3);
+    for text in ["Comment for subscribers", "Comment for @comment-reader"] {
+        let body = CommentBody::parse(text)?;
+        let target = Target::Item(ItemRef::Id(item), None);
+        let write = s.add_comment(&owner, item, body, CommentKind::Comment, None, pre());
+        run(author, "add_comment", target, write).await?;
+    }
+    let card = s.get_item(item).await?.value;
+    let follows = |sub: &board_core::SubscriptionRef| sub.agent.id == reader && sub.level == level;
+    assert!(card.subscribers.iter().any(follows));
+    assert!(s.board_memberships(reader, &[board]).await?.is_empty());
+
+    let rows = listed().await?.items;
+    let scoped = s
+        .scope_inbox_items(reader, rows.iter().map(MessageSummary::from).collect())
+        .await?;
+    let events = s.inbox_after(reader, &before.cursor, 100).await?;
+    let batch = claim(s, 10).await?;
+    let again = DeliveryOutcome::Retry {
+        next_at: Timestamp(20),
+    };
+    s.finish_delivery(&batch, again, Timestamp(11)).await?;
+    let retry = claim(s, 20).await?;
+    assert_eq!(batch.key, retry.key);
+    let ids = rows.iter().map(|row| row.id).collect();
+    reader_ctx.now = Timestamp(21);
+    let read = s.read_messages(&reader_ctx, ids);
+    let full = run(reader, "read_messages", Target::Global, read).await?;
+
+    let present = [Some(Topic::Comment), Some(Topic::Mentioned)].map(|topic| [
+        rows.iter().any(|row| row.topic == topic),
+        scoped.iter().any(|row| row.topic == topic),
+        full.value.iter().any(|row| row.topic == topic),
+        events.iter().any(|event| {
+            matches!(&event.body, InboxEventBody::MessageReceived { message } if message.topic == topic)
+        }),
+        batch.payload.messages.iter().any(|row| row.topic == topic),
+        retry.payload.messages.iter().any(|row| row.topic == topic),
+    ]);
+    assert_eq!(
+        present, [[false; 6]; 2],
+        "comment and mention notices in inbox row, inbox scope, full read, private stream, new batch, retried batch"
+    );
     Ok(())
 }
 

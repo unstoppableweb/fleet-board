@@ -1,7 +1,6 @@
 //! Push delivery outbox for PostgreSQL. No outbound I/O runs here.
 use super::db::{
-    Conn, Mutation, col, decode, encode, enum_text, integer, invalid, json_error, settings,
-    unsigned,
+    Conn, Mutation, col, decode, encode, enum_text, integer, invalid, settings, unsigned,
 };
 use board_core::{
     Agent, AgentId, AgentName, AgentRef, BoardId, DeliveryChannel, DeliveryChannelRegistration,
@@ -106,16 +105,16 @@ pub(super) fn enqueue(m: &mut Mutation<'_, '_>, messages: &[Message], human: boo
             .get(&message.recipient)
             .ok_or(StoreError::NotFound { what: "agent" })?;
         let lane = prefs.lane(message, human && message.topic != Some(Topic::Overflow));
-        log::debug!(
-            "delivery.classified topic={} role={} urgency={} lane={}",
-            message.topic.map_or("direct", Topic::as_str),
-            message
+        tracing::debug!(
+            topic = message.topic.map_or("direct", Topic::as_str),
+            role = message
                 .role
                 .map_or("unknown", board_core::RecipientRole::as_str),
-            message
+            urgency = message
                 .urgency
                 .map_or("unknown", board_core::Urgency::as_str),
-            lane.as_str(),
+            lane = lane.as_str(),
+            "delivery.classified"
         );
         for &(channel, quiet_secs) in active {
             let quiet_until = Timestamp(now.0.saturating_add(quiet_secs.saturating_mul(1_000)));
@@ -298,23 +297,16 @@ pub(super) fn validate_escalate_to(
     Ok(())
 }
 
-/// Whether a frozen notice shows no item title: source event marks
-/// the wait target as expired. Returns `false` for non-WaitingOn topics.
-pub(super) fn hides_item_title(
-    c: &mut Conn<'_, '_>,
-    topic: Option<Topic>,
-    seq: Option<Seq>,
-) -> Result<bool> {
-    hides_item_title_checked(c, topic, seq).map_err(head_failure_to_store)
-}
+type Skips = Vec<(i64, String)>;
 
-/// Claims the oldest due batch. Skips heads with unreadable records.
+/// Claims the oldest due batch. Reports new skip markers after the write.
 pub(super) fn claim(
     m: &mut Mutation<'_, '_>,
     excluded: &ChannelExclusion,
-) -> Result<Option<DeliveryBatch>> {
+) -> Result<(Option<DeliveryBatch>, Skips)> {
     let excluded_base: Vec<String> = excluded.iter().cloned().collect();
     let mut skipped: Vec<String> = Vec::new();
+    let mut marked = Vec::new();
     let claimed = loop {
         let exclusion = exclusion_with(&excluded_base, &skipped);
         let sql = format!(
@@ -328,7 +320,7 @@ pub(super) fn claim(
         };
         let channel: String = col(&row, 0)
             .map_err(|_| StoreError::Internal("unreadable channel_id in due head".into()))?;
-        let seq: i64 =
+        let mut seq: i64 =
             col(&row, 7).map_err(|_| StoreError::Internal("unreadable seq in due head".into()))?;
         let head = (|| -> std::result::Result<Head, HeadFailure> {
             Ok(Head {
@@ -343,19 +335,25 @@ pub(super) fn claim(
             })
         })();
         let outcome = match head {
-            Ok(head) => claim_head(m, &exclusion, &head),
+            Ok(head) => claim_head(m, &exclusion, &head, &mut seq),
             Err(e) => Err(e),
         };
         match outcome {
             Ok(batch) => break batch,
             Err(HeadFailure::Record) => {
-                log_skipped_head(seq, &channel);
+                let inserted = m.c.exec(
+                    "INSERT INTO @.settings(key,value) VALUES($1,'true') ON CONFLICT DO NOTHING",
+                    &[&format!("delivery.skipped:{seq}")],
+                )?;
+                if inserted != 0 {
+                    marked.push((seq, channel.clone()));
+                }
                 skipped.push(channel);
             }
             Err(HeadFailure::Store(error)) => return Err(error),
         }
     };
-    Ok(claimed)
+    Ok((claimed, marked))
 }
 
 /// Records an outcome for an in-flight batch, then updates channel health.
@@ -653,9 +651,7 @@ pub(super) fn maintain(m: &mut Mutation<'_, '_>) -> Result<()> {
         }
     }
     if unreadable + unwritable > 0 {
-        log::warn!(
-            "delivery.maintain.rows_skipped unreadable={unreadable} unwritable={unwritable}"
-        );
+        tracing::warn!(unreadable, unwritable, "delivery.maintain.rows_skipped");
     }
     m.c.exec(
         "DELETE FROM @.deliveries \
@@ -753,7 +749,10 @@ pub(super) fn claim_probes(
         }
     }
     if skipped > 0 {
-        log::warn!("delivery.probe_claim.channels_skipped unreadable={skipped}");
+        tracing::warn!(
+            unreadable = skipped,
+            "delivery.probe_claim.channels_skipped"
+        );
     }
     Ok(probes)
 }
@@ -997,6 +996,14 @@ pub(super) fn delivery_counts(c: &mut Conn<'_, '_>) -> Result<BTreeMap<String, u
         .collect()
 }
 
+pub(super) fn skipped_count(c: &mut Conn<'_, '_>) -> Result<u64> {
+    let row = c.row(
+        "SELECT count(*) FROM @.settings WHERE key LIKE 'delivery.skipped:%'",
+        &[],
+    )?;
+    unsigned(col::<i64>(&row, 0)?)
+}
+
 /// The earliest due timestamp across all non-excluded channels.
 pub(super) fn next_due(
     c: &mut Conn<'_, '_>,
@@ -1129,6 +1136,90 @@ fn read_message_record(
     .transpose()
 }
 
+/// The task of one notice, for a member with a grant on the task's current
+/// board.
+struct NoticeTask {
+    item_ref: String,
+    title: String,
+    /// The member also holds a grant on the board that the notice stored.
+    source_granted: bool,
+    /// The inbox row of a comment or mention notice.
+    notice: Option<String>,
+    /// The kind and data of a status notice's source event.
+    event: Option<(String, String)>,
+}
+
+/// Reads the tasks of `messages` in one statement, so that each task and its
+/// grants come from one snapshot and the comment and status notices of a
+/// batch add no statement of their own. Returns one entry for each message,
+/// `None` without an item or without a grant on the item's current board.
+fn read_notice_tasks(
+    c: &mut Conn<'_, '_>,
+    messages: &[board_core::DeliveryMessage],
+    member: AgentId,
+) -> std::result::Result<Vec<Option<NoticeTask>>, HeadFailure> {
+    let mut tasks: Vec<Option<NoticeTask>> = messages.iter().map(|_| None).collect();
+    let (mut items, mut sources) = (Vec::new(), Vec::new());
+    let (mut notices, mut events) = (Vec::new(), Vec::new());
+    for message in messages {
+        let reference = message.reference.as_ref();
+        items.push(reference.and_then(|r| r.item).map(|item| item.to_string()));
+        sources.push(
+            reference
+                .and_then(|r| r.board)
+                .map(|board| board.to_string()),
+        );
+        let commented = matches!(message.topic, Some(Topic::Comment | Topic::Mentioned));
+        notices.push(commented.then(|| message.id.to_string()));
+        let status = message.topic == Some(Topic::Status);
+        events.push(
+            seq_of(message)
+                .filter(|_| status)
+                .and_then(|seq| i64::try_from(seq.0).ok()),
+        );
+    }
+    if items.iter().all(Option::is_none) {
+        return Ok(tasks);
+    }
+    let rows = c
+        .rows(
+            "SELECT r.n, b.slug, i.number, i.title, \
+                 r.source IS NOT NULL AND (r.source=i.board_id OR EXISTS(\
+                     SELECT 1 FROM @.board_members s \
+                     WHERE s.board_id=r.source AND s.agent_id=$1)), \
+                 m.data, e.kind, e.data \
+             FROM unnest($2::text[], $3::text[], $4::text[], $5::bigint[]) \
+                 WITH ORDINALITY AS r(item, source, notice, seq, n) \
+             JOIN @.items i ON i.id=r.item \
+             JOIN @.boards b ON b.id=i.board_id \
+             JOIN @.board_members g ON g.board_id=i.board_id AND g.agent_id=$1 \
+             LEFT JOIN @.messages m ON m.id=r.notice \
+             LEFT JOIN @.events e ON e.seq=r.seq",
+            &[&member.to_string(), &items, &sources, &notices, &events],
+        )
+        .map_err(HeadFailure::Store)?;
+    for row in &rows {
+        let n: i64 = col(row, 0).map_err(|_| HeadFailure::Record)?;
+        let slug: String = col(row, 1).map_err(|_| HeadFailure::Record)?;
+        let number: i64 = col(row, 2).map_err(|_| HeadFailure::Record)?;
+        let kind: Option<String> = col(row, 6).map_err(|_| HeadFailure::Record)?;
+        let data: Option<String> = col(row, 7).map_err(|_| HeadFailure::Record)?;
+        let task = NoticeTask {
+            item_ref: format!("{slug}#{number}"),
+            title: col(row, 3).map_err(|_| HeadFailure::Record)?,
+            source_granted: col(row, 4).map_err(|_| HeadFailure::Record)?,
+            notice: col(row, 5).map_err(|_| HeadFailure::Record)?,
+            event: kind.zip(data),
+        };
+        let slot = usize::try_from(n - 1)
+            .ok()
+            .and_then(|at| tasks.get_mut(at))
+            .ok_or(HeadFailure::Record)?;
+        *slot = Some(task);
+    }
+    Ok(tasks)
+}
+
 /// Sets the names of a hosted payload from current grants for `member`. The
 /// summary of a removal notice needs no grant and gives the number of the
 /// claims.
@@ -1147,27 +1238,34 @@ fn scope_item_names_checked(
     member: AgentId,
     summary_mode: bool,
 ) -> std::result::Result<(), HeadFailure> {
-    for message in &mut payload.messages {
+    let tasks = read_notice_tasks(c, &payload.messages, member)?;
+    for (message, task) in payload.messages.iter_mut().zip(tasks) {
         let wait_target = message.wait_target.take();
-        let Some(reference) = &message.reference else {
+        // The status names and a notice's author name are text of its task.
+        message.status_from = None;
+        message.status_to = None;
+        if message.sender.is_none() {
+            message.sender_name = Some("fleet-board".to_owned());
+        }
+        if message.reference.as_ref().and_then(|r| r.item).is_none() {
             continue;
-        };
-        let Some(item) = reference.item else {
-            continue;
-        };
+        }
         message.item_ref = None;
         message.item_title = None;
-        if let Some((slug, number, title, board)) = granted_item(c, item, member)? {
-            message.item_ref = Some(format!("{slug}#{number}"));
-            if !hides_item_title_checked(c, message.topic, seq_of(message))? {
-                message.item_title = Some(title);
-            }
-            if message.topic == Some(Topic::WaitingOn)
-                && message.item_title.is_some()
-                && let Some(source) = reference.board
-                && (source == board
-                    || is_board_member(c, source, member).map_err(HeadFailure::Store)?)
-            {
+        let Some(task) = task else {
+            continue;
+        };
+        message.item_ref = Some(task.item_ref);
+        if !hides_item_title_checked(c, message.topic, seq_of(message))? {
+            message.item_title = Some(task.title);
+        }
+        // Text that the notice took from its task also needs a grant on the
+        // board that it stored.
+        if !task.source_granted {
+            continue;
+        }
+        match message.topic {
+            Some(Topic::WaitingOn) if message.item_title.is_some() => {
                 message.wait_target = wait_target;
                 if message.wait_target.is_none()
                     && let Some(notice) = read_message_record(c, message.id)?
@@ -1176,6 +1274,23 @@ fn scope_item_names_checked(
                         resolve_wait_target(c, &notice).map_err(HeadFailure::Store)?;
                 }
             }
+            Some(Topic::Status) => {
+                if let Some((kind, data)) = task.event
+                    && let Some((from, to)) = transition_of(c, &kind, &data)?
+                {
+                    message.status_from = Some(from);
+                    message.status_to = Some(to);
+                }
+            }
+            Some(Topic::Comment | Topic::Mentioned) => {
+                if let Some(data) = task.notice {
+                    let notice: Message = decode(&data).map_err(|_| HeadFailure::Record)?;
+                    if let Some(author) = board_core::comment_notice_author(&notice) {
+                        message.sender_name = Some(author);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     payload.summary = None;
@@ -1611,8 +1726,11 @@ fn enrich_payload(
     c: &mut Conn<'_, '_>,
     payload: &mut DeliveryPayload,
     notices: &[Message],
-) -> Result<()> {
-    for (message, notice) in payload.messages.iter_mut().zip(notices) {
+    seqs: &[i64],
+    failed_seq: &mut i64,
+) -> std::result::Result<(), HeadFailure> {
+    for ((message, notice), &seq) in payload.messages.iter_mut().zip(notices).zip(seqs) {
+        *failed_seq = seq;
         if message.sender_name.is_none() {
             message.sender_name = Some(match message.sender {
                 Some(sender) => c
@@ -1638,7 +1756,7 @@ fn enrich_payload(
                 let number: i64 = col(&row, 1)?;
                 let title: String = col(&row, 2)?;
                 message.item_ref = Some(format!("{board}#{number}"));
-                if !hides_item_title(c, message.topic, seq_of(message))? {
+                if !hides_item_title_checked(c, message.topic, seq_of(message))? {
                     message.item_title = Some(title);
                 }
             }
@@ -1657,18 +1775,30 @@ fn enrich_payload(
     Ok(())
 }
 
-fn event_transition(c: &mut Conn<'_, '_>, seq: Seq) -> Result<Option<(String, String)>> {
+fn event_transition(
+    c: &mut Conn<'_, '_>,
+    seq: Seq,
+) -> std::result::Result<Option<(String, String)>, HeadFailure> {
     let Ok(seq_i64) = i64::try_from(seq.0) else {
         return Ok(None);
     };
     let Some(row) = c.opt("SELECT kind,data FROM @.events WHERE seq=$1", &[&seq_i64])? else {
         return Ok(None);
     };
-    let kind: String = col(&row, 0)?;
-    let data_str: String = col(&row, 1)?;
-    let Some(body) =
-        board_core::EventBody::decode(&kind, decode(&data_str)?).map_err(json_error)?
-    else {
+    let kind: &str = col(&row, 0).map_err(|_| HeadFailure::Record)?;
+    let data_str: &str = col(&row, 1).map_err(|_| HeadFailure::Record)?;
+    transition_of(c, kind, data_str)
+}
+
+/// The status names before and after the event of `kind` with `data`. An
+/// event with no status change entry reads the two names.
+fn transition_of(
+    c: &mut Conn<'_, '_>,
+    kind: &str,
+    data: &str,
+) -> std::result::Result<Option<(String, String)>, HeadFailure> {
+    let data = decode(data).map_err(|_| HeadFailure::Record)?;
+    let Some(body) = EventBody::decode(kind, data).map_err(|_| HeadFailure::Record)? else {
         return Ok(None);
     };
     let (changes, status_ids) = match &body {
@@ -1788,6 +1918,8 @@ fn seq_of(message: &board_core::DeliveryMessage) -> Option<Seq> {
     message.reference.as_ref().and_then(|r| r.seq)
 }
 
+/// Whether a frozen notice shows no item title: source event marks
+/// the wait target as expired. Returns `false` for non-WaitingOn topics.
 fn hides_item_title_checked(
     c: &mut Conn<'_, '_>,
     topic: Option<Topic>,
@@ -1851,29 +1983,15 @@ fn exclusion_with(excluded: &[String], skipped: &[String]) -> Vec<String> {
     channels
 }
 
-fn log_skipped_head(seq: i64, channel: &str) {
-    const MAX_LOGGED_SKIPS: usize = 512;
-    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, i64)>>> =
-        std::sync::LazyLock::new(Default::default);
-    let mut seen = SEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (channel.to_owned(), seq);
-    if !seen.insert(key) {
-        return;
-    }
-    if seen.len() > MAX_LOGGED_SKIPS {
-        seen.clear();
-        seen.insert((channel.to_owned(), seq));
-    }
-    drop(seen);
+pub(super) fn log_skipped_head(seq: i64, channel: &str) {
     let safe_channel = channel
         .strip_prefix("chn_")
         .is_some_and(|rest| rest.parse::<MessageId>().is_ok())
         .then_some(channel);
-    log::warn!(
-        "delivery.claim.head_skipped delivery_seq={seq} channel={safe_channel:?}: \
-         clear by replacing the channel or disabling the agent"
+    tracing::warn!(
+        delivery_seq = seq,
+        channel = safe_channel,
+        "delivery.claim.head_skipped"
     );
 }
 
@@ -1881,6 +1999,7 @@ fn claim_head(
     m: &mut Mutation<'_, '_>,
     excluded: &[String],
     head: &Head,
+    failed_seq: &mut i64,
 ) -> std::result::Result<Option<DeliveryBatch>, HeadFailure> {
     let id = head.channel.as_str();
     let lane = head.lane.as_str();
@@ -1985,9 +2104,11 @@ fn claim_head(
             m.c.rows(LANE_PREFIX, &[&id, &lane, &MAX_BATCH])
                 .map_err(HeadFailure::Store)?;
         let mut messages: Vec<Message> = Vec::new();
-        let mut last: Option<i64> = None;
+        let mut seqs = Vec::new();
+        let head_seq = *failed_seq;
         for row in &lane_rows {
             let seq: i64 = col(row, 0).map_err(|_| HeadFailure::Record)?;
+            *failed_seq = seq;
             let state: String = col(row, 1).map_err(|_| HeadFailure::Record)?;
             let next_at: i64 = col(row, 2).map_err(|_| HeadFailure::Record)?;
             let data: Option<String> = col(row, 3).map_err(|_| HeadFailure::Record)?;
@@ -2001,9 +2122,9 @@ fn claim_head(
                 break;
             }
             messages.push(decode(&data).map_err(|_| HeadFailure::Record)?);
-            last = Some(seq);
+            seqs.push(seq);
         }
-        let Some(last) = last else {
+        let Some(&last) = seqs.last() else {
             let now = m.ctx.now;
             cancel_stale(&mut m.c, now, excluded).map_err(HeadFailure::Store)?;
             return Ok(None);
@@ -2015,7 +2136,8 @@ fn claim_head(
             unread,
             ch.registration.content(),
         );
-        enrich_payload(&mut m.c, &mut payload, &messages).map_err(HeadFailure::Store)?;
+        enrich_payload(&mut m.c, &mut payload, &messages, &seqs, failed_seq)?;
+        *failed_seq = head_seq;
         if m.admin_grants_only {
             let summary_mode = ch.registration.content() == board_core::DeliveryContent::Summary;
             scope_item_names_checked(&mut m.c, &mut payload, agent.id, summary_mode)?;
