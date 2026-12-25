@@ -75,7 +75,7 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
         <ul class="column-list" data-testid="item-prs">
           <For each={rows.shown()}>
             {(ref) => (
-              <ColumnRow class="pr-entry" testid="pr-entry" data={{ pullRequest: redactText(ref) }}
+              <ColumnRow class="pr-entry" testid="pr-entry" data={{ pr: redactText(ref) }}
                 disabled={busy() || frozen()} readOnly={p.readOnly()}
                 remove={{ label: redactText(`Remove pull request ${ref}`), testid: "pr-remove", click: () => remove(ref) }}>
                 <PullRequestIcon />

@@ -350,8 +350,7 @@ export class ItemController {
   private readonly abort = new AbortController();
   private statusNames = new Map<string, { name: string; category: StatusCategory; role?: string }>();
   private statusRows: readonly Status[] = [];
-  private related = new Map<string, { item: Related | null; version: number; seq: number }>();
-  private relatedReads = new Map<string, number>();
+  private related = new Map<string, { item?: Related | null; version: number; seq: number }>();
   /** The epoch of the comment or history page request in flight (-1: none). */
   private commentsEpoch = -1;
   private historyEpoch = -1;
@@ -467,6 +466,7 @@ export class ItemController {
     this.epoch += 1;
     this.loaded = false;
     this.revalidation = true;
+    this.related.clear();
     this.pending = [];
     this.pendingOverflowed = false;
     this.recoveryOwed = false;
@@ -540,7 +540,6 @@ export class ItemController {
         this.epoch += 1;
         this.store.adoptReload(result.item, result.cursor);
         this.related.clear();
-        this.relatedReads.clear();
         // A new timeline: the held events replay onto the rows it lists.
         this.expectedDeps.clear();
         // An overflow keeps the reload pending: the recovery read follows at once.
@@ -677,7 +676,19 @@ export class ItemController {
       this.dispose();
       return;
     }
-    if (this.sameStore(event.cursor)) this.noteRelatedEvent(event);
+    if (this.sameStore(event.cursor)) {
+      const data = isRecord(event.data) ? event.data : undefined;
+      const id = event.item ?? (typeof data?.item_id === "string" ? data.item_id : undefined);
+      if (id && this.related.has(id)) {
+        if (event.kind === "item_deleted") this.putRelated(id, null, Infinity, event.seq);
+        else {
+          const item = isRecord(data?.item) ? data.item : undefined;
+          if (item?.id === id && typeof item.version === "number" && typeof item.status_id === "string") {
+            this.putRelated(id, item as unknown as ItemCard, item.version, event.seq);
+          }
+        }
+      }
+    }
     // Before any read this event starts, so that read counts as after it.
     this.noteDependencyEvent(event);
     if (effect.repull) void this.repull();
@@ -1518,56 +1529,29 @@ export class ItemController {
     }
   }
 
-  private applyRelated(id: string, item: Pick<ItemCard, "board_id" | "number" | "title" | "status_id" | "status_category" | "version">, seq: number): void {
+  private putRelated(id: string, item: Related | null, version: number, seq: number): void {
     const held = this.related.get(id);
-    if (held && (item.version < held.version || (item.version === held.version && seq <= held.seq))) return;
-    this.related.set(id, {
-      item: {
-        board_id: item.board_id,
-        number: item.number,
-        title: item.title,
-        status_id: item.status_id,
-        status_category: item.status_category ?? (item.status_id === held?.item?.status_id ? held.item.status_category : undefined),
-      },
-      version: item.version,
-      seq,
-    });
+    if (held && (version < held.version || (version === held.version && seq <= held.seq))) return;
+    if (item && !item.status_category && item.status_id === held?.item?.status_id) {
+      item = { ...item, status_category: held.item.status_category };
+    }
+    this.related.set(id, { item, version, seq });
     this.store.touch();
-  }
-
-  private noteRelatedEvent(event: EventEnvelope): void {
-    const id = event.item ?? (isRecord(event.data) && typeof event.data.item_id === "string" ? event.data.item_id : undefined);
-    if (!id || (!this.related.has(id) && !this.relatedReads.has(id))) return;
-    if (event.kind === "item_deleted") {
-      this.related.set(id, { item: null, version: Infinity, seq: event.seq });
-      this.store.touch();
-      return;
-    }
-    const card = isRecord(event.data) && isRecord(event.data.item) ? event.data.item : undefined;
-    if (card && card.id === id && typeof card.version === "number" && typeof card.status_id === "string") {
-      this.applyRelated(id, card as unknown as ItemCard, event.seq);
-    }
   }
 
   /** Another item on this board (the project or parent), kept current by stream events. */
   relatedItem(id: string): Related | null | undefined {
     const held = this.related.get(id);
     if (held !== undefined) return held.item;
-    if (!this.unavailable && !this.relatedReads.has(id)) {
+    if (!this.unavailable) {
       const epoch = this.epoch;
-      this.relatedReads.set(id, epoch);
+      this.related.set(id, { version: -2, seq: -1 });
       void this.call("get_item", { item: id }).then(
-        ({ item, cursor }) => {
-          if (epoch === this.epoch && this.sameStore(cursor)) this.applyRelated(id, item, cursorSeq(cursor));
-        },
+        ({ item, cursor }) => epoch === this.epoch && this.sameStore(cursor) && this.putRelated(id, item, item.version, cursorSeq(cursor)),
         () => {
-          if (epoch !== this.epoch || this.related.has(id)) return;
-          this.related.set(id, { item: null, version: -1, seq: -1 });
-          this.store.touch();
+          if (epoch === this.epoch && this.related.get(id)?.item === undefined) this.putRelated(id, null, -1, -1);
         },
-      ).finally(() => {
-        if (this.relatedReads.get(id) === epoch) this.relatedReads.delete(id);
-      });
+      );
     }
     return undefined;
   }

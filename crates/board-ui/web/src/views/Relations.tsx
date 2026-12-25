@@ -286,7 +286,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   };
 
   const Row = (q: { item: Omit<RelatedItem, "title"> & { title?: string }; kind: string; remove?: () => void }): JSX.Element => (
-    <ColumnRow testid="rel-entry" data={{ kind: q.kind, reference: name(q.item), done: q.item.status_category === "done" }}
+    <ColumnRow testid="rel-entry" data={{ kind: q.kind, ref: name(q.item), done: q.item.status_category === "done" }}
       disabled={busy() || frozen()} readOnly={p.readOnly()} remove={q.remove ? {
       label: redactText(`Unrelate ${name(q.item)}`), testid: "rel-remove", click: q.remove,
     } : undefined}>

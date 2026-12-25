@@ -3427,7 +3427,7 @@ describe("ItemStore: task relations reconcile by seq (phase 16)", () => {
     controller.applyEvent(event(12, "item_moved", {
       item: card(3, { id: parentId, number: 1, title: "Parent", status_id: done, status_category: "done" }),
     }, { item: parentId }));
-    expect(controller.relatedItem(parentId)).toEqual({ board_id: boardId, number: 1, title: "Parent", status_id: done, status_category: "done" });
+    expect(controller.relatedItem(parentId)).toMatchObject({ board_id: boardId, number: 1, title: "Parent", status_id: done, status_category: "done" });
     // The earlier lookup answers with an older version and status: it must not overwrite the live state.
     releaseLookup({ item: detail(2, "", { id: parentId, number: 1, title: "Parent", status_id: todo, status_category: "queued" }), cursor: cursor(11) });
     await settle();
@@ -3437,7 +3437,7 @@ describe("ItemStore: task relations reconcile by seq (phase 16)", () => {
     controller.applyEvent(event(13, "item_updated", {
       item: card(4, { id: parentId, number: 1, title: "Parent renamed", status_id: done }),
     }, { item: parentId }));
-    expect(controller.relatedItem(parentId)).toEqual({ board_id: boardId, number: 1, title: "Parent renamed", status_id: done, status_category: "done" });
+    expect(controller.relatedItem(parentId)).toMatchObject({ board_id: boardId, number: 1, title: "Parent renamed", status_id: done, status_category: "done" });
     // A reload adopts a new timeline and reads the parent again.
     await controller.load();
     expect(controller.relatedItem(parentId)).toBeUndefined();

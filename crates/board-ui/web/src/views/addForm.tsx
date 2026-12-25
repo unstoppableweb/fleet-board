@@ -4,7 +4,7 @@
 // open after an add, so several go in a row; Escape in the form (a field's own
 // Escape, such as an open result list, comes first) hides it and gives the focus
 // back to the button, and never closes the panel under it (`data-draft` on the form).
-import { createSignal, Show, type Accessor, type JSX } from "solid-js";
+import { createRenderEffect, createSignal, Show, type Accessor, type JSX } from "solid-js";
 import { IconButton } from "../ui/Button";
 import { CloseIcon, PlusIcon } from "../ui/icons";
 
@@ -98,22 +98,20 @@ export function SectionRemove(p: {
 export function ColumnRow(p: {
   class?: string;
   testid: string;
-  data: {
-    number?: number;
-    reference?: string;
-    done?: boolean;
-    kind?: string;
-    key?: string;
-    pullRequest?: string;
-  };
+  data: Record<string, string | number | boolean | undefined>;
   children: JSX.Element;
   remove?: { label: string; testid: string; click: () => void };
   disabled?: boolean;
   readOnly?: boolean;
 }): JSX.Element {
-  return <li class={p.class ? `column-row ${p.class}` : "column-row"} data-testid={p.testid}
-    data-dep={p.data.number} data-ref={p.data.reference} data-done={p.data.done?.toString()}
-    data-kind={p.data.kind} data-key={p.data.key} data-pr={p.data.pullRequest}>
+  let el!: HTMLLIElement;
+  createRenderEffect(() => {
+    for (const [key, value] of Object.entries(p.data)) {
+      if (value === undefined) el.removeAttribute(`data-${key}`);
+      else el.setAttribute(`data-${key}`, String(value));
+    }
+  });
+  return <li ref={el} class={p.class ? `column-row ${p.class}` : "column-row"} data-testid={p.testid}>
     {p.children}
     <Show when={p.remove}>
       {(remove) => <SectionRemove label={remove().label} testid={remove().testid} onClick={remove().click}

@@ -16,7 +16,6 @@ export function SubscriberMenu(p: {
   waiting: Accessor<boolean>;
   levelLabels: Record<SubscriptionLevel, string>;
   anchor: Accessor<HTMLElement | undefined>;
-  addButton: Accessor<HTMLElement | undefined>;
   closed: () => void;
   presence: PresenceUi | null;
   save: (row: "subscribers", what: string, send: (version: number) => Promise<unknown>) => Promise<boolean>;
@@ -45,7 +44,7 @@ export function SubscriberMenu(p: {
     if (p.agents) {
       void p.save("subscribers", "add a subscriber", (version) =>
         p.controller.addSubscribers([value], p.levels() ? "status" : undefined, version))
-        .then(() => restoreItemFocus(p.addButton()));
+        .then(() => restoreItemFocus(p.anchor()));
       return;
     }
     const id = p.subscriber;

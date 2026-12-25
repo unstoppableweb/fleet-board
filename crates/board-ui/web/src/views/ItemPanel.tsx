@@ -196,11 +196,7 @@ const KIND_NAME: Record<string, string> = { task: "Task", project: "Project" };
 const ProjectPage = lazyPanel(() => import("./ProjectPage").then((m) => m.ProjectPage), "the project page");
 
 /** The peek's "Open as full page" glyph (here, not in ui/icons.tsx, which is in the first load). */
-const ExpandIcon = (): JSX.Element => (
-  <svg class="ui-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M9 3h4v4M7 13H3V9" />
-  </svg>
-);
+const ExpandIcon = (): JSX.Element => navIcon("M9 3h4v4M7 13H3V9");
 
 
 /** The agent list as the last panel re-read it, and when (`performance.now()`): shared by every panel. */
@@ -246,14 +242,15 @@ function rereadAgents(rpc: Rpc): Promise<Agent[] | undefined> {
 }
 
 export function ItemPanel(props: ItemPanelProps): JSX.Element {
+  const { rpc, boardId, slug, number, tap, onReload, labelCatalog, labelsTick, onUnauthorized, addressBoard: addr, crossBoardDependencies: crossBoard } = props;
   const [joinRefused, setJoinRefused] = createSignal(false);
   const requiresGrant = !allowsBoardSelfJoin(props.features);
   const selfJoinAllowed = (): boolean => !joinRefused() && !requiresGrant;
-  const ref = `${props.boardId}#${props.number}`;
+  const ref = `${boardId}#${number}`;
   const boardBlocked = (): boolean => !!props.hidden || !!props.boardUnavailable;
   const hidden = (): boolean => boardBlocked() || (track(), controller.revalidating);
   const readOnly = (): boolean => props.member() === false;
-  const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden, readOnly });
+  const controller = new ItemController(rpc, ref, boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden, readOnly });
   createEffect(() => {
     if (boardBlocked()) controller.suspendForRevalidation();
   });
@@ -794,7 +791,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               /** A project's page: its own chunk adds tabs and gutter sections around this body. */
               const projectPage = (): boolean => page() && c().kind === "project";
               const fields = <Fields action={action} queued={queued} pickerReset={pickerReset} project={projectItem} projectFallback={projectFallback} parent={parentItem} canMove={() => !readOnly() && moveEnabled()}
-                move={(trigger) => actions.act("move", trigger)} card={c()} props={props} controller={controller} track={track} blocked={blocked} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
+                move={(trigger) => actions.act("move", trigger)} card={c()} props={props} controller={controller} track={track} blocked={blocked} frozen={writeFrozen} agentsById={agentsById} addressBoard={addressBoard} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
               const waiting = (
                 <Show when={props.waiting}>
                   <WaitingShell
@@ -821,42 +818,45 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               );
               const top = [title, waiting];
               // Once loaded, a section keeps its add form and draft mounted.
-              const show = (id: ItemAction, needed: () => boolean, other?: ItemAction): Accessor<boolean> =>
+              const task = () => c().kind === "task";
+              const show = (on: () => boolean, id: ItemAction, needed: () => boolean, other?: ItemAction): Accessor<boolean> =>
                 createMemo((shown) => {
+                  if (!on()) return false;
                   if (shown) return true;
                   track();
-                  const requested = requestedAction()?.id;
-                  return (requested !== undefined && (requested === id || requested === other)) || needed();
+                  const r = requestedAction()?.id;
+                  return r === id || (other !== undefined && r === other) || needed();
                 }, false);
-              const showPrs = show("prs", () => !!c().pull_requests?.length);
-              const showDeps = show("deps", () => !!(store.dependencies.length || store.dependents.length));
-              const showRelations = show("relate", () => {
+              const showPrs = show(() => !!props.pullRequests && task(), "prs", () => !!c().pull_requests?.length);
+              const showDeps = show(() => !!props.dependencies && task(), "deps", () => !!(store.dependencies.length || store.dependents.length));
+              const showRelations = show(() => !!props.relations && task(), "relate", () => {
                 const lists = store.relations;
                 return !!(lists.duplicateOf ?? c().duplicate_of) || !!(lists.duplicates.length || lists.related.length);
               }, "duplicate");
-              const showFields = show("fields", () => Object.keys(c().fields ?? {}).length > 0);
-              const showLinks = show("links", () => store.links.length > 0);
+              const showFields = show(() => !!props.fields, "fields", () => Object.keys(c().fields ?? {}).length > 0);
+              const showLinks = show(() => true, "links", () => store.links.length > 0);
               const titleSearch = props.titleSearch === true;
+              const section = (C: typeof ItemLinks) => <C action={action} controller={controller} track={track} write={write} frozen={writeFrozen} readOnly={readOnly} />;
               const deps = (
-                <Show when={props.dependencies && c().kind === "task" && showDeps()}>
+                <Show when={showDeps()}>
                   <Dependencies
                     action={action} controller={controller} track={track} write={write} frozen={writeFrozen}
-                    slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} number={props.number}
+                    slug={slug} addressBoard={addr} boardId={boardId} number={number}
                     boardName={(id) => boardSlug(id, "name")}
-                    crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc}
+                    crossBoard={crossBoard} titleSearch={titleSearch} rpc={rpc}
                     readOnly={readOnly}
                   />
                 </Show>
               );
               const relations = (
-                <Show when={props.relations && c().kind === "task" && showRelations()}>
-                  <RelationsSection action={action} controller={controller} track={track} write={write} frozen={writeFrozen} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} readOnly={readOnly} />
+                <Show when={showRelations()}>
+                  <RelationsSection action={action} controller={controller} track={track} write={write} frozen={writeFrozen} slug={slug} addressBoard={addr} boardId={boardId} boardSlug={boardSlug} number={number} crossBoard={crossBoard} titleSearch={titleSearch} rpc={rpc} readOnly={readOnly} />
                 </Show>
               );
               const description = <Description controller={controller} track={track} write={write} frozen={writeFrozen} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
               // The task's sub-tasks, under the description (a lazy chunk of its own).
               const subTasks = (
-                <Show when={c().kind === "task"}>
+                <Show when={task()}>
                   <Show
                     when={subTasksOn()}
                     fallback={
@@ -876,19 +876,19 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       startAdding={addingSubTask()}
                       counts={subTaskCounts}
                       parent={c}
-                      boardId={props.boardId}
-                      slug={props.slug}
+                      boardId={boardId}
+                      slug={slug}
                       boardSlug={boardSlug}
                       controller={controller}
                       track={track}
-                      rpc={props.rpc}
+                      rpc={rpc}
                       self={props.self}
-                      labelCatalog={props.labelCatalog}
-                      labelsTick={props.labelsTick}
+                      labelCatalog={labelCatalog}
+                      labelsTick={labelsTick}
                       agents={props.agents}
-                      tap={props.tap}
-                      onReload={props.onReload}
-                      href={(number) => itemHash(addressBoard(), "task", number)}
+                      tap={tap}
+                      onReload={onReload}
+                      href={(num) => itemHash(addressBoard(), "task", num)}
                       frozen={writeFrozen}
                       blocked={blocked}
                       notify={setNotice}
@@ -912,18 +912,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   {pageTop}
                   {/* Linear's sidebar: pull requests pinned first, then the properties and the relationships. */}
                   <section class="page-gutter" data-testid="page-gutter" aria-label="Properties">
-                    <Show when={props.pullRequests && c().kind === "task" && showPrs()}>
-                      <PullRequests action={action} controller={controller} track={track} write={write} frozen={writeFrozen} readOnly={readOnly} />
-                    </Show>
+                    <Show when={showPrs()}>{section(PullRequests)}</Show>
                     {fields}
                     {deps}
                     {relations}
-                    <Show when={props.fields && showFields()}>
-                      <ItemFields action={action} controller={controller} track={track} write={write} frozen={writeFrozen} readOnly={readOnly} />
-                    </Show>
-                    <Show when={showLinks()}>
-                      <ItemLinks action={action} controller={controller} track={track} write={write} frozen={writeFrozen} readOnly={readOnly} />
-                    </Show>
+                    <Show when={showFields()}>{section(ItemFields)}</Show>
+                    <Show when={showLinks()}>{section(ItemLinks)}</Show>
                     {extra}
                   </section>
                   <div class="page-lane" data-testid="page-lane">
@@ -964,10 +958,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               readOnly={readOnly()}
               join={selfJoinAllowed() ? props.join : undefined}
               joining={props.joining()}
-              rpc={props.rpc}
+              rpc={rpc}
               features={props.features}
               card={c}
-              boardId={props.boardId}
+              boardId={boardId}
               itemRef={itemRef}
               status={() => {
                 track();
@@ -975,7 +969,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 return current === null ? undefined : controller.statusInfo(current.status_id);
               }}
               label={(id) => {
-                props.labelsTick();
+                labelsTick();
                 return props.label(id);
               }}
               agents={props.agents}
@@ -997,7 +991,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 if (!panel?.isConnected || blocked()) return;
                 (moveOpener?.isConnected && !moveOpener.matches(":disabled") ? moveOpener : panel).focus();
               }}
-              onUnauthorized={props.onUnauthorized}
+              onUnauthorized={onUnauthorized}
             />
           </Portal>
         )}
@@ -1149,19 +1143,14 @@ const TagIcon = (): JSX.Element => navIcon("M2.5 2.5h5l6 6-5 5-6-6ZM5 5h.1");
 const ProjectIcon = (): JSX.Element => navIcon("m8 2 5.5 3v6L8 14l-5.5-3V5ZM2.5 5 8 8l5.5-3M8 8v6");
 const PropertyValue = (p: { icon: () => JSX.Element; text: string }): JSX.Element => <>{p.icon()}<span title={p.text}>{p.text}</span></>;
 
-function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; queued: () => boolean; pickerReset: Accessor<number>; project: Accessor<Related | null | undefined>; projectFallback: () => string; parent: Accessor<Related | null | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
-  const { props, controller, queued } = p;
+function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; queued: () => boolean; pickerReset: Accessor<number>; project: Accessor<Related | null | undefined>; projectFallback: () => string; parent: Accessor<Related | null | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; frozen: () => boolean; agentsById: Accessor<Map<string, Agent>>; addressBoard: () => string; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
+  const { props, controller, queued, track, blocked, frozen, agentsById, addressBoard, write, now, notify, report, project, projectFallback, parent, action, pickerReset, canMove, move } = p;
   const boardItem = p.card.id;
   const navigation = useContext(Navigation);
   const [busy, setBusy] = createSignal(false);
-  const writeBlocked = (): boolean => p.blocked() || props.member() === false;
-  /** The property pickers require membership and a current item read. */
-  const frozen = (): boolean => {
-    p.track();
-    return writeBlocked() || p.controller.reloading;
-  };
+  const writeBlocked = (): boolean => blocked() || props.member() === false;
   const card = (): ItemCard => {
-    p.track();
+    track();
     return controller.store.card ?? p.card;
   };
   type WriteRow = PropertyKind | "estimate" | "due" | "subscribers";
@@ -1171,7 +1160,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     if (disabled()) return Promise.resolve(false);
     const { version } = card();
     setFailure(undefined);
-    return p.write(what, setBusy, async () => send(version), (text) => {
+    return write(what, setBusy, async () => send(version), (text) => {
       if (disposed && (row === "labels" || row === "project" || row === "parent")) navigation?.notify(`Could not ${what}.`);
       else setFailure({ row, text: redactText(text) });
     });
@@ -1192,10 +1181,9 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   });
   const labelRows = capped(labels);
   const statusName = (): string => {
-    p.track();
+    track();
     return controller.statusName(card().status_id) ?? "…";
   };
-  const agentsById = createMemo(() => new Map((props.agents() ?? []).map((agent) => [agent.id, agent])));
   const agentOf = (id: string): AgentRef => agentsById().get(id) ?? { id, name: id };
   const nameOf = (id: string): string => agentLabel(agentOf(id));
   const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule; subscriber?: string } | null>(null);
@@ -1234,7 +1222,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       try {
         await Promise.race([loadStealConfirm(), gone]);
       } catch (error) {
-        if (!disposed && !writeBlocked()) p.report(PANEL_WHAT.owner, error);
+        if (!disposed && !writeBlocked()) report(PANEL_WHAT.owner, error);
         return false;
       }
       if (disposed || writeBlocked()) return false;
@@ -1289,7 +1277,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   });
   const levels = (): boolean => props.subscriptionLevels === true;
   const levelOf = (id: string): SubscriptionLevel | undefined => {
-    p.track();
+    track();
     return controller.store.level(id);
   };
   const [joinLevel, setJoinLevel] = createSignal<SubscriptionLevel>("status");
@@ -1310,10 +1298,12 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   // The property pickers: the same menus as a card's, writing through this panel's paths.
   type MenuModule = Awaited<ReturnType<typeof loadPropertyMenu>>;
   let fields: HTMLElement | undefined;
+  const aside = (): HTMLElement | undefined => fields?.closest("aside") ?? undefined;
   type PropertyRow = PropertyKind | "estimate" | "subscriber";
   type RowKind = PropertyRow | "subscription-level";
   const menuBlocked = (kind: RowKind): boolean => disabled() || (kind === "estimate" && !estimatesOn(scale()));
   const buttons: Partial<Record<RowKind, HTMLElement>> = {};
+  const setSub = (el: HTMLElement): void => { setSubscriberButton(buttons.subscriber = el); };
   let opening = 0;
   const closePicker = (): void => {
     const back = menu()?.back;
@@ -1325,12 +1315,12 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     setMenu(null);
     setDueOpen(false);
   };
-  createEffect(on(p.pickerReset, closePickers, { defer: true }));
+  createEffect(on(pickerReset, closePickers, { defer: true }));
   const openMenu = (kind: RowKind, from?: HTMLElement, subscriber?: string): void => {
     const anchor = from ?? buttons[kind];
     if (!anchor || menuBlocked(kind)) return;
     const active = document.activeElement;
-    const back = active instanceof HTMLElement && fields?.closest("aside")?.contains(active) ? active : anchor;
+    const back = active instanceof HTMLElement && aside()?.contains(active) ? active : anchor;
     const ticket = (opening += 1);
     setMenu(null);
     const stop = dismissPending(back, () => {
@@ -1339,13 +1329,13 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     void loadPropertyMenu().then(
       (mod) => {
         stop();
-        const now = document.activeElement;
-        const stayed = now === active || now === null || now === document.body;
+        const at = document.activeElement;
+        const stayed = at === active || at === null || at === document.body;
         if (ticket === opening && stayed && anchor.isConnected && !menuBlocked(kind)) setMenu({ kind, anchor, back, mod, subscriber });
       },
       () => {
         stop();
-        if (ticket === opening) p.notify("Could not load the menu. Try again.");
+        if (ticket === opening) notify("Could not load the menu. Try again.");
       },
     );
   };
@@ -1367,7 +1357,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     card,
     ref: () => `${props.slug()}#${card().number}`,
     statuses: () => {
-      p.track();
+      track();
       return controller.statuses();
     },
     labels: () => {
@@ -1379,8 +1369,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     rpc: props.rpc,
     self: props.self,
     unavailable: writeBlocked,
-    notify: (text) => p.notify(redactText(text)),
-    report: (error, prop) => p.report(PANEL_WHAT[prop], error),
+    notify: (text) => notify(redactText(text)),
+    report: (error, prop) => report(PANEL_WHAT[prop], error),
     write: {
       status: (status, version) => controller.setStatus(status, newIdempotencyKey(), version),
       priority: (level, version) => controller.setPriority(level, newIdempotencyKey(), version),
@@ -1390,27 +1380,27 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       parent: (ref, version) => update({ parent: ref }, version),
     },
   };
-  const levelGone = (): boolean => {
+  const overlayBlocked = (): boolean => {
     const open = menu();
-    if (open?.kind !== "subscription-level") return false;
-    return open.subscriber === undefined ? props.self === null || subscribed() || owning() : !subscribers().includes(open.subscriber);
+    return writeBlocked()
+      || (open?.kind === "estimate" && !estimatesOn(scale()))
+      || (open?.kind === "subscription-level" && (open.subscriber === undefined ? props.self === null || subscribed() || owning() : !subscribers().includes(open.subscriber)));
   };
-  const overlayBlocked = (): boolean => writeBlocked() || (menu()?.kind === "estimate" && !estimatesOn(scale())) || levelGone();
   keepFocusOnChange(overlayBlocked, (element) => {
     const kind = menu()?.kind;
     return (kind !== undefined && layerContains(`[data-testid="${kind}-menu"]`, element))
       || (steal() !== null && element.closest('[data-testid="steal-confirm"]') !== null)
       || (dueOpen() && element.closest('[data-testid="due-popover"]') !== null);
-  }, () => p.blocked() ? undefined : fields?.closest("aside") ?? undefined);
-  createEffect(on(overlayBlocked, (blocked) => {
-    if (blocked) closePickers();
+  }, () => blocked() ? undefined : aside());
+  createEffect(on(overlayBlocked, (isBlocked) => {
+    if (isBlocked) closePickers();
   }));
   createEffect(() => {
     const ask = steal();
     if (!ask) return;
     const lost = writeBlocked();
     if (!lost && card().owner?.id === ask.from.id) return;
-    p.notify(lost ? "You can no longer change the owner." : "The owner changed while you were deciding.");
+    notify(lost ? "You can no longer change the owner." : "The owner changed while you were deciding.");
     answerSteal(false);
   });
   // A focused read-only panel still owns its shortcuts.
@@ -1419,15 +1409,14 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     assignMe: () => {
       if (props.self !== null) assignMe(props.self);
     },
-    contains: (node) => fields?.closest("aside")?.contains(node) === true,
+    contains: (node) => aside()?.contains(node) === true,
     blocked: disabled,
   }));
   const statusInfo = (): { category: StatusCategory; color?: string } | undefined => {
-    p.track();
+    track();
     return controller.status(card().status_id);
   };
-  onItemAction(p.action, "parent", frozen, (trigger) => openMenu("parent", trigger));
-  const project = p.project;
+  onItemAction(action, "parent", frozen, (trigger) => openMenu("parent", trigger));
   const ownerNoun = (): string => card().kind === "project" ? "Lead" : "Owner";
   const ownerName = (): string | undefined => {
     const owner = card().owner;
@@ -1435,6 +1424,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   };
   const ownerText = createMemo(() => redactText(agentsById().get(card().owner?.id ?? "")?.display_name || ownerName() || `${writeBlocked() ? "No" : "Set"} ${ownerNoun().toLowerCase()}`));
   const dueText = (): string => dueLabel(card().due ?? "", today()) || (writeBlocked() ? "No date" : `Set ${dueNoun().toLowerCase()}`);
+  const dueAria = (): string => `${dueNoun()}: ${dueText()}`;
   const dueState = () => dueMark(card().due, today(), card().completed_at !== undefined || card().status_category === "done");
   const priorityText = (): string => card().priority === "unknown" ? "Unknown" : priorityName(card().priority);
   const estimateText = (): string => {
@@ -1444,24 +1434,30 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     return scale() === "tshirt" ? estimateLabel(scale(), points) : `${points} ${points === 1 ? "point" : "points"}`;
   };
   const boardName = (): string => redactText(props.boardName() ?? props.slug());
+  const boardRow = (): JSX.Element => <PropertyValue icon={BoardsIcon} text={boardName()} />;
   const subscriberUnavailable = () => props.agents() === undefined;
   const PropButton = (b: { kind: PropertyRow; label: string; testid: string; unset?: boolean; disabled?: boolean; children: JSX.Element }): JSX.Element => (
-    <Show when={!writeBlocked()} fallback={
-      <Show when={b.kind !== "labels" && b.kind !== "project"}>
-        <span class="prop-row" data-unset={b.unset || undefined} data-testid={b.testid} aria-label={b.label}>{b.children}</span>
+    <>
+      <Show when={!writeBlocked()} fallback={
+        <Show when={b.kind !== "labels" && b.kind !== "project"}>
+          <span class="prop-row" data-unset={b.unset || undefined} data-testid={b.testid} aria-label={b.label}>{b.children}</span>
+        </Show>
+      }>
+        <button type="button" class="prop-row prop-btn" data-unset={b.unset || undefined}
+          ref={(el) => {
+            if (b.kind === "subscriber") setSub(el);
+            else buttons[b.kind] = el;
+          }} data-testid={b.testid} aria-haspopup="menu"
+          aria-expanded={menu()?.kind === b.kind} aria-label={b.label}
+          disabled={disabled() || b.disabled}
+          onClick={() => openMenu(b.kind)}>
+          {b.children}
+        </button>
       </Show>
-    }>
-      <button type="button" class="prop-row prop-btn" data-unset={b.unset || undefined}
-        ref={(el) => {
-          buttons[b.kind] = el;
-          if (b.kind === "subscriber") setSubscriberButton(el);
-        }} data-testid={b.testid} aria-haspopup="menu"
-        aria-expanded={menu()?.kind === b.kind} aria-label={b.label}
-        disabled={disabled() || b.disabled}
-        onClick={() => openMenu(b.kind)}>
-        {b.children}
-      </button>
-    </Show>
+      <Show when={b.kind === "status" || b.kind === "owner" || b.kind === "priority" || b.kind === "estimate"}>
+        <RowError row={b.kind as WriteRow} />
+      </Show>
+    </>
   );
 
   const LevelButton = (b: { id?: string; label: string }): JSX.Element => (
@@ -1479,16 +1475,15 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           <StatusGlyph category={statusInfo()?.category ?? "unknown"} color={statusInfo()?.color} />
           <span data-testid="item-status">{redactText(statusName())}</span>
         </PropButton>
-        <RowError row="status" />
         <Show when={card().kind === "task"} fallback={
-          <a class="prop-row prop-btn" data-testid="item-board" href={boardHash(props.addressBoard ?? props.slug(), "project")}>
-            <PropertyValue icon={BoardsIcon} text={boardName()} />
+          <a class="prop-row prop-btn" data-testid="item-board" href={boardHash(addressBoard(), "project")}>
+            {boardRow()}
           </a>
         }>
-          <Show when={p.canMove()} fallback={<span class="prop-row" data-testid="item-board"><PropertyValue icon={BoardsIcon} text={boardName()} /></span>}>
+          <Show when={canMove()} fallback={<span class="prop-row" data-testid="item-board">{boardRow()}</span>}>
             <button type="button" class="prop-row prop-btn" data-testid="item-board" aria-haspopup="dialog"
-              aria-label={`${boardName()}. Move to board`} disabled={disabled()} onClick={(e) => p.move(e.currentTarget)}>
-              <PropertyValue icon={BoardsIcon} text={boardName()} />
+              aria-label={`${boardName()}. Move to board`} disabled={disabled()} onClick={(e) => move(e.currentTarget)}>
+              {boardRow()}
             </button>
           </Show>
         </Show>
@@ -1501,31 +1496,28 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           <Show when={card().owner ? card().owner_active_at : undefined}>
             {(at) => (
               <span class="owner-active" data-testid="item-owner-active" data-active-at={at()} title={absoluteTime(at())}>
-                {activeAgo(at(), p.now())}
+                {activeAgo(at(), now())}
               </span>
             )}
           </Show>
         </PropButton>
-        <RowError row="owner" />
         <PropButton kind="priority" label={`Priority: ${priorityText()}`} testid="item-priority" unset={card().priority === "none"}>
           <PriorityIcon priority={card().priority} />
           <span>{card().priority === "none" && !writeBlocked() ? "Set priority" : priorityText()}</span>
         </PropButton>
-        <RowError row="priority" />
         <Show when={estimatesOn(scale())}>
           <PropButton kind="estimate" label={`Estimate: ${estimateText()}`} testid="item-estimate" unset={card().estimate === undefined}>
             <PropertyValue icon={EstimateIcon} text={estimateText()} />
           </PropButton>
-          <RowError row="estimate" />
         </Show>
         <Show when={props.due}>
           <div class="due-property">
-            <Show when={!writeBlocked()} fallback={<span class="prop-row due-button" data-testid="item-due" data-mark={dueState()} aria-label={`${dueNoun()}: ${dueText()}`}><PropertyValue icon={CalendarIcon} text={dueText()} /></span>}>
+            <Show when={!writeBlocked()} fallback={<span class="prop-row due-button" data-testid="item-due" data-mark={dueState()} aria-label={dueAria()}><PropertyValue icon={CalendarIcon} text={dueText()} /></span>}>
               <button ref={dueButton} type="button" class="prop-row prop-btn due-button"
                 onPointerEnter={LazyDuePopover.preload} onFocus={LazyDuePopover.preload}
                 data-testid="item-due" data-unset={card().due === undefined || undefined}
                 data-mark={dueState()}
-                aria-haspopup="dialog" aria-expanded={dueOpen()} aria-label={`${dueNoun()}: ${dueText()}`} aria-keyshortcuts={DUE_KEY}
+                aria-haspopup="dialog" aria-expanded={dueOpen()} aria-label={dueAria()} aria-keyshortcuts={DUE_KEY}
                 disabled={disabled()} onClick={() => setDueOpen(!dueOpen())}>
                 <PropertyValue icon={CalendarIcon} text={dueText()} />
               </button>
@@ -1557,17 +1549,20 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           <h3>Project</h3>
           <div class="project-property">
             <PropButton kind="project" label={card().project_id ? "Change project" : "Set project"} testid="project-edit" unset={!card().project_id}>
-              <PropertyValue icon={ProjectIcon} text={redactText(project()?.title ?? (card().project_id ? p.projectFallback() : "Set project"))} />
+              <PropertyValue icon={ProjectIcon} text={redactText(project()?.title ?? (card().project_id ? projectFallback() : "Set project"))} />
             </PropButton>
             <Show when={card().project_id ? project() : null} fallback={
-              <Show when={writeBlocked()}><span class="prop-row"><PropertyValue icon={ProjectIcon} text={p.projectFallback()} /></span></Show>
+              <Show when={writeBlocked()}><span class="prop-row"><PropertyValue icon={ProjectIcon} text={projectFallback()} /></span></Show>
             }>
-              {(item) => <a class="prop-row prop-btn project-open" href={itemHash(props.addressBoard ?? props.slug(), "project", item().number)}
-                data-testid="item-project" aria-label={redactText(`Open project: ${item().title}`)} title={redactText(item().title)}>
-                <Show when={!writeBlocked()} fallback={<><ProjectIcon /><span>{redactText(item().title)}</span></>}>
-                  <ChevronRightIcon />
-                </Show>
-              </a>}
+              {(item) => {
+                const title = () => redactText(item().title);
+                return <a class="prop-row prop-btn project-open" href={itemHash(addressBoard(), "project", item().number)}
+                  data-testid="item-project" aria-label={`Open project: ${title()}`} title={title()}>
+                  <Show when={!writeBlocked()} fallback={<><ProjectIcon /><span>{title()}</span></>}>
+                    <ChevronRightIcon />
+                  </Show>
+                </a>;
+              }}
             </Show>
           </div>
           <RowError row="project" />
@@ -1575,8 +1570,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         <Show when={card().parent_id}>
           <section class="item-section"><h3>Parent</h3>
             <div class="column-row">
-              <Show when={p.parent()} fallback={<span class="muted">…</span>}>
-                {(item) => <TaskReference href={itemHash(props.addressBoard ?? props.slug(), "task", item().number)}
+              <Show when={parent()} fallback={<span class="muted">…</span>}>
+                {(item) => <TaskReference href={itemHash(addressBoard(), "task", item().number)}
                   reference={`${props.slug()}#${item().number}`} title={item().title}
                   category={controller.status(item().status_id)?.category ?? item().status_category}
                   status={controller.statusName(item().status_id)} testid="item-parent" />}
@@ -1589,10 +1584,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       <section class="item-section">
         <SectionHeading action={
           <Show when={!writeBlocked() && subscribers().length}>
-            <IconButton ref={(el) => {
-              buttons.subscriber = el;
-              setSubscriberButton(el);
-            }} size="sm" label="Add subscriber" icon={PlusIcon}
+            <IconButton ref={setSub} size="sm" label="Add subscriber" icon={PlusIcon}
               testid="subscriber-picker" aria-haspopup="menu" aria-expanded={menu()?.kind === "subscriber"}
               disabled={disabled() || subscriberUnavailable()} onClick={(e) => openMenu("subscriber", e.currentTarget as HTMLElement)} />
           </Show>
@@ -1651,13 +1643,14 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           if (was.kind === "subscriber" || was.kind === "subscription-level") {
             const { SubscriberMenu } = was.mod;
             const id = was.subscriber;
+            const adding = was.kind === "subscriber";
             const anchor = () => {
-              const live = was.kind === "subscriber" ? subscriberButton() : undefined;
+              const live = adding ? subscriberButton() : undefined;
               return live?.isConnected ? live : was.anchor.isConnected ? was.anchor : undefined;
             };
             return (
               <SubscriberMenu
-                agents={was.kind === "subscriber" ? props.agents : undefined}
+                agents={adding ? props.agents : undefined}
                 card={card}
                 controller={controller}
                 subscriber={id}
@@ -1666,7 +1659,6 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
                 levels={levels}
                 waiting={disabled}
                 anchor={anchor}
-                addButton={() => buttons.subscriber}
                 closed={() => setMenu(null)}
                 presence={props.presence ?? null}
                 save={save}
