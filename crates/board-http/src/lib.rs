@@ -721,7 +721,20 @@ async fn guard(
                 let check =
                     check.filter(|check| hosted || !matches!(check, LastCheck::Hosted { .. }));
                 if hosted && (api || mcp) && !sse && !released {
-                    response = api_error(ApiError::internal("the reply has no release check"));
+                    let error = match response.extensions().get::<LastCheck>() {
+                        Some(LastCheck::Hosted {
+                            kind: ReplyKind::UnknownWriteOutcome { retryable },
+                            ..
+                        }) => credential_answers(None, request_identity.as_ref())
+                            .0
+                            .unwrap_or_else(|| ApiError::write_outcome_unknown(*retryable)),
+                        _ => ApiError::internal("the reply has no release check"),
+                    };
+                    response = if mcp {
+                        mcp::refused(error)
+                    } else {
+                        api_error(error)
+                    };
                 } else if let Some(check) = check {
                     let pending =
                         mcp.then(|| response.extensions().get::<mcp::Pending>().is_some());
@@ -1115,9 +1128,25 @@ enum ReplyKind {
     /// [`Self::FirstRunData`], never counted as a withheld reply.
     FirstRunError,
     FirstRunNoData,
+    /// An unknown write outcome. Only a confirmed 401 replaces this error.
+    UnknownWriteOutcome {
+        retryable: bool,
+    },
     /// The error of a scoped call, which can name protected state.
     ScopedError,
     Download,
+}
+
+impl ReplyKind {
+    fn scoped_error(error: &ApiError) -> Self {
+        if error.outcome_is_unknown() {
+            Self::UnknownWriteOutcome {
+                retryable: error.retryable,
+            }
+        } else {
+            Self::ScopedError
+        }
+    }
 }
 
 impl LastCheck {
@@ -1350,6 +1379,7 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
     Err(match (release, kind) {
         (D::Allow(decision), _) => return Ok(decision),
         (D::Refused(error), _) if refused(&error) => error,
+        (_, K::UnknownWriteOutcome { retryable }) => ApiError::write_outcome_unknown(retryable),
         (_, K::FirstRunReadMessages) => board_daemon::board::first_run_messages_unreleased(),
         (D::Redacted(_), K::FirstRunData(_) | K::FirstRunError) => {
             board_daemon::board::first_run_reply_withheld()
@@ -2176,11 +2206,13 @@ async fn dispatch_checked(
             Err(error) if hosted && rereads_ids(&request.body, error) => {
                 Some(committed(ReplyKind::FirstRunReadMessages))
             }
-            Err(_) if membership.is_some() => Some(check(
-                ReplyKind::ScopedError,
-                Some(generation),
-                LastCheck::Credential,
-            )),
+            Err(error) if hosted && (membership.is_some() || error.outcome_is_unknown()) => {
+                Some(check(
+                    ReplyKind::scoped_error(error),
+                    Some(generation),
+                    LastCheck::Credential,
+                ))
+            }
             _ => None,
         };
         // A reply with no removable text (a placeholder answer or a
@@ -2361,13 +2393,10 @@ async fn upload_attachment(
         Err(error) => {
             let error = state.board.membership_error(&actor, error);
             let scoped = error.details.is_some();
+            let kind = ReplyKind::scoped_error(&error);
             let mut response = attachment_upload_error(error);
             if scoped {
-                let mut last = check(
-                    ReplyKind::ScopedError,
-                    Some(generation),
-                    LastCheck::global(),
-                );
+                let mut last = check(kind, Some(generation), LastCheck::global());
                 last.watch_write(
                     &[WriteDependency::AllGrants, WriteDependency::AllItems],
                     false,
