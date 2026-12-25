@@ -1209,6 +1209,9 @@ fn is_identity_changed(error: &ApiError) -> bool {
 fn api_error(error: &ClientError) -> ApiError {
     match error {
         ClientError::Api(api) => api.clone(),
+        ClientError::Unauthorized if identity::in_agent_session() => ApiError::unauthorized(
+            "only a registered agent with a valid token may act; ask your lead",
+        ),
         ClientError::Unauthorized => ApiError::unauthorized(
             "the agent token is no longer valid (rotated, disabled or expired); restart board mcp with a current identity",
         ),

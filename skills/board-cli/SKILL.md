@@ -172,7 +172,7 @@ board board update web --move-policy owner
 
 Renaming with `board board update <board> --slug <new>` keeps all previous slugs resolving, including `board board show <old>`, `-b <old>`, `BOARD_SLUG=<old>` and `<old>#12` or `<old>/key`. `get_board` returns former aliases in case-insensitive order, and `board board alias list [<board>]` prints them. Old slugs stay reserved until released or the board is deleted: another board cannot create or rename to one (`conflict/slug_reserved`, exit **4**, with the owning board id). A board may rename back to its own old slug. At most 32 aliases are kept; renaming beyond that returns `conflict/too_many_aliases` with exit **8**. A board admin can free one with `board board alias release <alias> [-b <board>]` (exit **7** for a non-admin); the slug then becomes available to any board and no longer resolves to the former board. Deleting the board releases all aliases.
 
-`board board members` shows each member's role. A member who runs an admin-only command gets `forbidden/admin_required` and exit **7**; ask a board admin listed by `board board members`, or the local administrator. The last active admin cannot leave, be removed or be demoted (`conflict/last_admin`, exit **4**), so make another member an admin first. Removing an agent who is not a member succeeds as a no-op. When the last admin is disabled, the longest-standing active member is promoted automatically. With no selected identity, saved credential or `BOARD_AGENT_TOKEN`, the local administrator can add, remove or promote members on any board, including recovery of a board with no active admin; a single saved credential, `--as`, `BOARD_AGENT` or `BOARD_AGENT_TOKEN` selects that agent.
+`board board members` shows each member's role. A member who runs an admin-only command gets `forbidden/admin_required` and exit **7**; ask a board admin listed by `board board members`, or the local administrator. The last active admin cannot leave, be removed or be demoted (`conflict/last_admin`, exit **4**), so make another member an admin first. Removing an agent who is not a member succeeds as a no-op. When the last admin is disabled, the longest-standing active member is promoted automatically. With no selected identity, saved credential or `BOARD_AGENT_TOKEN` (outside an agent session), the local administrator can add, remove or promote members on any board, including recovery of a board with no active admin; a single saved credential, `--as`, `BOARD_AGENT` or `BOARD_AGENT_TOKEN` selects that agent.
 
 With `--move-policy owner`, moving or releasing an item, taking over an owned one (`--steal` or `--reopen`) and reassigning or clearing its owner (`own`) are limited to the item's owner and admins. Anyone else gets `conflict/owner_only` (exit **4**) naming the owner. An unowned item can be moved only by an admin. Claiming an unowned item and `board task next` stay open. The default is `--move-policy any`.
 
@@ -195,10 +195,13 @@ to an administrator operation when it should retain local-administrator
 authority while recording the selected agent as the event actor; the event
 marks this with `via: local_admin`. Without a selected identity, it remains
 attributed to `local-admin`. A sole saved credential also selects the agent
-for targetless self-service commands. With
-no identity or saved credential, commands that name a target or inherently
-need administration use the local administrator; targetless self-service
-requires a credential. An agent can change its own display name,
+for targetless self-service commands. With no identity or saved credential, commands that name a target or inherently
+need administration use the local administrator outside an agent session;
+targetless self-service requires a credential. Inside an agent session
+(`FLEET_SESSION_ID`), `board agent register`, `update`, `disable`, and
+`test-delivery` require `--admin` even when no identity is selected, and other
+local-administrator writes are refused with `forbidden/session_write_refused`
+(exit 7). An agent can change its own display name,
 `--harness-ref` and delivery preferences (`--digest`, `--immediate`,
 `--digest-topics`), and rotate its own token, with its token. It can repoint its
 own fleet session with `board agent update --deliver 'fleet:NEW_SESSION'`;

@@ -1082,7 +1082,7 @@ async fn activity_and_history_rpc_work_over_uds_and_loopback_tcp() -> TestResult
     assert!(
         err["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("--admin"))
+            .is_some_and(|m| m.contains("--admin") && m.contains("update the `board` CLI"))
     );
     let (status, err) = send_rpc(
         None,
@@ -16598,6 +16598,187 @@ async fn mcp_requires_an_agent_token_on_both_listeners() -> TestResult {
             assert_eq!(reply.body["error"]["code"], "unauthorized", "tcp={tcp}");
         }
     }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_http_session_guard_refuses_human_and_wait_answer_writes() -> TestResult {
+    let h = Harness::start_with_mcp().await?;
+    let (status, human_reg) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"mcp-http-human","kind":"human"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let human_token = human_reg["result"]["token"]
+        .as_str()
+        .ok_or("missing human token")?
+        .to_owned();
+    let worker_token = h.register("mcp-http-worker").await?;
+
+    let (status, _) = h
+        .rpc_as(
+            false,
+            Some(&human_token),
+            json!({"method":"create_board","params":{"slug":"mcpsess","name":"MCP Session"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, task) = h
+        .rpc_as(
+            false,
+            Some(&human_token),
+            json!({"method":"create_item","params":{"board":"mcpsess","kind":"task","title":"guarded"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let task_id = task["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing task id")?
+        .to_owned();
+    let (status, _) = h
+        .rpc_as(
+            false,
+            Some(&worker_token),
+            json!({"method":"join_board","params":{"board":"mcpsess"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let session_hdr = &[("Board-Session", "ses_mcp_http")];
+    // Human read with `Board-Session` succeeds.
+    let whoami = h
+        .mcp_send(McpRequest {
+            tcp: true,
+            token: Some(&human_token),
+            message: Some(&mcp_call(1, "board_whoami", &json!({}))),
+            extra: session_hdr,
+            ..McpRequest::default()
+        })
+        .await?;
+    assert_eq!(whoami.status, StatusCode::OK);
+    assert_ne!(whoami.body["result"]["isError"], true, "{:?}", whoami.body);
+
+    // Human write with `Board-Session` is refused with `session_write_refused`.
+    let human_write = h
+        .mcp_send(McpRequest {
+            tcp: true,
+            token: Some(&human_token),
+            message: Some(&mcp_call(
+                2,
+                "board_comment_add",
+                &json!({"item": task_id, "body": "blocked human comment"}),
+            )),
+            extra: session_hdr,
+            ..McpRequest::default()
+        })
+        .await?;
+    assert_eq!(human_write.status, StatusCode::OK);
+    assert_eq!(human_write.body["result"]["isError"], true);
+    assert_eq!(
+        human_write.body["result"]["structuredContent"]["error"]["details"]["reason"],
+        "session_write_refused"
+    );
+
+    // Non-human write succeeds with `Board-Session`, while `board_item_answer_wait` is refused.
+    let set_wait = h
+        .mcp_send(McpRequest {
+            tcp: true,
+            token: Some(&worker_token),
+            message: Some(&mcp_call(
+                3,
+                "board_item_set_waiting",
+                &json!({
+                    "item": task_id,
+                    "agent": "mcp-http-human",
+                    "question": "Approve?",
+                    "questions": [{
+                        "id": "q1",
+                        "header": "Check",
+                        "question": "Approve?",
+                        "options": [
+                            {"label": "Yes", "description": "Approve"},
+                            {"label": "No", "description": "Decline"}
+                        ]
+                    }]
+                }),
+            )),
+            extra: session_hdr,
+            ..McpRequest::default()
+        })
+        .await?;
+    assert_eq!(set_wait.status, StatusCode::OK);
+    assert_ne!(
+        set_wait.body["result"]["isError"], true,
+        "{:?}",
+        set_wait.body
+    );
+    let wait_id = set_wait.body["result"]["structuredContent"]["item"]["wait_id"]
+        .as_str()
+        .ok_or("missing wait id")?
+        .to_owned();
+
+    let answer_wait = h
+        .mcp_send(McpRequest {
+            tcp: true,
+            token: Some(&worker_token),
+            message: Some(&mcp_call(
+                4,
+                "board_item_answer_wait",
+                &json!({
+                    "item": task_id,
+                    "wait": wait_id,
+                    "answers": [{"question_id": "q1", "selected": [0]}]
+                }),
+            )),
+            extra: session_hdr,
+            ..McpRequest::default()
+        })
+        .await?;
+    assert_eq!(answer_wait.status, StatusCode::OK);
+    assert_eq!(answer_wait.body["result"]["isError"], true);
+    assert_eq!(
+        answer_wait.body["result"]["structuredContent"]["error"]["details"]["reason"],
+        "session_write_refused"
+    );
+
+    // Without `Board-Session`, human write over `POST /mcp` succeeds.
+    let allowed = h
+        .mcp(
+            true,
+            Some(&human_token),
+            &mcp_call(
+                5,
+                "board_comment_add",
+                &json!({"item": task_id, "body": "allowed human comment"}),
+            ),
+        )
+        .await?;
+    assert_eq!(allowed.status, StatusCode::OK);
+    assert_ne!(
+        allowed.body["result"]["isError"], true,
+        "{:?}",
+        allowed.body
+    );
+
+    let (status, comments) = h
+        .rpc_as(
+            false,
+            Some(&worker_token),
+            json!({"method":"list_comments","params":{"item":task_id}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        comments["result"]["items"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        comments["result"]["items"][0]["body"],
+        "allowed human comment"
+    );
     h.finish().await
 }
 

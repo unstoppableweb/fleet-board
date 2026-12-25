@@ -11651,7 +11651,7 @@ fn session_write_guard_enforces_rules_one_three_four_and_five() -> Result<()> {
         0,
         session,
     )?;
-    let _ = board.cli().with_identity_env(
+    let target_reg = board.cli().with_identity_env(
         &[
             "--json",
             "agent",
@@ -11667,6 +11667,10 @@ fn session_write_guard_enforces_rules_one_three_four_and_five() -> Result<()> {
         0,
         session,
     )?;
+    let target_id = serde_json::from_slice::<Value>(&target_reg.stdout)?["agent"]["id"]
+        .as_str()
+        .context("target id")?
+        .to_owned();
 
     for missing_admin in [
         &[
@@ -11716,7 +11720,8 @@ fn session_write_guard_enforces_rules_one_three_four_and_five() -> Result<()> {
         0,
         session,
     )?;
-    // Non-allowlisted local-admin commands (e.g. `rotate-token`) must NOT suggest `--admin`.
+    // Non-allowlisted local-admin commands (e.g. `rotate-token`) must NOT suggest `--admin`,
+    // whether unselected or with a selected agent identity (by name, by id, or with `--admin`).
     let rotate_no_id = board.cli().with_identity_env(
         &["--json", "agent", "rotate-token", "target-fixture"],
         None,
@@ -11728,6 +11733,56 @@ fn session_write_guard_enforces_rules_one_three_four_and_five() -> Result<()> {
     assert!(
         !rotate_err.contains("--admin"),
         "rotate-token must not suggest --admin: {rotate_err}"
+    );
+    for args in [
+        &["--json", "agent", "rotate-token", "target-fixture"][..],
+        &["--json", "agent", "rotate-token", &target_id][..],
+        &[
+            "--json",
+            "agent",
+            "rotate-token",
+            "target-fixture",
+            "--admin",
+        ][..],
+    ] {
+        let out = board
+            .cli()
+            .with_identity_env(args, Some("worker-fixture"), None, 7, session)?;
+        let err: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(err["error"]["details"]["reason"], "session_write_refused");
+        let msg = err["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("ask your lead"),
+            "expected ask your lead: {msg}"
+        );
+        assert!(!msg.contains("--admin"), "must not suggest --admin: {msg}");
+    }
+    // `board web` as a non-human in a session must not suggest another identity;
+    // outside a session it keeps its existing hint.
+    let web_session = board.cli().with_identity_env(
+        &["--json", "web"],
+        Some("worker-fixture"),
+        None,
+        64,
+        session,
+    )?;
+    let web_session_err = String::from_utf8_lossy(&web_session.stderr);
+    assert!(
+        web_session_err.contains("ask your lead"),
+        "{web_session_err}"
+    );
+    assert!(!web_session_err.contains("--as"), "{web_session_err}");
+    assert!(
+        !web_session_err.contains("board agent register"),
+        "{web_session_err}"
+    );
+    let web_outside =
+        board
+            .cli()
+            .with_identity(&["--json", "web"], Some("worker-fixture"), None, 64)?;
+    assert!(
+        String::from_utf8_lossy(&web_outside.stderr).contains("board web --as"),
+        "outside session web hint changed"
     );
     let _ = board.cli().with_identity_env(
         &[
@@ -11985,5 +12040,137 @@ fn session_write_guard_enforces_rules_one_three_four_and_five() -> Result<()> {
         board
             .cli()
             .with_identity_env(&["--json", "daemon", "start"], None, None, 0, session)?;
+    Ok(())
+}
+
+#[test]
+fn inbox_hook_session_guard_is_silent_for_unselected_and_human() -> Result<()> {
+    let board = Board::new()?;
+    let run_hook =
+        |identity: Option<&str>, session: Option<&str>, payload: &Value| -> Result<Output> {
+            let cli = board.cli();
+            let mut command = cli.command();
+            command
+                .env_remove("BOARD_AGENT")
+                .env_remove("BOARD_AGENT_TOKEN")
+                .env_remove("FLEET_SESSION_ID");
+            if let Some(agent) = identity {
+                command.env("BOARD_AGENT", agent);
+            }
+            if let Some(ses) = session {
+                command.env("FLEET_SESSION_ID", ses);
+            }
+            command
+                .args([
+                    "inbox",
+                    "hook",
+                    "--harness",
+                    "claude",
+                    "--event",
+                    "UserPromptSubmit",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command.spawn()?;
+            child
+                .stdin
+                .take()
+                .context("hook stdin")?
+                .write_all(&serde_json::to_vec(payload)?)?;
+            let out = child.wait_with_output()?;
+            assert!(out.status.success(), "hook must fail open");
+            assert!(out.stderr.is_empty(), "hook must be silent on stderr");
+            Ok(out)
+        };
+
+    // Keep `worker-hook` as the sole saved credential so unselected fallback would
+    // otherwise resolve it outside an agent session.
+    let sender_out = board.cli().with_identity(
+        &["--json", "agent", "register", "sender-hook", "--no-save"],
+        None,
+        None,
+        0,
+    )?;
+    let sender_token = serde_json::from_slice::<Value>(&sender_out.stdout)?["token"]
+        .as_str()
+        .context("sender token")?
+        .to_owned();
+    let _ = board.cli().with_identity(
+        &["--json", "agent", "register", "worker-hook"],
+        None,
+        None,
+        0,
+    )?;
+    let _ = board.cli().with_identity(
+        &["--json", "inbox", "send", "worker-hook", "worker notice"],
+        None,
+        Some(sender_token.as_str()),
+        0,
+    )?;
+
+    // In a session with no selected identity: no output, nothing read or acknowledged.
+    let worker_input = json!({"session_id": "hook-guard-unselected"});
+    let silent = run_hook(None, Some("ses_hook_guard"), &worker_input)?;
+    assert!(
+        silent.stdout.is_empty(),
+        "expected no output without identity"
+    );
+    let count_out =
+        board
+            .cli()
+            .with_identity(&["--json", "inbox", "count"], Some("worker-hook"), None, 0)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&count_out.stdout)?["unread"],
+        1
+    );
+    let injected = run_hook(Some("worker-hook"), Some("ses_hook_guard"), &worker_input)?;
+    assert!(
+        String::from_utf8_lossy(&injected.stdout).contains("worker notice"),
+        "expected unacknowledged message when identity is selected"
+    );
+
+    // Register a human identity and send it a message.
+    let _ = board.cli().with_identity(
+        &[
+            "--json",
+            "agent",
+            "register",
+            "human-hook",
+            "--kind",
+            "human",
+        ],
+        None,
+        None,
+        0,
+    )?;
+    let _ = board.cli().with_identity(
+        &["--json", "inbox", "send", "human-hook", "human notice"],
+        None,
+        Some(sender_token.as_str()),
+        0,
+    )?;
+
+    // In a session with a human identity: no output, nothing read or acknowledged.
+    let human_input = json!({"session_id": "hook-guard-human"});
+    let silent = run_hook(Some("human-hook"), Some("ses_hook_guard"), &human_input)?;
+    assert!(
+        silent.stdout.is_empty(),
+        "expected no output for human in session"
+    );
+    let count_out =
+        board
+            .cli()
+            .with_identity(&["--json", "inbox", "count"], Some("human-hook"), None, 0)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&count_out.stdout)?["unread"],
+        1
+    );
+    // Outside a session the same human hook session still receives the unacknowledged message.
+    let delivered = run_hook(Some("human-hook"), None, &human_input)?;
+    assert!(
+        String::from_utf8_lossy(&delivered.stdout).contains("human notice"),
+        "expected human message to stay unacknowledged after session refusal"
+    );
     Ok(())
 }

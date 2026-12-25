@@ -317,6 +317,8 @@ async fn main() -> ExitCode {
                         .is_some()
                 }) {
                     "this operation requires a board admin; ask an admin listed by `board board members` or the local administrator".to_owned()
+                } else if identity::in_agent_session() && context != "agent" {
+                    "this operation requires the local administrator; ask your lead".to_owned()
                 } else {
                     "this operation requires the local administrator; use `--admin` for agent administration".to_owned()
                 }
@@ -4381,11 +4383,26 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             print_token,
             no_save,
         } => {
-            if identity::in_agent_session() && !identity_supplied(app) && !admin {
+            let in_session = identity::in_agent_session();
+            let deny = || {
+                ApiError::session_write_refused(
+                    "only the local administrator outside an agent session may run this write; ask your lead",
+                )
+            };
+            if in_session && admin {
+                return Err(deny().into());
+            }
+            if in_session && !identity_supplied(app) {
                 return Err(identity::MissingIdentity.into());
             }
             let lock = identity::lock(&app.home).await?;
-            let (client, agent) = management_client(app, agent, admin).await?;
+            let (client, agent) = management_client(app, agent, admin).await.map_err(|e| {
+                if in_session && e.downcast_ref::<ApiError>().is_some() {
+                    deny().into()
+                } else {
+                    e
+                }
+            })?;
             let name = match agent.as_ref() {
                 Some(AgentLookup::Name(name)) => Some(name.clone()),
                 None => client
@@ -4539,6 +4556,12 @@ async fn web(app: &App) -> Result<u8> {
         .as_ref()
         .context("authenticated agent missing")?;
     if agent.kind != AgentKind::Human {
+        if identity::in_agent_session() {
+            return Err(ApiError::invalid_request(
+                "only a human identity may open the web UI; ask your lead",
+            )
+            .into());
+        }
         return Err(ApiError::invalid_request(format!(
             "{} is not human; register a human with `board agent register <name> --kind human`, then run `board web --as <name>`",
             agent.name

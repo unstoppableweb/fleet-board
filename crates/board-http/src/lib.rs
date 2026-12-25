@@ -1944,7 +1944,7 @@ async fn dispatch_rpc(
         )
     {
         return api_error(ApiError::session_write_refused(
-            "this operation requires the local administrator; use `--admin` for agent administration",
+            "this operation requires the local administrator; use `--admin` for agent administration (if you already passed `--admin`, update the `board` CLI)",
         ));
     }
     let (result, last) = dispatch_checked(

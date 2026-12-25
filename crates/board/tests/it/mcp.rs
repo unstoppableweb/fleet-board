@@ -2709,9 +2709,20 @@ fn mcp_session_guard_refuses_unselected_human_and_wait_answer_writes() -> Result
             denied["structuredContent"]["error"]["details"]["reason"],
             "session_write_refused"
         );
+
+        // Unauthorized in a session must not suggest selecting another identity.
+        home.ok(None, &["agent", "disable", "worker-mcp", "--yes"])?;
+        let unauth = mcp.call("board_whoami", json!({}))?;
+        assert_eq!(unauth["isError"], true, "{unauth}");
+        assert_eq!(unauth["structuredContent"]["error"]["code"], "unauthorized");
+        let msg = unauth["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap_or("");
+        assert!(msg.contains("ask your lead"), "{msg}");
+        assert!(!msg.contains("restart board mcp"), "{msg}");
     }
 
-    let comments = home.ok(Some("worker-mcp"), &["comment", "list", &task_id])?;
+    let comments = home.ok(Some("human-mcp"), &["comment", "list", &task_id])?;
     assert_eq!(comments["items"].as_array().map(Vec::len), Some(0));
     Ok(())
 }
