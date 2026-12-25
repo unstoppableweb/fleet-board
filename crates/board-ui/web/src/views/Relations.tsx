@@ -286,11 +286,8 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   };
 
   const Row = (q: { item: Omit<RelatedItem, "title"> & { title?: string }; kind: string; remove?: () => void }): JSX.Element => (
-    <ColumnRow testid="rel-entry" data={{
-      "data-kind": q.kind,
-      "data-ref": name(q.item),
-      "data-done": String(q.item.status_category === "done"),
-    }} disabled={busy() || frozen()} readOnly={p.readOnly()} remove={q.remove ? {
+    <ColumnRow testid="rel-entry" data={{ kind: q.kind, reference: name(q.item), done: q.item.status_category === "done" }}
+      disabled={busy() || frozen()} readOnly={p.readOnly()} remove={q.remove ? {
       label: redactText(`Unrelate ${name(q.item)}`), testid: "rel-remove", click: q.remove,
     } : undefined}>
       <TaskReference href={href(q.item)} reference={q.item.board_id === p.boardId ? p.slug() + name(q.item) : name(q.item)}

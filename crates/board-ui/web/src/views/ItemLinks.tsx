@@ -65,7 +65,7 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
               const unlinked = () => accessLink(link.target) || shownTarget(link.target) !== link.target.trim();
               const text = () => link.title ? redactText(link.title) : shownTarget(link.target);
               return (
-                <ColumnRow testid="item-link" data={{ "data-kind": link.kind }} disabled={busy() || frozen()}
+                <ColumnRow testid="item-link" data={{ kind: link.kind }} disabled={busy() || frozen()}
                   readOnly={p.readOnly()} remove={{ label: `Remove link ${text()}`, testid: "link-remove", click: () => remove(link) }}>
                   <LinkIcon />
                   <Show when={unlinked() ? null : safeHref(link.target)} fallback={

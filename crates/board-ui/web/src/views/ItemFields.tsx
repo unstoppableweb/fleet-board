@@ -168,7 +168,7 @@ export function ItemFieldsSection(p: {
               let editInput: HTMLInputElement | undefined;
               let editButton: HTMLButtonElement | undefined;
               return (
-                <ColumnRow class="field-entry" testid="field-entry" data={{ "data-key": redactText(key) }}
+                <ColumnRow class="field-entry" testid="field-entry" data={{ key: redactText(key) }}
                   disabled={busy() || frozen()} readOnly={p.readOnly()} remove={editing()?.key !== key ? {
                     label: redactText(`Remove field ${key}`), testid: "field-remove", click: () => remove(key, valueOf(key)),
                   } : undefined}>

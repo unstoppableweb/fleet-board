@@ -151,11 +151,9 @@ export function DependenciesSection(p: {
   const otherBoard = (board: NonNullable<DependencyRef["board"]>): string =>
     knownBoardName(p.rpc, board.id) ?? p.boardName(board.id) ?? boards()?.find((item) => item.id === board.id)?.name ?? board.slug;
   const row = (dep: DependencyRef, blocker: boolean): JSX.Element => (
-    <ColumnRow testid={blocker ? "dep-entry" : "blocks-entry"} data={{
-      "data-dep": dep.number,
-      "data-ref": refName(dep),
-      "data-done": String(dep.done),
-    }} disabled={busy() || frozen()} readOnly={p.readOnly()} remove={blocker ? {
+    <ColumnRow testid={blocker ? "dep-entry" : "blocks-entry"}
+      data={{ number: dep.number, reference: refName(dep), done: dep.done }}
+      disabled={busy() || frozen()} readOnly={p.readOnly()} remove={blocker ? {
       label: redactText(`Remove dependency ${refName(dep)}`), testid: "dep-remove", click: () => remove(dep),
     } : undefined}>
       <TaskReference href={href(dep)} reference={dep.board ? refName(dep) : p.slug() + refName(dep)}
