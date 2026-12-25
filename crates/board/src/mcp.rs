@@ -13,7 +13,7 @@ use board_client::{ClientEvent, ClientInboxEvent};
 use board_core::AgentId;
 use board_core::BoardRef;
 use board_core::limits::{IDEMPOTENCY_KEY_RETENTION_MS, MAX_REQUEST_TIMEOUT_MS};
-use board_core::{AgentName, IdempotencyKey, ItemRef};
+use board_core::{Agent, AgentName, IdempotencyKey, ItemRef};
 use board_mcp::{
     Backend, InboxWaitFilter, InboxWaitMatch, LogWatch, McpServer, MissedFlag, StdioEnd,
     TaskCondition, TaskWaitEnd, TaskWaitTarget, Toolsets,
@@ -193,12 +193,8 @@ impl StdioBackend {
                         if error.code == ErrorCode::Unauthorized
                             && !is_identity_changed(&error) =>
                     {
-                        let credential = self.reread_credential(&state.credential).await?;
-                        let connected = self.connect_pinned(credential.clone(), true).await?;
-                        state.credential = credential;
-                        self.credential_epoch
-                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                        connected
+                        self.refresh_locked(&mut state, true, None).await?;
+                        return Ok(state.client.clone());
                     }
                     Err(error) => return Err(error),
                 };
@@ -235,30 +231,29 @@ impl StdioBackend {
                     )),
                     error => api_error(&error),
                 })?;
-        if whoami.agent.id != self.agent_id {
-            return Err(identity_changed(&self.agent));
-        }
+        check_pinned(&self.agent, self.agent_id, Some(&whoami.agent))?;
         Ok((client, whoami.agent.expires_at))
     }
 
-    /// The pinned agent's credential file once more, when it now holds a
-    /// different agent credential than `current`.
-    async fn reread_credential(&self, current: &Credential) -> Result<Credential, ApiError> {
-        identity::resolve(&self.home, Some(&self.agent))
-            .await
-            .ok()
-            .filter(|fresh| fresh != current && *fresh != Credential::LocalAdmin)
-            .ok_or_else(|| api_error(&ClientError::Unauthorized))
-    }
-
-    /// After `unauthorized`, re-reads the credential once: a self-rotation
-    /// replaced the token file. `Ok` when a new credential of the same agent
-    /// is in place to retry with; otherwise the error to return.
-    /// With `autostart` false (a background read), a stopped daemon is an
-    /// error and is not started.
-    async fn refresh_credential(&self, autostart: bool) -> Result<(), ApiError> {
-        let mut state = self.state.lock().await;
-        let credential = self.reread_credential(&state.credential).await?;
+    async fn refresh_locked(
+        &self,
+        state: &mut Connection,
+        autostart: bool,
+        reuse_from: Option<&Credential>,
+    ) -> Result<(), ApiError> {
+        if reuse_from.is_some_and(|f| state.credential != *f) {
+            let agent = state.client.welcome().agent.as_ref();
+            check_pinned(&self.agent, self.agent_id, agent)?;
+            return Ok(());
+        }
+        let credential = reread_with(&state.credential, &REREAD_DELAYS_MS, || async {
+            let from_file = std::env::var_os("BOARD_AGENT_TOKEN").is_none();
+            let cred = identity::resolve(&self.home, Some(&self.agent))
+                .await
+                .ok()?;
+            (cred != Credential::LocalAdmin).then_some((cred, from_file))
+        })
+        .await?;
         let (client, expires_at) = self.connect_pinned(credential.clone(), autostart).await?;
         state.credential = credential;
         self.credential_epoch
@@ -314,7 +309,8 @@ impl StdioBackend {
         Fut: Future<Output = anyhow::Result<T>> + Send,
         T: Send,
     {
-        let first = call(self.client().await?).await;
+        let client = self.client().await?;
+        let first = call(client.clone()).await;
         let error = match first {
             Ok(value) => return Ok(value),
             Err(error) => error,
@@ -322,7 +318,9 @@ impl StdioBackend {
         // An unauthorized request was refused before it ran, so a retry with
         // a refreshed token cannot apply a change twice.
         if is_unauthorized(&error) {
-            self.refresh_credential(true).await?;
+            let failed = Some(client.credential());
+            self.refresh_locked(&mut *self.state.lock().await, true, failed)
+                .await?;
             return match call(self.client().await?).await {
                 Ok(value) => Ok(value),
                 Err(error) => Err(self.fail(error).await),
@@ -373,7 +371,8 @@ impl Backend for StdioBackend {
         // key retention, `args::parse_request_timeout`), or a change that was
         // not sent.
         let retry = if matches!(error, ClientError::Unauthorized) {
-            self.refresh_credential(true).await?;
+            self.refresh_locked(&mut *self.state.lock().await, true, None)
+                .await?;
             true
         } else if is_transport(&error) {
             self.mark_stale(&error).await;
@@ -446,7 +445,8 @@ impl Backend for StdioBackend {
             // A rotated token: re-read it once, as a call does, but never
             // start a daemon that stopped in the meantime.
             Err(ClientError::Unauthorized) => {
-                self.refresh_credential(false).await?;
+                self.refresh_locked(&mut *self.state.lock().await, false, None)
+                    .await?;
                 let client = self.state.lock().await.client.clone();
                 client
                     .call_body(body, None)
@@ -1184,6 +1184,34 @@ fn feature_supported(manifest: &Manifest, feature: &str, argument: &str) -> Resu
     }
 }
 
+fn check_pinned(name: &AgentName, id: AgentId, agent: Option<&Agent>) -> Result<(), ApiError> {
+    agent
+        .is_some_and(|a| a.id == id && a.name == *name)
+        .then_some(())
+        .ok_or_else(|| identity_changed(name))
+}
+
+const REREAD_DELAYS_MS: [u64; 3] = [10, 20, 50];
+async fn reread_with<F: Future<Output = Option<(Credential, bool)>>>(
+    current: &Credential,
+    delays_ms: &[u64],
+    mut resolve: impl FnMut() -> F,
+) -> Result<Credential, ApiError> {
+    for attempt in 0..=delays_ms.len() {
+        match resolve().await {
+            Some((fresh, _)) if fresh != *current => return Ok(fresh),
+            Some((_, true)) => {}
+            _ => return Err(api_error(&ClientError::Unauthorized)),
+        }
+        if let Some(ms) = delays_ms.get(attempt).copied().filter(|&ms| ms > 0) {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+    }
+    let mut err = api_error(&ClientError::Unauthorized);
+    err.message += ". Run the command again when the token was just changed.";
+    Err(err)
+}
+
 /// Marks the refusal of a credential that authenticates another agent.
 const IDENTITY_CHANGED: &str = "identity_changed";
 
@@ -1254,18 +1282,44 @@ fn anyhow_api_error(error: &anyhow::Error) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime};
 
-    use board_client::ClientError;
+    use board_client::{ClientError, Credential};
     use board_core::limits::{IDEMPOTENCY_KEY_RETENTION_MS, MAX_REQUEST_TIMEOUT_MS};
+    use board_core::{Agent, AgentId, AgentKind, AgentName, AgentState, DeliveryPrefs, Timestamp};
     use board_protocol::ErrorCode;
 
     use super::{
-        Change, Followed, MAX_WAIT_RESUMES, RETRY_WINDOW, call_error, follow_task, in_retry_window,
-        past_retry_window, unknown_after_reply,
+        Change, Followed, MAX_WAIT_RESUMES, REREAD_DELAYS_MS, RETRY_WINDOW, call_error,
+        check_pinned, follow_task, in_retry_window, is_identity_changed, past_retry_window,
+        reread_with, unknown_after_reply,
     };
     use crate::wait::TaskDeleted;
+
+    fn test_agent(name: &str, id: AgentId) -> Agent {
+        Agent {
+            id,
+            parent: None,
+            expires_at: None,
+            name: AgentName::parse(name).unwrap(),
+            kind: AgentKind::Agent,
+            display_name: None,
+            harness: None,
+            harness_ref: None,
+            delivery_channels: Vec::new(),
+            state: AgentState::Active,
+            created_at: Timestamp(1),
+            last_seen_at: None,
+            delivery: None,
+            delivery_prefs: DeliveryPrefs::default(),
+        }
+    }
+
+    const ZERO_OFFSETS: [u64; 3] = [0, 0, 0];
+    const HINT: &str = "Run the command again when the token was just changed.";
 
     fn lost() -> ClientError {
         ClientError::ResponseLost {
@@ -1476,5 +1530,76 @@ mod tests {
             failed.is_err(),
             "a failed confirming read is an error, not an unconfirmed deletion"
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_reread_picks_up_delayed_save_and_handles_exhaustion_and_refusals() {
+        // Delays of 10, 20, and 50 ms schedule reads at 0, 10, 30, and 80 ms (<= 100 ms).
+        assert_eq!(REREAD_DELAYS_MS, [10, 20, 50]);
+        assert!(REREAD_DELAYS_MS.iter().sum::<u64>() <= 100);
+
+        let old = Credential::Agent("synthetic-old".into());
+        let new = Credential::Agent("synthetic-new".into());
+
+        // Unchanged then changed: succeeds on the second local read.
+        let reads = AtomicUsize::new(0);
+        let mut scripted = VecDeque::from([Some((old.clone(), true)), Some((new.clone(), true))]);
+        let found = reread_with(&old, &ZERO_OFFSETS, || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            let next = scripted.pop_front().flatten();
+            async move { next }
+        })
+        .await
+        .unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        let matched = found == new;
+        assert!(matched, "unexpected replacement credential");
+
+        // Four unchanged file reads exhaust the schedule with the retry hint.
+        let reads = AtomicUsize::new(0);
+        let err = reread_with(&old, &ZERO_OFFSETS, || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            let same = Some((old.clone(), true));
+            async move { same }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        assert!(!err.retryable);
+        assert!(err.message.contains(HINT), "{}", err.message);
+        assert_eq!(reads.load(Ordering::Relaxed), 4);
+
+        // Unchanged environment credential and missing/error refuse immediately.
+        for reply in [Some((old.clone(), false)), None] {
+            let reads = AtomicUsize::new(0);
+            let err = reread_with(&old, &ZERO_OFFSETS, || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                let reply = reply.clone();
+                async move { reply }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Unauthorized);
+            assert_eq!(reads.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn pinned_identity_check_requires_same_name_and_id() {
+        let name = AgentName::parse("alice").unwrap();
+        let id = AgentId::new();
+        let other_id = AgentId::new();
+        let alice = test_agent("alice", id);
+
+        assert!(check_pinned(&name, id, Some(&alice)).is_ok());
+        for bad_agent in [
+            Some(test_agent("alice", other_id)),
+            Some(test_agent("bob", id)),
+            None,
+        ] {
+            let err = check_pinned(&name, id, bad_agent.as_ref()).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Unauthorized);
+            assert!(is_identity_changed(&err));
+        }
     }
 }

@@ -701,6 +701,7 @@ fn mcp_exits_when_its_stdout_closes() -> Result<()> {
 fn mcp_reads_a_self_rotated_token_of_the_identity_it_started_as() -> Result<()> {
     let home = Home::new()?;
     home.ok(None, &["agent", "register", "alice"])?;
+    let requests = count_daemon_requests(home.path())?;
     let mut mcp = home.mcp(None)?;
     let before = mcp.ok("board_whoami", json!({}))?;
     assert_eq!(before["agent"]["name"], "alice", "{before}");
@@ -710,6 +711,27 @@ fn mcp_reads_a_self_rotated_token_of_the_identity_it_started_as() -> Result<()> 
 
     let after = mcp.ok("board_whoami", json!({}))?;
     assert_eq!(after["agent"]["name"], "alice", "{after}");
+
+    // When the file stays unchanged, the bounded re-read sends no extra request
+    // with the old token and returns unauthorized with the retry hint.
+    home.ok(None, &["agent", "disable", "alice", "--yes"])?;
+    requests.store(0, Ordering::SeqCst);
+    let denied = mcp.call("board_whoami", json!({}))?;
+    assert_eq!(denied["isError"], true, "{denied}");
+    let error = &denied["structuredContent"]["error"];
+    assert_eq!(error["code"], "unauthorized", "{denied}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Run the command again when the token was just changed."),
+        "{denied}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "re-read loop must not send requests with the old token"
+    );
     Ok(())
 }
 
@@ -728,39 +750,50 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         .as_str()
         .context("item id")?
         .to_owned();
-    // Workaround: waits until the new token is saved before the wait reconnects.
-    let (release_stream, held) = mpsc::channel();
-    relay_event_streams(home.path(), StreamAction::HoldClose(held))?;
     let mut mcp = home.mcp(Some("alice"))?;
-    let pending = mcp.send(
+    let pending1 = mcp.send(
+        "tools/call",
+        json!({ "name": "board_task_wait",
+                "arguments": { "item": item, "status": "Done", "timeout_secs": 4 } }),
+    )?;
+    let pending2 = mcp.send(
         "tools/call",
         json!({ "name": "board_task_wait",
                 "arguments": { "item": item, "status": "Done", "timeout_secs": 4 } }),
     )?;
     let following = std::time::Instant::now() + Duration::from_secs(5);
-    while home.ok(None, &["daemon", "status"])?["subscribers"].as_u64() != Some(1) {
+    while home.ok(None, &["daemon", "status"])?["subscribers"].as_u64() != Some(2) {
         ensure!(
             std::time::Instant::now() < following,
-            "the wait does not follow the event stream"
+            "the waits do not follow the event stream"
         );
         thread::sleep(Duration::from_millis(20));
     }
     home.ok(Some("alice"), &["agent", "rotate-token"])?;
-    release_stream.send(())?;
-    let result = mcp.reply(pending)?["result"].clone();
-    assert_eq!(
-        result["structuredContent"]["reason"], "timeout",
-        "the wait did not time out: {result}"
-    );
-    assert_eq!(
-        result["structuredContent"]["may_have_missed"], true,
-        "a timeout after a credential retry does not say so: {result}"
-    );
+    let mut pending = vec![pending1, pending2];
+    while !pending.is_empty() {
+        let line = mcp
+            .replies
+            .recv_timeout(REPLY_TIMEOUT)
+            .context("no reply from board mcp")??;
+        let frame: Value = serde_json::from_str(&line)?;
+        if let Some(pos) = pending.iter().position(|id| frame["id"] == json!(id)) {
+            pending.remove(pos);
+            let result = &frame["result"];
+            assert_eq!(
+                result["structuredContent"]["reason"], "timeout",
+                "the wait did not time out: {result}"
+            );
+            assert_eq!(
+                result["structuredContent"]["may_have_missed"], true,
+                "a timeout after a credential retry does not say so: {result}"
+            );
+        }
+    }
     Ok(())
 }
 
 enum StreamAction {
-    HoldClose(mpsc::Receiver<()>),
     Observe(String, mpsc::Sender<()>),
 }
 
@@ -794,26 +827,49 @@ fn relay_until_close(
         .filter(|line| line.starts_with("GET ") && line.contains(board_protocol::PATH_EVENTS))
         .and_then(|line| {
             let mut action = action.lock().unwrap_or_else(PoisonError::into_inner);
-            action.take_if(|action| match action {
-                StreamAction::HoldClose(_) => true,
-                StreamAction::Observe(board, _) => line.contains(&format!("?board={board}&")),
+            action.take_if(|StreamAction::Observe(board, _)| {
+                line.contains(&format!("?board={board}&"))
             })
         });
-    if matches!(&release, Some(StreamAction::HoldClose(_))) {
-        head = head.replacen(" HTTP/1.1\r\n", " HTTP/1.0\r\n", 1);
-    }
     head.insert_str(head.len() - 2, "connection: close\r\n");
     let mut daemon = UnixStream::connect(upstream)?;
     daemon.write_all(head.as_bytes())?;
     daemon.write_all(&body)?;
-    if let Some(StreamAction::Observe(_, arrived)) = &release {
+    if let Some(StreamAction::Observe(_, arrived)) = release {
         arrived.send(())?;
     }
     std::io::copy(&mut daemon, &mut client)?;
-    if let Some(StreamAction::HoldClose(release)) = release {
-        release.recv_timeout(REPLY_TIMEOUT)?;
-    }
     Ok(())
+}
+
+fn count_daemon_requests(home: &Path) -> Result<Arc<AtomicUsize>> {
+    let info: Value = serde_json::from_slice(&std::fs::read(home.join("run/daemon.json"))?)?;
+    let socket = PathBuf::from(info["socket"].as_str().context("daemon socket")?);
+    let upstream = socket.with_file_name("up-count.sock");
+    std::fs::rename(&socket, &upstream)?;
+    let listener = UnixListener::bind(&socket)?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&count);
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let (upstream, count) = (upstream.clone(), Arc::clone(&count));
+            thread::spawn(move || {
+                let mut client = client;
+                let Ok(Some((mut head, body))) = read_http(&mut BufReader::new(&client)) else {
+                    return;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                head.insert_str(head.len() - 2, "connection: close\r\n");
+                let Ok(mut daemon) = UnixStream::connect(&upstream) else {
+                    return;
+                };
+                if daemon.write_all(head.as_bytes()).is_ok() && daemon.write_all(&body).is_ok() {
+                    let _ = std::io::copy(&mut daemon, &mut client);
+                }
+            });
+        }
+    });
+    Ok(observed)
 }
 
 /// An MCP claim racing a CLI claim of the same task: exactly one owner each
