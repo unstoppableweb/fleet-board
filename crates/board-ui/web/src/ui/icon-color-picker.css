@@ -11,10 +11,14 @@
   padding: var(--space-tight);
 }
 
-.appearance-choices {
+.appearance-choices,
+.appearance-custom {
   display: grid;
-  grid-template-columns: repeat(9, minmax(0, 1fr));
   gap: var(--space-tight);
+}
+
+.appearance-choices {
+  grid-template-columns: repeat(9, minmax(0, 1fr));
   margin: var(--space-tight) 0;
 }
 
@@ -23,7 +27,7 @@
 }
 
 .appearance-choices:not(.appearance-colors) > [aria-pressed="true"] {
-  background-color: var(--overlay-selected);
+  background: var(--overlay-selected);
 }
 
 .appearance-colors {
@@ -52,11 +56,6 @@
 
 :is(.appearance-colors, .appearance-custom) + .muted {
   margin-top: var(--space-inline);
-}
-
-.appearance-custom {
-  display: grid;
-  gap: var(--space-tight);
 }
 
 .appearance-custom > label {

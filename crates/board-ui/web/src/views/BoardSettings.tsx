@@ -395,7 +395,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
                 const events = new AbortController();
                 const { signal } = events;
                 document.addEventListener("focusin", ({ target }) => {
-                  if (target instanceof Element && target !== opener && !target.closest(".appearance-picker,.appearance-loader")) closePicker();
+                  if (target instanceof Element && target !== opener && !target.closest(".appearance-picker,.lazy-error")) closePicker();
                 }, { signal });
                 opener.addEventListener("blur", ({ relatedTarget }) => { if (!relatedTarget) closePicker(); }, { signal });
                 document.addEventListener("keydown", (event) => {
@@ -405,8 +405,8 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
                   opener.focus();
                 }, { signal });
                 onCleanup(() => events.abort());
-                return <div class="appearance-loader"><Picker value={draft()?.value ?? props.board()} anchor={opener}
-                  fallback={props.board().id} busy={!canOpen()} onPick={pickAppearance} onClose={closePicker} /></div>;
+                return <Picker value={draft()?.value ?? props.board()} anchor={opener}
+                  fallback={props.board().id} busy={!canOpen()} onPick={pickAppearance} onClose={closePicker} />;
               }}
             </Show>
           </div>

@@ -56,6 +56,11 @@ const clamp = (value: number) => Math.min(1, Math.max(0, value));
 const arrows: Record<string, [number, number]> = {
   ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
 };
+const arrow = (event: KeyboardEvent) => {
+  const delta = arrows[event.key];
+  if (delta) event.preventDefault();
+  return delta;
+};
 
 export default function IconColorPicker(props: Props): JSX.Element {
   const [search, setSearch] = createSignal("");
@@ -93,25 +98,24 @@ export default function IconColorPicker(props: Props): JSX.Element {
       if (previous) previous.tabIndex = -1;
       (event.target as HTMLElement).tabIndex = 0;
     }} onKeyDown={(event) => {
-      const delta = arrows[event.key];
+      const delta = arrow(event);
       if (!delta) return;
-      event.preventDefault();
       const grid = event.currentTarget;
       const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
       const next = [...grid.children].indexOf(event.target as Element) + delta[0] + delta[1] * columns;
       (grid.children[next] as HTMLElement | undefined)?.focus();
     }}>
-      <For each={values}>{(value, index) => {
-        const name = swatches ? colorNames[index()] : words(value[0]!.toUpperCase() + value.slice(1));
+      {values.map((value, index) => {
+        const name = swatches ? colorNames[index] : words(value[0]!.toUpperCase() + value.slice(1));
         return <button type="button" class="ui-button ui-icon-button" data-variant="ghost"
           aria-label={name} title={name} aria-pressed={(swatches ? color() : props.value.icon ?? "kanban") === value} disabled={props.busy}
-          tabIndex={index() === 0 ? 0 : -1}
-          style={swatches ? { "--swatch-color": value } : undefined}
+          tabIndex={index === 0 ? 0 : -1}
+          style={{ "--swatch-color": swatches ? value : undefined }}
           onClick={() => swatches ? selectColor(value) : props.onPick({ icon: value })}
         >
           {!swatches && <EntityIcon icon={value} color={color()} size={20} fallback={props.fallback} />}
         </button>;
-      }}</For>
+      })}
       {swatches && <button type="button" class="ui-button ui-icon-button" data-variant="ghost"
         title="Custom color" aria-label="Custom color" aria-expanded={custom()}
         tabIndex={-1} onClick={() => setCustom(!custom())}>+</button>}
@@ -138,9 +142,8 @@ export default function IconColorPicker(props: Props): JSX.Element {
             onPointerDown={pickPoint}
             onPointerMove={pickPoint}
             onKeyDown={(event) => {
-              const delta = arrows[event.key];
+              const delta = arrow(event);
               if (!delta) return;
-              event.preventDefault();
               const [h, s, v] = hsv();
               selectHSV([h, clamp(s + delta[0] / 100), clamp(v - delta[1] / 100)]);
             }}
@@ -154,15 +157,15 @@ export default function IconColorPicker(props: Props): JSX.Element {
           <Show when={invalid()}><p id="appearance-invalid" class="notice error" role="alert">Enter a color like #3976cb.</p></Show>
         </div>
       </Show>
-      <For each={matches()} fallback={<p role="status">No matching icons.</p>}>{([name, icons]) => <>
-        <div class="muted">{name}</div>
-        {choices(name, icons)}
-      </>}</For>
+      <For each={matches()} fallback={<p role="status">No matching icons.</p>}>{([name, icons]) => [
+        <div class="muted">{name}</div>,
+        choices(name, icons),
+      ]}</For>
     </div>
     <div class="editor-actions">
       <button type="button" class="ui-button" data-variant="ghost" data-size="sm" disabled={props.busy} onClick={() => selectColor()}>Reset</button>
       <span class="spacer" />
-      <button type="button" class="ui-button" data-size="sm" onClick={props.onClose}>Close</button>
+      <button type="button" class="ui-button" data-size="sm" onClick={() => props.onClose()}>Close</button>
     </div>
   </Popover>;
 
