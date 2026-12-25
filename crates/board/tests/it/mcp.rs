@@ -2619,3 +2619,99 @@ pub(super) fn read_http(reader: &mut impl BufRead) -> Result<Option<(String, Vec
     reader.read_exact(&mut body)?;
     Ok(Some((head, body)))
 }
+
+#[test]
+fn mcp_session_guard_refuses_unselected_human_and_wait_answer_writes() -> Result<()> {
+    let home = Home::new()?;
+    let session = &[("FLEET_SESSION_ID", "ses_mcp_guard_1")];
+    home.ok(None, &["agent", "register", "human-mcp", "--kind", "human"])?;
+    home.ok(Some("human-mcp"), &["board", "create", "mcpguard"])?;
+    let task = home.ok(
+        Some("human-mcp"),
+        &["task", "create", "-b", "mcpguard", "mcp guarded task"],
+    )?;
+    let task_id = task["item"]["id"].as_str().context("task id")?.to_owned();
+
+    // Rule 1 & Rule 2 in MCP: no identity selected (sole human credential) allows reads
+    // and stops writes before send with the exact Rule 1 message.
+    {
+        let mut mcp = home.mcp_env(None, session, &[])?;
+        assert_eq!(
+            mcp.ok("board_whoami", json!({}))?["agent"]["name"],
+            "human-mcp"
+        );
+        let denied = mcp.call(
+            "board_comment_add",
+            json!({ "item": task_id, "body": "must not post" }),
+        )?;
+        assert_eq!(denied["isError"], true, "{denied}");
+        assert_eq!(denied["structuredContent"]["error"]["code"], "unauthorized");
+        assert_eq!(
+            denied["structuredContent"]["error"]["message"],
+            "This is an agent session. Set BOARD_AGENT, or ask your lead to post."
+        );
+    }
+
+    // Rule 5 in MCP: explicit human identity allows reads and refuses writes.
+    {
+        let mut mcp = home.mcp_env(Some("human-mcp"), session, &[])?;
+        assert_eq!(
+            mcp.ok("board_whoami", json!({}))?["agent"]["name"],
+            "human-mcp"
+        );
+        let denied = mcp.call(
+            "board_comment_add",
+            json!({ "item": task_id, "body": "must not post" }),
+        )?;
+        assert_eq!(denied["isError"], true, "{denied}");
+        assert_eq!(
+            denied["structuredContent"]["error"]["details"]["reason"],
+            "session_write_refused"
+        );
+    }
+
+    // Rule 4 in MCP: agent identity allows normal writes but refuses `board_item_answer_wait`.
+    home.ok(None, &["agent", "register", "worker-mcp"])?;
+    home.ok(Some("worker-mcp"), &["board", "join", "mcpguard"])?;
+    {
+        let mut mcp = home.mcp_env(Some("worker-mcp"), session, &[])?;
+        let wait_out = mcp.ok(
+            "board_item_set_waiting",
+            json!({
+                "item": task_id,
+                "agent": "human-mcp",
+                "question": "Proceed?",
+                "questions": [{
+                    "id": "q1",
+                    "header": "Check",
+                    "question": "Proceed?",
+                    "options": [
+                        {"label": "Yes", "description": "Go"},
+                        {"label": "No", "description": "Stop"}
+                    ]
+                }]
+            }),
+        )?;
+        let wait_id = wait_out["item"]["wait_id"]
+            .as_str()
+            .context("wait id")?
+            .to_owned();
+        let denied = mcp.call(
+            "board_item_answer_wait",
+            json!({
+                "item": task_id,
+                "wait": wait_id,
+                "answers": [{"question_id": "q1", "selected": [0]}]
+            }),
+        )?;
+        assert_eq!(denied["isError"], true, "{denied}");
+        assert_eq!(
+            denied["structuredContent"]["error"]["details"]["reason"],
+            "session_write_refused"
+        );
+    }
+
+    let comments = home.ok(Some("worker-mcp"), &["comment", "list", &task_id])?;
+    assert_eq!(comments["items"].as_array().map(Vec::len), Some(0));
+    Ok(())
+}

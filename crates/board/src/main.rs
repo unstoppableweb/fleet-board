@@ -133,6 +133,8 @@ impl App {
             unread: self.unread.clone(),
             surface: Some(board_core::Surface::Cli),
             client_session: identity::env_client_session(),
+            in_session: identity::in_agent_session(),
+            identity_selected: identity_supplied(self),
             ..ConnectOptions::new(self.home.clone())
         };
         if let Some(request_timeout) = self.request_timeout {
@@ -294,9 +296,13 @@ async fn main() -> ExitCode {
                         == Some(&Value::String("admin_required".to_owned()))
             });
             let message = if unauthenticated && !local_auth_error {
-                format!(
-                    "{error:#}; run `board agent register <name>` then `export BOARD_AGENT=<name>`"
-                )
+                if identity::in_agent_session() {
+                    "only a registered agent with a valid token may act; ask your lead".to_owned()
+                } else {
+                    format!(
+                        "{error:#}; run `board agent register <name>` then `export BOARD_AGENT=<name>`"
+                    )
+                }
             } else if context == "settings"
                 && error
                     .downcast_ref::<ClientError>()
@@ -353,7 +359,14 @@ async fn main() -> ExitCode {
                     } else {
                         ErrorCode::Unavailable
                     };
-                    ApiError::new(code, format!("{context}: {message}"))
+                    let text = if error.downcast_ref::<identity::MissingIdentity>().is_some()
+                        && identity::in_agent_session()
+                    {
+                        message.clone()
+                    } else {
+                        format!("{context}: {message}")
+                    };
+                    ApiError::new(code, text)
                 })
             };
             if timeout_method.or(lost_method).is_some() {
@@ -422,6 +435,7 @@ fn error_exit_code(
                         | "comment_delete_required"
                         | "wait_clear_requires_force"
                         | "urgent_sender_required"
+                        | "session_write_refused"
                 )
             });
 
@@ -736,6 +750,19 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
         request_timeout,
         unread,
     };
+    if identity::in_agent_session()
+        && matches!(
+            cli.command,
+            Command::Task {
+                command: Task::Answer { .. }
+            }
+        )
+    {
+        return Err(ApiError::session_write_refused(
+            "only the wait recipient outside an agent session may answer a wait; ask your lead",
+        )
+        .into());
+    }
     if let Command::Daemon { command } = cli.command {
         return daemon(&app, command).await;
     }
@@ -3664,7 +3691,7 @@ fn admin_required_error() -> ApiError {
 }
 
 fn require_admin_selection(app: &App, admin: bool) -> Result<()> {
-    if identity_supplied(app) && !admin {
+    if (identity_supplied(app) || identity::in_agent_session()) && !admin {
         return Err(admin_required_error().into());
     }
     Ok(())
@@ -3679,6 +3706,7 @@ async fn admin_client(app: &App, admin: bool) -> Result<Client> {
     };
     let mut options = app.options(true, Credential::LocalAdmin);
     options.on_behalf_of = on_behalf_of;
+    options.explicit_admin = admin;
     Ok(Client::connect(options).await?)
 }
 
@@ -3693,6 +3721,18 @@ async fn attribution_agent_id(app: &App) -> Result<Option<board_core::AgentId>> 
     match Client::connect(app.options(true, credential)).await {
         Ok(client) => {
             identity::verify_selected_identity(&client, app.agent.as_ref())?;
+            if identity::in_agent_session()
+                && client
+                    .welcome()
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| a.kind == AgentKind::Human)
+            {
+                return Err(ApiError::session_write_refused(
+                    "only a non-human agent or a human outside an agent session may write; ask your lead",
+                )
+                .into());
+            }
             Ok(client.welcome().agent.as_ref().map(|agent| agent.id))
         }
         Err(ClientError::Unauthorized) => Ok(None),
@@ -3728,7 +3768,7 @@ async fn management_client(
         if target.is_none() {
             return Ok((app.authenticated().await?, target));
         }
-        return Ok((app.connect(true).await?, target));
+        return Ok((admin_client(app, false).await?, target));
     }
 
     if let (Some(AgentLookup::Name(name)), Some(selected)) = (&target, &app.agent)
@@ -4341,6 +4381,9 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             print_token,
             no_save,
         } => {
+            if identity::in_agent_session() && !identity_supplied(app) && !admin {
+                return Err(identity::MissingIdentity.into());
+            }
             let lock = identity::lock(&app.home).await?;
             let (client, agent) = management_client(app, agent, admin).await?;
             let name = match agent.as_ref() {

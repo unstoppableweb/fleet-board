@@ -17,7 +17,7 @@ board --as builder mcp config --client claude-code   # a .mcp.json snippet
 board --as builder mcp config --client codex         # a config.toml table
 ```
 
-Put the snippet in a **project-scoped** config. `board mcp` exits 7 without an identity, before serving anything. Add toolsets with `--toolsets` (below); the config command carries them into the snippet:
+Put the snippet in a **project-scoped** config. `board mcp` exits 7 without an identity, before serving anything. When `FLEET_SESSION_ID` is set, MCP writes require an explicit non-human identity, human writes and `board_item_answer_wait` are refused, and reads continue unchanged. Add toolsets with `--toolsets` (below); the config command carries them into the snippet:
 
 ```bash
 board --as builder mcp config --client claude-code --toolsets core,board_admin

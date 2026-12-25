@@ -118,6 +118,7 @@ struct StdioBackend {
     /// The agent this server started as. Every new connection (a reconnect,
     /// a re-read token) must still be this agent, or the call is refused.
     agent_id: AgentId,
+    identity_selected: bool,
     request_timeout: Option<std::time::Duration>,
     unread: UnreadCount,
     /// Fixed at startup: it gates the tool arguments and the calls.
@@ -146,13 +147,15 @@ impl StdioBackend {
         agent: Option<AgentName>,
         request_timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<Self> {
+        let identity_selected = agent.is_some() || std::env::var_os("BOARD_AGENT_TOKEN").is_some();
         let credential = identity::resolve(&home, agent.as_ref()).await?;
         if credential == Credential::LocalAdmin {
             return Err(identity::MissingIdentity.into());
         }
         let unread = UnreadCount::default();
-        let client =
-            Client::connect(options(&home, credential.clone(), &unread, request_timeout)).await?;
+        let mut opts = options(&home, credential.clone(), &unread, request_timeout);
+        opts.identity_selected = identity_selected;
+        let client = Client::connect(opts).await?;
         identity::verify_selected_identity(&client, agent.as_ref())?;
         let whoami = client.call::<WhoamiMethod>(WhoamiParams {}).await?;
         Ok(Self {
@@ -164,6 +167,7 @@ impl StdioBackend {
             // registered later.
             agent: agent.unwrap_or(whoami.agent.name),
             agent_id: whoami.agent.id,
+            identity_selected,
             request_timeout,
             unread,
             credential_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -215,6 +219,7 @@ impl StdioBackend {
         autostart: bool,
     ) -> Result<(Client, Option<board_core::Timestamp>), ApiError> {
         let mut options = options(&self.home, credential, &self.unread, self.request_timeout);
+        options.identity_selected = self.identity_selected;
         options.autostart = autostart;
         let client = Client::connect(options)
             .await
@@ -883,6 +888,7 @@ fn options(
         unread: unread.clone(),
         surface: Some(board_core::Surface::Mcp),
         client_session: identity::env_client_session(),
+        in_session: identity::in_agent_session(),
         ..ConnectOptions::new(home.to_path_buf())
     };
     if let Some(timeout) = request_timeout {

@@ -73,6 +73,7 @@ Set `BOARD_REQUIRE_TOKEN_ENV=1` to disable reading token files, including for
 the token owner. If `--as` or `BOARD_AGENT` names a different agent, the CLI
 exits **7** and skips the command RPC. On either credential error,
 `board inbox hook` exits 0 silently without fetching messages.
+When `FLEET_SESSION_ID` is set, writes require an explicit non-human identity (or `--admin` for `board agent register`, `update`, `disable`, or `test-delivery`), while `board task answer` and human writes are always refused.
 
 ```bash
 board board list

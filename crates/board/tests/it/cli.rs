@@ -4994,6 +4994,27 @@ fn missing_ambiguous_and_invalid_identity_exit_seven() -> Result<()> {
         "unauthorized"
     );
     assert!(!String::from_utf8_lossy(&out.stderr).contains("invalid-credential"));
+    let session_unauth = board.cli().with_identity_env(
+        &["--json", "whoami"],
+        Some("test"),
+        Some("invalid-credential"),
+        7,
+        &[("FLEET_SESSION_ID", "ses_unauth_1")],
+    )?;
+    let unauthorized: Value = serde_json::from_slice(&session_unauth.stderr)?;
+    assert_eq!(unauthorized["error"]["code"], "unauthorized");
+    let unauthorized_msg = unauthorized["error"]["message"]
+        .as_str()
+        .context("unauthorized message")?;
+    assert!(
+        unauthorized_msg.contains("ask your lead"),
+        "expected lead guidance: {unauthorized_msg}"
+    );
+    assert!(
+        !unauthorized_msg.contains("board agent register")
+            && !unauthorized_msg.contains("export BOARD_AGENT"),
+        "unauthorized must not suggest another identity: {unauthorized_msg}"
+    );
     board
         .cli()
         .with_identity(&["whoami"], Some("test"), Some(""), 7)?;
@@ -11511,5 +11532,458 @@ fn fleet_session_id_records_client_session_and_logs_mismatch() -> Result<()> {
         "boardd.log holds a harness reference"
     );
 
+    Ok(())
+}
+
+#[test]
+fn session_write_guard_enforces_rules_one_three_four_and_five() -> Result<()> {
+    let board = Board::new()?;
+    let session = &[("FLEET_SESSION_ID", "ses_guard_test_1")];
+
+    // Setup outside any session (terminal with no session id): human is the sole
+    // local token first so Rule 1 and Rule 2 cover the sole-credential path.
+    let human_reg = board.cli().with_identity(
+        &[
+            "--json",
+            "agent",
+            "register",
+            "human-fixture",
+            "--kind",
+            "human",
+        ],
+        None,
+        None,
+        0,
+    )?;
+    let human_token = fs::read_to_string(board.home.path().join("agents/human-fixture.token"))?
+        .trim()
+        .to_owned();
+    let _ = serde_json::from_slice::<Value>(&human_reg.stdout)?;
+    let _ = board.cli().with_identity(
+        &["--json", "board", "create", "guard"],
+        Some("human-fixture"),
+        None,
+        0,
+    )?;
+    let task_out = board.cli().with_identity(
+        &["--json", "task", "create", "-b", "guard", "guarded task"],
+        Some("human-fixture"),
+        None,
+        0,
+    )?;
+    let task_id = serde_json::from_slice::<Value>(&task_out.stdout)?["item"]["id"]
+        .as_str()
+        .context("task id")?
+        .to_owned();
+    let comment_out = board.cli().with_identity(
+        &["--json", "comment", "add", &task_id, "human note"],
+        Some("human-fixture"),
+        None,
+        0,
+    )?;
+    let human_comment = serde_json::from_slice::<Value>(&comment_out.stdout)?["comment"]["id"]
+        .as_str()
+        .context("comment id")?
+        .to_owned();
+
+    // Rule 1 & Rule 2: in a session with no identity selected (even with one sole
+    // saved token), writes stop before send with exit 7 and exact text; reads pass.
+    let read_ok = board.cli().with_identity_env(
+        &["--json", "task", "list", "-b", "guard"],
+        None,
+        None,
+        0,
+        session,
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&read_ok.stdout)?["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    let _ = board
+        .cli()
+        .with_identity_env(&["--json", "agent", "list"], None, None, 0, session)?;
+    let _ =
+        board
+            .cli()
+            .with_identity_env(&["--json", "daemon", "status"], None, None, 0, session)?;
+    let backup_dir = board.home.path().join("session-backup");
+    let backup_str = backup_dir.to_string_lossy().into_owned();
+    let _ = board.cli().with_identity_env(
+        &["--json", "admin", "backup", &backup_str],
+        None,
+        None,
+        0,
+        session,
+    )?;
+    for write_args in [
+        &["--json", "comment", "add", &task_id, "must not post"][..],
+        &["--json", "task", "create", "-b", "guard", "must not create"][..],
+        &["--json", "settings", "set", "inbox.notify-self", "true"][..],
+    ] {
+        let out = board
+            .cli()
+            .with_identity_env(write_args, None, None, 7, session)?;
+        let err: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(err["error"]["code"], "unauthorized");
+        assert_eq!(
+            err["error"]["message"],
+            "This is an agent session. Set BOARD_AGENT, or ask your lead to post."
+        );
+    }
+
+    // Rule 3: local-administrator agent commands in a session require `--admin`
+    // and name it; with `--admin` they pass.
+    let worker_no_admin = board.cli().with_identity_env(
+        &["--json", "agent", "register", "worker-fixture"],
+        None,
+        None,
+        7,
+        session,
+    )?;
+    assert!(String::from_utf8_lossy(&worker_no_admin.stderr).contains("--admin"));
+
+    let _ = board.cli().with_identity_env(
+        &["--json", "agent", "register", "worker-fixture", "--admin"],
+        None,
+        None,
+        0,
+        session,
+    )?;
+    let _ = board.cli().with_identity_env(
+        &[
+            "--json",
+            "agent",
+            "register",
+            "target-fixture",
+            "--admin",
+            "--deliver",
+            r#"exec:["/bin/sh","-c","cat >/dev/null"]"#,
+            "--yes",
+        ],
+        None,
+        None,
+        0,
+        session,
+    )?;
+
+    for missing_admin in [
+        &[
+            "--json",
+            "agent",
+            "update",
+            "target-fixture",
+            "--harness",
+            "codex",
+        ][..],
+        &["--json", "agent", "test-delivery", "target-fixture"][..],
+        &["--json", "agent", "disable", "target-fixture", "--yes"][..],
+    ] {
+        let out = board
+            .cli()
+            .with_identity_env(missing_admin, None, None, 7, session)?;
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--admin"),
+            "expected --admin hint for {missing_admin:?}"
+        );
+    }
+    let _ = board.cli().with_identity_env(
+        &[
+            "--json",
+            "agent",
+            "update",
+            "target-fixture",
+            "--harness",
+            "codex",
+            "--admin",
+        ],
+        None,
+        None,
+        0,
+        session,
+    )?;
+    let _ = board.cli().with_identity_env(
+        &[
+            "--json",
+            "agent",
+            "test-delivery",
+            "target-fixture",
+            "--admin",
+        ],
+        None,
+        None,
+        0,
+        session,
+    )?;
+    // Non-allowlisted local-admin commands (e.g. `rotate-token`) must NOT suggest `--admin`.
+    let rotate_no_id = board.cli().with_identity_env(
+        &["--json", "agent", "rotate-token", "target-fixture"],
+        None,
+        None,
+        7,
+        session,
+    )?;
+    let rotate_err = String::from_utf8_lossy(&rotate_no_id.stderr);
+    assert!(
+        !rotate_err.contains("--admin"),
+        "rotate-token must not suggest --admin: {rotate_err}"
+    );
+    let _ = board.cli().with_identity_env(
+        &[
+            "--json",
+            "agent",
+            "disable",
+            "target-fixture",
+            "--yes",
+            "--admin",
+        ],
+        None,
+        None,
+        0,
+        session,
+    )?;
+
+    // Board admin WITH an agent identity can still add members and change roles in a session.
+    let _ = board.cli().with_identity_env(
+        &["--json", "board", "create", "admin-ops"],
+        Some("worker-fixture"),
+        None,
+        0,
+        session,
+    )?;
+    let _ = board.cli().with_identity_env(
+        &[
+            "--json",
+            "board",
+            "add-member",
+            "admin-ops",
+            "human-fixture",
+        ],
+        Some("worker-fixture"),
+        None,
+        0,
+        session,
+    )?;
+    let _ = board.cli().with_identity_env(
+        &[
+            "--json",
+            "board",
+            "role",
+            "admin-ops",
+            "human-fixture",
+            "admin",
+        ],
+        Some("worker-fixture"),
+        None,
+        0,
+        session,
+    )?;
+    let _ = board.cli().with_identity_env(
+        &[
+            "--json",
+            "board",
+            "add-member",
+            "admin-ops",
+            "human-fixture",
+        ],
+        None,
+        None,
+        7,
+        session,
+    )?;
+
+    // Join worker to board and set a structured wait so Rule 4 can exercise both
+    // `task answer` and editing a human comment.
+    let _ = board.cli().with_identity_env(
+        &["--json", "board", "join", "guard"],
+        Some("worker-fixture"),
+        None,
+        0,
+        session,
+    )?;
+    let questions_path = board.home.path().join("questions.json");
+    fs::write(
+        &questions_path,
+        r#"[{"id":"q1","header":"Choice","question":"Pick one?","options":[{"label":"Yes","description":"Approve"},{"label":"No","description":"Decline"}]}]"#,
+    )?;
+    let answers_path = board.home.path().join("answers.json");
+    fs::write(&answers_path, r#"[{"question_id":"q1","selected":[0]}]"#)?;
+    let q_str = questions_path.to_string_lossy().into_owned();
+    let a_str = answers_path.to_string_lossy().into_owned();
+    let ask_out = board.cli().with_identity_env(
+        &[
+            "--json",
+            "task",
+            "ask",
+            &task_id,
+            "human-fixture",
+            "--questions",
+            &q_str,
+        ],
+        Some("worker-fixture"),
+        None,
+        0,
+        session,
+    )?;
+    let wait_id = serde_json::from_slice::<Value>(&ask_out.stdout)?["item"]["wait_id"]
+        .as_str()
+        .context("wait id")?
+        .to_owned();
+
+    // Rule 4: `task answer` never passes from a session (human, agent, or unselected);
+    // editing a human comment also fails for every caller in a session.
+    for (selected, token) in [
+        (Some("human-fixture"), None),
+        (Some("worker-fixture"), None),
+        (None, Some(human_token.as_str())),
+        (None, None),
+    ] {
+        let out = board.cli().with_identity_env(
+            &[
+                "--json",
+                "task",
+                "answer",
+                &task_id,
+                "--wait",
+                &wait_id,
+                "--answers",
+                &a_str,
+            ],
+            selected,
+            token,
+            7,
+            session,
+        )?;
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ask your lead"));
+    }
+    // `task answer` also never passes with `--admin` in a session.
+    let _ = board.cli().with_identity_env(
+        &[
+            "--json",
+            "task",
+            "answer",
+            &task_id,
+            "--wait",
+            &wait_id,
+            "--answers",
+            &a_str,
+            "--admin",
+        ],
+        Some("human-fixture"),
+        None,
+        64,
+        session,
+    )?;
+    for (selected, token) in [
+        (Some("human-fixture"), None),
+        (Some("worker-fixture"), None),
+        (None, Some(human_token.as_str())),
+        (None, None),
+    ] {
+        let _ = board.cli().with_identity_env(
+            &["--json", "comment", "edit", &human_comment, "tampered"],
+            selected,
+            token,
+            7,
+            session,
+        )?;
+    }
+
+    // Rule 5: human identity is refused for every write in a session regardless of
+    // how it is selected (--as, BOARD_AGENT, BOARD_AGENT_TOKEN, or with --admin).
+    for (args, selected, token) in [
+        (
+            &[
+                "--json",
+                "--as",
+                "human-fixture",
+                "comment",
+                "add",
+                &task_id,
+                "no",
+            ][..],
+            None,
+            None,
+        ),
+        (
+            &["--json", "comment", "add", &task_id, "no"][..],
+            Some("human-fixture"),
+            None,
+        ),
+        (
+            &["--json", "comment", "add", &task_id, "no"][..],
+            None,
+            Some(human_token.as_str()),
+        ),
+        (
+            &["--json", "agent", "register", "blocked-bot", "--admin"][..],
+            Some("human-fixture"),
+            None,
+        ),
+    ] {
+        let out = board
+            .cli()
+            .with_identity_env(args, selected, token, 7, session)?;
+        let err: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(err["error"]["details"]["reason"], "session_write_refused");
+    }
+    // Human reads still succeed in a session (Rule 2).
+    let _ = board.cli().with_identity_env(
+        &["--json", "task", "show", &task_id],
+        Some("human-fixture"),
+        None,
+        0,
+        session,
+    )?;
+
+    // Verify no refused write took effect: only the initial comment exists and wait is active.
+    let comments_out = board.cli().with_identity(
+        &["--json", "comment", "list", &task_id],
+        Some("worker-fixture"),
+        None,
+        0,
+    )?;
+    let comments = serde_json::from_slice::<Value>(&comments_out.stdout)?;
+    assert_eq!(comments["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(comments["items"][0]["body"], "human note");
+
+    // Owner's own terminal (no FLEET_SESSION_ID): human can edit own comment,
+    // update settings, and answer a wait normally.
+    let _ = board.cli().with_identity(
+        &["--json", "comment", "edit", &human_comment, "human edited"],
+        Some("human-fixture"),
+        None,
+        0,
+    )?;
+    let _ = board.cli().with_identity(
+        &["--json", "settings", "set", "inbox.notify-self", "true"],
+        Some("human-fixture"),
+        None,
+        0,
+    )?;
+    let _ = board.cli().with_identity(
+        &[
+            "--json",
+            "task",
+            "answer",
+            &task_id,
+            "--wait",
+            &wait_id,
+            "--answers",
+            &a_str,
+        ],
+        Some("human-fixture"),
+        None,
+        0,
+    )?;
+    // Lifecycle commands (`daemon stop` and `daemon start`) work in a session with no flag.
+    let _ = board
+        .cli()
+        .with_identity_env(&["--json", "daemon", "stop"], None, None, 0, session)?;
+    let _ =
+        board
+            .cli()
+            .with_identity_env(&["--json", "daemon", "start"], None, None, 0, session)?;
     Ok(())
 }
