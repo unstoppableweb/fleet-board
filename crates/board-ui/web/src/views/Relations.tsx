@@ -21,7 +21,8 @@ import type { MarkError } from "./relationPicker";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { capped } from "./capped";
-import type { AddForm } from "./addForm";
+import { addForm, SectionAdd } from "./addForm";
+import { dismissPending, onItemAction, type ItemActionRequest } from "./itemActions";
 import { CloseIcon } from "../ui/icons";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
@@ -31,8 +32,7 @@ export interface RelationsProps {
   track: () => void;
   write: Write;
   frozen: () => boolean;
-  /** The "Relate…" form's toggle (`addForm`), made by the panel: an import here would tie this chunk to the panel's. */
-  adder: AddForm;
+  action: ItemActionRequest;
   /** This board's slug and id. */
   slug: () => string;
   addressBoard?: string;
@@ -81,9 +81,10 @@ function loadPicker(): Promise<PickerModule> {
 export default function RelationsSection(p: RelationsProps): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [relateInput, setRelateInput] = createSignal("");
-  const adder = p.adder;
+  const adder = addForm();
   const [relateError, setRelateError] = createSignal<string | null>(null);
-  const [marking, setMarking] = createSignal(false);
+  const duplicate = addForm();
+  const marking = duplicate.open;
   const [markInput, setMarkInput] = createSignal("");
   let markPicked: string | undefined;
   const [repoint, setRepoint] = createSignal(false);
@@ -98,7 +99,6 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   let section: HTMLElement | undefined;
   /** The two buttons that open a form, to give the focus back to one when its open is cancelled. */
   let relateButton: HTMLElement | undefined;
-  let markButton: HTMLElement | undefined;
   /** Ends the open that waits for the picker, if one does. */
   let stopWaiting: (() => void) | undefined;
   onCleanup(() => {
@@ -122,52 +122,20 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     // (as the due date's does), and a cancelled open never shows its form when the picker arrives.
     stopWaiting?.();
     let waiting = true;
-    let blurTimer = 0;
-    const inSection = (target: EventTarget | null): boolean => target instanceof Node && section?.contains(target) === true;
-    const restoreFocus = (): void => {
-      const at = document.activeElement;
-      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") opener?.focus();
-    };
+    const stop = dismissPending(opener, () => { waiting = false; },
+      (node) => section?.contains(node) === true || opener?.contains(node) === true);
     const done = (): void => {
       waiting = false;
-      clearTimeout(blurTimer);
-      document.removeEventListener("keydown", onKey, true);
-      document.removeEventListener("pointerdown", onPress, true);
-      document.removeEventListener("focusout", onFocusOut, true);
+      stop();
       if (stopWaiting === done) stopWaiting = undefined;
     };
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      done();
-      restoreFocus();
-    };
-    const onPress = (e: PointerEvent): void => {
-      if (inSection(e.target)) return;
-      done();
-      setTimeout(restoreFocus, 0);
-    };
-    const onFocusOut = (e: FocusEvent): void => {
-      if (e.relatedTarget instanceof Node && !inSection(e.relatedTarget)) done();
-      if (e.relatedTarget !== null || !inSection(e.target)) return;
-      clearTimeout(blurTimer);
-      blurTimer = window.setTimeout(() => {
-        if (!waiting || inSection(document.activeElement)) return;
-        done();
-        restoreFocus();
-      }, 0);
-    };
     stopWaiting = done;
-    document.addEventListener("keydown", onKey, true);
-    document.addEventListener("pointerdown", onPress, true);
-    document.addEventListener("focusout", onFocusOut, true);
     loadPicker().then(
       (module) => {
         if (!alive) return;
         setPicker(() => module);
-        if (!waiting) return;
+        if (waiting && !p.frozen()) open(document.activeElement === asked);
         done();
-        open(document.activeElement === asked);
       },
       () => {
         // An open that was cancelled meanwhile shows no failure.
@@ -181,10 +149,12 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     if (adder.open()) return adder.toggle();
     withPicker((focused) => (focused ? adder.toggle() : adder.openPolitely()), relateButton);
   };
-  const toggleMark = (): void => {
-    if (marking()) return void setMarking(false);
-    withPicker(() => setMarking(true), markButton);
-  };
+  onItemAction(p.action, "relate", p.frozen, (trigger) => {
+    withPicker(() => adder.openPolitely(trigger), trigger);
+  });
+  onItemAction(p.action, "duplicate", p.frozen, (trigger) => {
+    withPicker(() => duplicate.openPolitely(trigger), trigger);
+  });
   const preloadOn = (el: HTMLElement): void => {
     el.addEventListener("pointerenter", preload);
     el.addEventListener("focus", preload);
@@ -343,7 +313,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
           markPicked = undefined;
           setMarkInput("");
           setRepoint(false);
-          setMarking(false);
+          duplicate.close();
         }
       });
   };
@@ -372,38 +342,17 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   );
 
   return (
-    <section class="item-section" aria-labelledby="item-rel-head" data-testid="relations-section" ref={section}>
+    <section class="item-section" aria-labelledby="item-rel-head" data-testid="relations-section" ref={section}
+      hidden={!duplicateOf() && !relations().related.length && !relations().duplicates.length && !adder.open() && !marking() && !markDone() && !pickerFailed()}>
       <div class="section-head">
         <h3 id="item-rel-head">Relations</h3>
         <span class="spacer" />
-        <Button
-          variant="secondary"
-          size="sm"
-          testid="relate-open"
-          ref={(el) => {
+        <Show when={!frozen() && (adder.open() || relations().related.length || relations().duplicates.length || duplicateOf())}>
+          <SectionAdd label="Relate" testid="relate-open" adder={adder} button={(el) => {
             relateButton = el;
-            adder.button(el);
             preloadOn(el);
-          }}
-          aria-expanded={adder.open()}
-          disabled={frozen()}
-          onClick={toggleRelate}
-        >
-          Relate…
-        </Button>
-        <Button
-          size="sm"
-          testid="mark-duplicate"
-          ref={(el) => {
-            markButton = el;
-            preloadOn(el);
-          }}
-          aria-expanded={marking()}
-          disabled={frozen()}
-          onClick={toggleMark}
-        >
-          Mark as duplicate of…
-        </Button>
+          }} click={toggleRelate} />
+        </Show>
       </div>
       <Show when={pickerFailed()}>
         <p class="notice error" role="alert" data-testid="relate-picker-failed">
@@ -443,7 +392,8 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
         )}
       </Show>
       <Show when={marking()}>
-        <form class="link-form rel-form" data-testid="mark-form" onSubmit={(e) => mark(e)}>
+        <form class="link-form rel-form" data-testid="mark-form" data-draft ref={duplicate.form} onSubmit={(e) => mark(e)}
+          onKeyDown={(e) => duplicate.onKeyDown(e)}>
           <Picker
             label="The task this one duplicates"
             exclude={notSelf}
@@ -471,6 +421,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
           <Button variant={frozen() ? "secondary" : "primary"} size="sm" type="submit" testid="mark-submit" disabled={busy() || frozen() || markInput().trim() === ""}>
             {busy() ? "Marking…" : "Mark duplicate"}
           </Button>
+          <Button size="sm" onClick={() => duplicate.close()}>Cancel</Button>
           <Show when={card()?.owner}>
             {(owner) => <p class="muted rel-hint">{redactText(`This closes the task and releases @${owner().name}'s claim; subscribers follow the canonical task.`)}</p>}
           </Show>

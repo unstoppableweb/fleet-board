@@ -2,7 +2,7 @@
 // section group, and the read-only view a non-admin member gets.
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, waitForDrag, type E2EState } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, pickItemAction, readState, rpc, waitForDrag, type E2EState } from "../helpers";
 import type { Credential } from "../rpc";
 
 const TASK_COLUMNS = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
@@ -747,7 +747,7 @@ test("manifest gaps: item.title_search without find_items turns title search off
   expect(featureKept).toBe(true);
 
   // The dependency picker takes typed references only: no title hint, no search, "#1" still adds.
-  await panel.locator('[data-testid="dep-open"]').click();
+  await pickItemAction(page, "action-deps");
   const field = panel.locator('[data-testid="dep-input"]');
   await expect(field).not.toHaveAttribute("placeholder", /Search by title/);
   await field.click();
@@ -759,7 +759,7 @@ test("manifest gaps: item.title_search without find_items turns title search off
   await expect(panel.locator('[data-testid="dep-entry"][data-ref="#1"]')).toBeVisible();
 
   // The parent menu says so, lists no matches and sends no search.
-  await panel.getByTestId("parent-edit").click();
+  await pickItemAction(page, "action-parent");
   const menu = page.getByTestId("parent-menu");
   await expect(menu).toBeVisible();
   await page.keyboard.type("Alpha");

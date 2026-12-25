@@ -28,7 +28,9 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await expect(page.getByTestId("burndown")).toHaveAttribute("data-points", "22");
   expect((await page.getByTestId("burndown-scope").getAttribute("points"))?.split(" ")).toHaveLength(22);
   expect((await page.getByTestId("burndown").locator("svg").boundingBox())?.height ?? 0).toBeGreaterThan(40);
-  await expect(page.getByTestId("page-gutter").locator('label[for="owner-picker"]')).toHaveText("Lead");
+  const gutter = page.getByTestId("page-gutter");
+  await expect(gutter.getByTestId("owner-picker")).toHaveAccessibleName(/^Lead:/);
+  await expect(gutter.getByTestId("item-board")).toHaveAttribute("href", new URL(boardUrl(state, board, "project")).hash);
   const assignees = page.getByTestId("assignee-row");
   await expect(assignees).toHaveCount(4);
   await expect(assignees.last()).toHaveAttribute("data-agent", "none");

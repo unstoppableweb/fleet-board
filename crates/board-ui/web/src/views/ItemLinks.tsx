@@ -4,17 +4,21 @@ import { countEdits, registerDraft } from "../navGuard";
 import { accessLink, redactText, safeHref, shownTarget, UNLINKED_TITLE } from "../safeLinks";
 import type { ItemController } from "../store/itemController";
 import { Button } from "../ui/Button";
+import { onItemAction, type ItemActionRequest } from "./itemActions";
+import { addForm, SectionAdd } from "./addForm";
 import { CloseIcon } from "../ui/icons";
 
 export { PullRequestsSection } from "./PullRequestsSection";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
-export default function ItemLinks(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean; startAdding?: boolean }): JSX.Element {
+export default function ItemLinks(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean; action: ItemActionRequest }): JSX.Element {
   const store = p.controller.store;
   const frozen = p.frozen;
   const [busy, setBusy] = createSignal(false);
-  const [adding, setAdding] = createSignal(p.startAdding === true);
+  const adder = addForm();
+  const adding = adder.open;
+  onItemAction(p.action, "links", frozen, adder.openPolitely);
   const [kind, setKind] = createSignal<string>("url");
   const [target, setTarget] = createSignal("");
   const [title, setTitle] = createSignal("");
@@ -34,18 +38,16 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
       if (!ok) return;
       setTarget("");
       setTitle("");
-      setAdding(false);
+      adder.close();
     });
   };
   return (
-    <section class="item-section" aria-labelledby="item-links-head">
+    <section class="item-section" aria-labelledby="item-links-head" hidden={links().length === 0 && !adding()}>
       <div class="section-head">
         <h3 id="item-links-head">Links</h3>
         <span class="spacer" />
-        <Show when={!adding()}>
-          <Button variant="secondary" size="sm" testid="link-add" disabled={frozen()} onClick={() => setAdding(true)}>
-            Add link
-          </Button>
+        <Show when={!frozen() && links().length > 0}>
+          <SectionAdd label="Add link" testid="link-add" adder={adder} />
         </Show>
       </div>
       <Show when={links().length > 0}>
@@ -85,7 +87,7 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
         </ul>
       </Show>
       <Show when={adding()}>
-        <form ref={countEdits} class="link-form" data-testid="link-form" onSubmit={add}>
+        <form ref={(el) => { countEdits(el); adder.form(el); }} class="link-form" data-testid="link-form" data-draft onSubmit={add} onKeyDown={(e) => adder.onKeyDown(e)}>
           <select aria-label="Link kind" value={kind()} onChange={(e) => setKind(e.currentTarget.value)}>
             <For each={LINK_KINDS}>{(k) => <option value={k}>{k}</option>}</For>
           </select>
@@ -102,7 +104,7 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
           <Button size="sm" type="submit" testid="link-save" disabled={busy() || frozen() || target().trim() === ""}>
             Add
           </Button>
-          <Button variant="secondary" size="sm" onClick={() => setAdding(false)}>
+          <Button variant="secondary" size="sm" onClick={() => adder.close()}>
             Cancel
           </Button>
         </form>

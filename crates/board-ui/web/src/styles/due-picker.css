@@ -115,3 +115,8 @@
   cursor: default;
   background: none;
 }
+
+.due-picker-notice {
+  min-height: var(--text-xs--line-height);
+  margin: 0;
+}

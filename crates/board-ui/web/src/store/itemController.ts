@@ -1063,14 +1063,18 @@ export class ItemController {
 
   /**
    * Sets the priority (`update_item { priority }`) under the caller's
-   * idempotency key, guarded by `ifVersion`: every caller (the select and
-   * the menus, through the pickers' write queue) sends the item's version,
+   * idempotency key, guarded by `ifVersion`. The caller sends the item's version,
    * so a change by another client meanwhile is a conflict, not a lost update.
    */
   async setPriority(priority: Priority, key: string, ifVersion: number): Promise<ItemCard> {
-    const id = this.requireId();
+    return this.updateProperties({ priority, if_version: ifVersion }, key);
+  }
+
+  /** Applies a property write's answer even before its event arrives. */
+  async updateProperties(params: Omit<ParamsOf<"update_item">, "item">, key: string, boardItem?: string): Promise<ItemCard> {
     const timeline = this.timelineCount;
-    const result = await this.call("update_item", { item: id, priority, if_version: ifVersion }, undefined, { idempotency_key: key });
+    const send = boardItem === undefined ? this.call : this.rpc;
+    const result = await send("update_item", { ...params, item: boardItem ?? this.requireId() }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -1083,11 +1087,7 @@ export class ItemController {
    * The daemon refuses a value off the board's scale (`invalid_request`).
    */
   async setEstimate(estimate: number | null, key: string, ifVersion: number): Promise<ItemCard> {
-    const id = this.requireId();
-    const timeline = this.timelineCount;
-    const result = await this.call("update_item", { item: id, estimate, if_version: ifVersion }, undefined, { idempotency_key: key });
-    this.written(result.item, timeline);
-    return result.item;
+    return this.updateProperties({ estimate, if_version: ifVersion }, key);
   }
 
   /**
@@ -1096,11 +1096,7 @@ export class ItemController {
    * another client meanwhile is `conflict`, not a date on the wrong item state.
    */
   async setDue(due: string | null, key: string, ifVersion: number): Promise<ItemCard> {
-    const id = this.requireId();
-    const timeline = this.timelineCount;
-    const result = await this.call("update_item", { item: id, due, if_version: ifVersion }, undefined, { idempotency_key: key });
-    this.written(result.item, timeline);
-    return result.item;
+    return this.updateProperties({ due, if_version: ifVersion }, key);
   }
 
   /** The board's statuses (both kinds, in board order), for the status picker; empty until read. */
@@ -1274,7 +1270,7 @@ export class ItemController {
    * meanwhile (`owner_mismatch`, `version_mismatch`, `already_owned`) reads
    * the item again and asks again; no leaves the item unchanged. Without
    * `confirm` every refusal rejects as before. `ifVersion` (always sent: the
-   * pickers' write queue passes the item's version) guards the first write;
+   * panel captures the item's version at the pick) guards the first write;
    * a version refusal of it rejects.
    */
   async setOwner(owner: string | null, confirm: ConfirmSteal | undefined, ifVersion: number): Promise<OwnerOutcome> {
@@ -1337,10 +1333,10 @@ export class ItemController {
   }
 
   /** Subscribes `agents`; with `level` (manifest `item.subscription_levels`) at that level. */
-  async addSubscribers(agents: string[], level?: SubscriptionLevel): Promise<void> {
+  async addSubscribers(agents: string[], level?: SubscriptionLevel, ifVersion?: number): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.call("add_subscribers", { item: id, agents, ...(level === undefined ? {} : { level }) });
+    const result = await this.call("add_subscribers", { item: id, agents, if_version: ifVersion, ...(level === undefined ? {} : { level }) });
     this.written(result.item, timeline);
     if (level !== undefined && this.current(timeline)) for (const agent of agents) this.store.applyWrittenLevel(agent, level, result.item.version);
   }
@@ -1379,18 +1375,18 @@ export class ItemController {
   }
 
   /** Changes a current subscriber's level (`set_subscription_level`). */
-  async setSubscriptionLevel(agent: string, level: SubscriptionLevel): Promise<void> {
+  async setSubscriptionLevel(agent: string, level: SubscriptionLevel, ifVersion?: number): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.call("set_subscription_level", { item: id, agent, level });
+    const result = await this.call("set_subscription_level", { item: id, agent, level, if_version: ifVersion });
     this.written(result.item, timeline);
     if (this.current(timeline)) this.store.applyWrittenLevel(agent, level, result.item.version);
   }
 
-  async removeSubscribers(agents: string[]): Promise<void> {
+  async removeSubscribers(agents: string[], ifVersion?: number): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    this.written((await this.call("remove_subscribers", { item: id, agents })).item, timeline);
+    this.written((await this.call("remove_subscribers", { item: id, agents, if_version: ifVersion })).item, timeline);
   }
 
   /**

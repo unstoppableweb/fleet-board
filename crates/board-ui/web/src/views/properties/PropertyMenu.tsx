@@ -5,39 +5,45 @@
 // nested submenu whose labels swap; inline creation, `Group/Name` too),
 // project and parent (#27's title search). Type to filter, the arrows,
 // Enter, Esc; a check marks the current value(s); focus returns to the
-// opener. What a pick writes is the target's (`target.ts`), sent through the
-// item's write queue (`queue.ts`). Every text an agent or the user wrote
-// (names, titles, the typed filter) is shown redacted (`redactText`), in
-// attributes too: an access link or a token in it never reaches the page.
+// opener. The target (`target.ts`) defines what a pick writes.
+// Names, titles and typed filters are displayed through `redactText`.
 import { createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX, type Setter } from "solid-js";
-import type { Agent, AgentRef, ItemCard, Label } from "../../api/types";
+import type { Agent, AgentRef, EstimateScale, ItemCard, Label, Rpc } from "../../api/types";
+import { estimateLabel, scalePoints } from "../../estimate";
 import { redactText } from "../../safeLinks";
 import { listAgents, agentLabel } from "../../store/agents";
 import { PriorityIcon, priorityName } from "../../ui/Glyph";
 import { StatusGlyph } from "../../ui/StatusGlyph";
 import { Menu, type MenuItem, type MenuSource } from "../../ui/Menu";
 import { searchItems } from "../itemSearch";
-import "../../styles/properties.css";
 import { labelColor, labelTree, ME, NONE, parseNewLabel, PRIORITY_ORDER, toggleLabel, type PropertyKind } from "./model";
-import { pick, shown, type Value } from "./queue";
+import { pick, READ, shown, type Value } from "./queue";
 import { createLabel, type PropertyTarget } from "./target";
 
 export interface PropertyMenuProps {
-  kind: PropertyKind;
+  kind: PropertyKind | "estimate";
   target: PropertyTarget;
   /** What the menu hangs from (a card, the panel's button). */
   anchor: () => Element | undefined;
   /** Where focus returns (the card, the button). */
   returnFocus: () => HTMLElement | undefined;
   closed: () => void;
+  agents?: () => readonly Agent[] | undefined;
   /** A presence dot for an owner row, when the view has presence. */
   presence?: (agent: AgentRef) => JSX.Element;
   /** The daemon supports item title search (manifest feature `item.title_search`). */
   titleSearch?: boolean;
+  searchable?: boolean;
+  estimateScale?: () => EstimateScale | undefined;
+  setEstimate?: (points: number | null) => void;
+  saving?: boolean;
+  notice?: string;
+  save?: (prop: PropertyKind, send: (version: number) => Promise<unknown>) => Promise<boolean>;
 }
 
-const LABEL: Record<PropertyKind, string> = {
+const LABEL: Record<PropertyMenuProps["kind"], string> = {
   status: "Set status",
+  estimate: "Set estimate",
   priority: "Set priority",
   owner: "Assign",
   labels: "Labels",
@@ -45,9 +51,33 @@ const LABEL: Record<PropertyKind, string> = {
   parent: "Set parent",
 };
 
-// The board's agents, read once per page and shared by every owner menu.
-let agents: Promise<Agent[]> | undefined;
-let agentsRead: Agent[] | undefined;
+const SEARCH: Partial<Record<PropertyMenuProps["kind"], string>> = {
+  status: "Search statuses",
+  owner: "Search agents",
+  labels: "Search labels",
+  project: "Search projects",
+  parent: "Search tasks",
+};
+
+// Card menus share one read per signed-in client. Reopen after a minute to
+// refresh; retry failed reads on the next open. Panels supply their own list.
+const directories = new WeakMap<Rpc, { expires: number; read: Promise<Agent[]> }>();
+function cardAgents(rpc: Rpc): Promise<Agent[]> {
+  const cached = directories.get(rpc);
+  if (cached && performance.now() < cached.expires) return cached.read;
+  const entry = {
+    expires: Infinity,
+    read: listAgents(rpc).then((agents) => {
+      entry.expires = performance.now() + 60_000;
+      return agents;
+    }, (error: unknown) => {
+      directories.delete(rpc);
+      throw error;
+    }),
+  };
+  directories.set(rpc, entry);
+  return entry.read;
+}
 
 type Intent = { want: boolean; answered: boolean };
 /** Per item, shared by every opening of its labels menu: the label picks not yet seen on the item. */
@@ -70,6 +100,12 @@ function labelDot(label: Label): () => JSX.Element {
 
 export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   const card = (): ItemCard | undefined => p.target.card();
+  const selected = (prop: PropertyKind): Value => p.save ? READ[prop]?.(card()) ?? null : shown(p.target, prop);
+  const save = (prop: PropertyKind, send: (version: number) => Promise<unknown>, close: boolean): void => {
+    void p.save?.(prop, send).then((ok) => {
+      if (ok && close) p.closed();
+    });
+  };
   // `0`–`4` pick a priority at once (Linear's keys), on a card and in the panel; the menu's typing filter would only filter.
   if (p.kind === "priority") {
     const onDigit = (e: KeyboardEvent): void => {
@@ -77,9 +113,12 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       if (!(e.target instanceof Element && e.target.closest('[data-testid="priority-menu"]'))) return;
       e.preventDefault();
       e.stopPropagation();
+      if (p.saving) return;
       const level = PRIORITY_ORDER[Number(e.key)] ?? "none";
-      p.returnFocus()?.focus();
-      p.closed();
+      if (!p.save) {
+        p.returnFocus()?.focus();
+        p.closed();
+      }
       choose("priority", level);
     };
     document.addEventListener("keydown", onDigit, true);
@@ -95,6 +134,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   const { pending, setPending } = labelStateOf(p.target.id);
   const stored = (): readonly string[] => card()?.labels ?? [];
   const applied = (): readonly string[] => {
+    if (p.save) return stored();
     const on = new Set(stored());
     for (const [id, { want }] of pending()) {
       if (want) on.add(id);
@@ -114,6 +154,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   });
   const pickLabel = (label: Label): void => {
     const change = toggleLabel(applied(), label);
+    if (p.save) return save("labels", (version) => p.target.write.labels(change, version), false);
     const want = change.add.length > 0;
     const next = new Map(pending());
     // A group's label swaps out its siblings (the daemon does it): shown so at once.
@@ -138,14 +179,16 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   /** A one-value pick: sent unless it is the value shown (the latest pick the item does not show yet counts). */
   type One = "status" | "priority" | "owner" | "project" | "parent";
   const choose = (prop: One, value: Value): void => {
-    if (value === shown(p.target, prop)) return;
+    if (value === selected(prop)) return;
     const send = p.target.write[prop] as (value: Value, version: number, fresh?: ItemCard) => Promise<ItemCard | void>;
+    if (p.save) return save(prop, (version) => send(value, version), true);
     void pick(p.target, prop, (version, fresh) => send(value, version, fresh), value);
   };
-  /** Inline creation: one write in the item's queue from the pick, its catalog writes included. */
+  /** Inline creation includes any catalog writes in the same pick. */
   const create = (query: string): void => {
     const parsed = parseNewLabel(query);
     if (parsed === null) return p.target.notify("A label name is 1 to 64 characters, without commas: Name, or Group/Name.");
+    if (p.save) return save("labels", (version) => createLabel(p.target, parsed, version), true);
     void pick(p.target, "labels", (version, fresh) => createLabel(p.target, parsed, version, fresh));
   };
 
@@ -157,7 +200,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
         id: status.id,
         label: redactText(status.name),
         kind: "radio",
-        checked: status.id === shown(p.target, "status"),
+        checked: status.id === selected("status"),
         icon: () => <StatusGlyph category={status.category} color={status.color} />,
         data: { status: status.id },
         testid: "status-option",
@@ -168,7 +211,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       id: level,
       label: priorityName(level),
       kind: "radio",
-      checked: level === shown(p.target, "priority"),
+      checked: level === selected("priority"),
       icon: () => <PriorityIcon priority={level} />,
       shortcut: String(i),
       keywords: String(i),
@@ -176,33 +219,26 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       testid: `priority-${level}`,
     }));
 
-  // The owner menu opens at once with its quick rows; the agents join when read (once per page),
-  // as rows that follow the item live.
-  const [agentList, setAgentList] = createSignal<readonly Agent[] | undefined>(agentsRead);
-  if (p.kind === "owner" && agentsRead === undefined) {
+  const [agentList, setAgentList] = createSignal<readonly Agent[]>();
+  if (p.kind === "owner" && !p.agents) {
     let mounted = true;
     onCleanup(() => {
       mounted = false;
     });
-    agents ??= listAgents(p.target.rpc).then(
-      (list) => (agentsRead = list),
-      (error: unknown) => {
-        agents = undefined;
-        throw error;
-      },
-    );
-    agents.then(
+    void cardAgents(p.target.rpc).then(
       (list) => mounted && setAgentList(list),
       () => mounted && p.target.notify("Could not load the agents. Try again."),
     );
   }
   const ownerRows = (): MenuItem[] => {
-    const owner = shown(p.target, "owner") ?? undefined;
+    const owner = selected("owner") ?? undefined;
     const rows: MenuItem[] = [];
     if (p.target.self !== null) rows.push({ id: ME, label: "Assign to me", shortcut: "I", group: "quick", testid: "owner-me" });
     rows.push({ id: NONE, label: "No owner", kind: "radio", checked: owner === undefined, group: "quick", testid: "owner-none" });
-    for (const agent of agentList() ?? []) {
-      if (agent.state !== "active") continue;
+    const choices: AgentRef[] = (p.agents?.() ?? agentList() ?? []).filter((agent) => agent.state === "active");
+    const held = card()?.owner;
+    if (held && held.id === owner && !choices.some((agent) => agent.id === owner)) choices.push(held);
+    for (const agent of choices) {
       rows.push({
         id: agent.id,
         label: redactText(agentLabel(agent)),
@@ -210,7 +246,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
         kind: "radio",
         checked: agent.id === owner,
         group: "agents",
-        icon: p.presence ? () => p.presence?.({ id: agent.id, name: agent.name }) : undefined,
+        icon: p.presence ? () => p.presence?.(agent) : undefined,
         data: { agent: agent.id },
         testid: "owner-option",
       });
@@ -266,10 +302,9 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   const itemRows =
     (which: "project" | "parent"): MenuSource =>
     async (query) => {
-      const current = shown(p.target, which);
-      const none: MenuItem = { id: NONE, label: which === "project" ? "No project" : "No parent", kind: "radio", checked: current === null, group: "none", testid: `${which}-none` };
       const text = query.trim();
-      if (text === "" || !p.titleSearch) return [none];
+      if (text === "") return [{ id: NONE, label: which === "project" ? "No project" : "No parent", kind: "radio", get checked() { return selected(which) === null; }, testid: `${which}-none` }];
+      if (!p.titleSearch) return [];
       const self = card();
       const found = await searchItems(p.target.rpc, text, {
         preferBoard: p.target.boardId,
@@ -279,28 +314,35 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
         maxPages: 5,
         slugOf: (id) => p.target.slugOf(id),
       });
-      return [
-        none,
-        // The daemon takes a project or a parent on the item's own board only.
-        ...found.items
-          .filter((item) => item.board_id === p.target.boardId)
-          .map(
-            (item): MenuItem => ({
-              id: item.id,
-              label: redactText(`#${item.number} ${item.title}`),
-              kind: "radio",
-              checked: item.id === current,
-              group: "items",
-              icon: () => <StatusGlyph category={item.status_category ?? "unknown"} />,
-              data: { ref: item.id },
-              testid: `${which}-option`,
-            }),
-          ),
-      ];
+      // The daemon takes a project or a parent on the item's own board only.
+      return found.items.filter((item) => item.board_id === p.target.boardId).map((item): MenuItem => ({
+        id: item.id,
+        label: redactText(`#${item.number} ${item.title}`),
+        kind: "radio",
+        get checked() { return item.id === selected(which); },
+        icon: () => <StatusGlyph category={item.status_category ?? "unknown"} />,
+        data: { ref: item.id },
+        testid: `${which}-option`,
+      }));
     };
+
+  const estimateRows = (): MenuItem[] => {
+    const current = card()?.estimate;
+    const scale = p.estimateScale?.();
+    const points = scalePoints(scale);
+    const offScale = current !== undefined && !points.includes(current);
+    const choices = offScale ? [null, current, ...points] : [null, ...points];
+    return choices.map((point) => ({
+      id: point === null ? NONE : String(point), kind: "radio", checked: point === (current ?? null),
+      disabled: offScale && point === current,
+      label: point === null ? "No estimate" : offScale && point === current ? `${point} (off the scale)` : estimateLabel(scale, point),
+    }));
+  };
 
   const items = (): MenuSource => {
     switch (p.kind) {
+      case "estimate":
+        return estimateRows();
       case "status":
         return statusRows();
       case "priority":
@@ -317,6 +359,8 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
 
   const select = (item: MenuItem): void | "keep" => {
     switch (p.kind) {
+      case "estimate":
+        return p.setEstimate?.(item.id === NONE ? null : Number(item.id));
       case "labels": {
         const label = p.target.labels().find((l) => l.id === item.id);
         if (label) pickLabel(label);
@@ -333,6 +377,9 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   return (
     <Menu
       open
+      waiting={p.saving}
+      notice={p.notice}
+      stayOpen={p.save !== undefined}
       onOpenChange={(open) => {
         if (!open) p.closed();
       }}
@@ -340,10 +387,10 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       placement="bottom-start"
       items={items()}
       label={LABEL[p.kind]}
+      searchLabel={p.searchable ? SEARCH[p.kind] : undefined}
       autoFocus={p.kind === "project" || p.kind === "parent" ? "first" : "checked"}
       returnFocus={p.returnFocus}
       onSelect={select}
-      // The "none" row is always there, so `emptyText` never shows for these two: the hint is the footer.
       footer={p.kind === "project" || p.kind === "parent" ? () => (p.titleSearch ? "Type part of a title." : "Title search is not supported by this store.") : undefined}
       emptyText={p.kind === "labels" ? "No labels yet: type a name to create one." : undefined}
       create={p.kind === "labels" ? { label: (query) => redactText(query.includes("/") ? `Create “${query.trim()}” (group/label)` : `Create label “${query.trim()}”`), run: create } : undefined}

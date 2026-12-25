@@ -1,6 +1,6 @@
 // The task page and the Space peek: one path through the surface.
 import { expect, test, type Page } from "@playwright/test";
-import { authorize, boardUrl, createBoard, createProjectItem, createTask, getItem, joinBoard, newAgent, openFeedGroups, readState, rpc } from "../helpers";
+import { pickItemAction, authorize, boardUrl, createBoard, createProjectItem, createTask, getItem, joinBoard, newAgent, openFeedGroups, readState, rpc } from "../helpers";
 
 const panel = (page: Page) => page.getByTestId("item-panel");
 
@@ -37,9 +37,9 @@ test("a click opens the task page with a sticky gutter; J/K walk the filtered vi
   await expect.poll(async () => Math.abs((await gutter.boundingBox())!.y - top)).toBeLessThan(80);
 
   // Copy the ID and the branch name.
-  await page.getByTestId("page-copy-ref").click();
+  await pickItemAction(page, "page-copy-ref");
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(ref);
-  await page.getByTestId("page-copy-branch").click();
+  await pickItemAction(page, "page-copy-branch");
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`${board}-${tasks[2].item.number}-match-two`);
 
   // Comments render oldest to newest, with the composer below the feed.

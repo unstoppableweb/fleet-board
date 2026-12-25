@@ -443,6 +443,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       addressBoard={props.addressBoard}
       waitingSlug={props.waitingSlug}
       slug={props.slug}
+      boardName={() => (props.entry.view.board(), store.board()?.name)}
       estimateScale={() => {
         props.entry.view.board();
         return store.board()?.estimate_scale;

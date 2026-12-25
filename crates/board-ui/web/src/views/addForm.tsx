@@ -4,7 +4,9 @@
 // open after an add, so several go in a row; Escape in the form (a field's own
 // Escape, such as an open result list, comes first) hides it and gives the focus
 // back to the button, and never closes the panel under it (`data-draft` on the form).
-import { createSignal, type Accessor } from "solid-js";
+import { createSignal, type Accessor, type JSX } from "solid-js";
+import { IconButton } from "../ui/Button";
+import { CloseIcon, PlusIcon } from "../ui/icons";
 
 export interface AddForm {
   open: Accessor<boolean>;
@@ -14,7 +16,8 @@ export interface AddForm {
    * element has it: a form opened late (after a lazy load) must not take the
    * focus from where the viewer moved on to.
    */
-  openPolitely: () => void;
+  openPolitely: (trigger?: HTMLElement) => void;
+  close: (restore?: boolean) => void;
   /** The heading's button. */
   button: (el: HTMLButtonElement) => void;
   /** The form, for its first input. */
@@ -31,19 +34,28 @@ export function addForm(): AddForm {
   const [open, setOpen] = createSignal(false);
   let button: HTMLButtonElement | undefined;
   let form: HTMLFormElement | undefined;
-  const show = (on: boolean, politely = false): void => {
+  let opener: HTMLElement | undefined;
+  const show = (on: boolean, politely = false, trigger?: HTMLElement): void => {
+    if (on) opener = trigger;
+    const back = opener ?? button;
     setOpen(on);
     queueMicrotask(() => {
-      if (!on) return (button?.disabled ? button.closest<HTMLElement>(".item-panel") : button)?.focus();
+      if (open() !== on) return;
       const at = document.activeElement;
-      if (politely && at !== null && at !== document.body && at.isConnected) return;
+      if (!on) {
+        if (at !== null && at !== document.body && !form?.contains(at)) return;
+        const panel = form?.closest<HTMLElement>(".item-panel") ?? back?.closest<HTMLElement>(".item-panel");
+        return (back?.isConnected && !back.matches(":disabled") ? back : panel?.querySelector<HTMLElement>('[data-testid="item-actions"]') ?? panel)?.focus();
+      }
+      if (politely && at !== null && at !== document.body && at.isConnected && at !== trigger) return;
       form?.querySelector<HTMLInputElement>("input")?.focus();
     });
   };
   return {
     open,
     toggle: () => show(!open()),
-    openPolitely: () => show(true, true),
+    openPolitely: (trigger) => show(true, true, trigger),
+    close: (restore = true) => restore ? show(false) : void setOpen(false),
     button: (el) => (button = el),
     form: (el) => (form = el),
     onKeyDown: (e) => {
@@ -52,4 +64,16 @@ export function addForm(): AddForm {
       show(false);
     },
   };
+}
+
+export function SectionAdd(p: {
+  label: string;
+  testid: string;
+  adder: AddForm;
+  click?: () => void;
+  button?: (el: HTMLButtonElement) => void;
+}): JSX.Element {
+  return <IconButton size="sm" label={p.adder.open() ? "Close form" : p.label} icon={p.adder.open() ? CloseIcon : PlusIcon}
+    ref={(el) => { p.adder.button(el); p.button?.(el); }} testid={p.testid} aria-expanded={p.adder.open()}
+    onClick={() => (p.click ?? p.adder.toggle)()} />;
 }

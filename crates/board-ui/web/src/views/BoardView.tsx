@@ -1246,6 +1246,7 @@ export function BoardView(props: {
             hidden={unavailable()}
             routeSlug={props.slug}
             slug={slug}
+            boardName={() => board()?.name}
             kind={kind}
             rpc={props.client.rpc}
             self={props.client.agent?.id ?? null}

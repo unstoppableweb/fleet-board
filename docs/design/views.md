@@ -208,10 +208,8 @@ Back closes it and puts focus back on the card. Order, top to bottom:
    last.
 2. **What needs a decision**: a wait on you with its quick reply, an owner
    conflict, a refused write. Never below the fold.
-3. **Properties** as rows, label left and value right, each value its own
-   picker: status, priority, labels, project or parent, owner (with
-   presence and activity), subscribers. Linear keeps these in a side
-   column; on a narrow panel they are rows.
+3. **Properties** as value rows with wrapped labels below. Board opens Move to
+   board for task editors and links to the Projects view on projects.
 4. **Description**, rendered markdown, with Edit.
 5. **Sub-tasks** (tasks only; Linear's sub-issue block): a
    collapsible header with a progress ring and done/total, the child tasks
