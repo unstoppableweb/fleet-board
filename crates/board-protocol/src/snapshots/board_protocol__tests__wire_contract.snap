@@ -691,6 +691,22 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "message": "a delete committed while the reply was prepared, and the stored result is gone; read the current state before you send this request again",
       "retryable": false
     },
+    "unavailable_write_outcome_unknown_keyed": {
+      "code": "unavailable",
+      "details": {
+        "outcome": "unknown"
+      },
+      "message": "This may have been stored. Read first, then decide.",
+      "retryable": true
+    },
+    "unavailable_write_outcome_unknown_unkeyed": {
+      "code": "unavailable",
+      "details": {
+        "outcome": "unknown"
+      },
+      "message": "This may have been stored. Read first, then decide.",
+      "retryable": false
+    },
     "unknown": {
       "code": "unknown",
       "message": "unknown error",
@@ -5070,6 +5086,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "build": "test-build",
         "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
         "delivery_held": 1,
+        "delivery_skipped": 2,
         "delivery_unresolved": 1,
         "fleet_bin": "/usr/local/bin/fleet",
         "http_url": "http://127.0.0.1:4740",

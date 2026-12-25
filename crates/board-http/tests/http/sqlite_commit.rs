@@ -1,0 +1,309 @@
+use super::{Harness, StatusCode, TestResult, Value, create_item, json, within};
+use board_core::{EventBody, ItemId, Seq, Timestamp};
+use board_store::{
+    DrainStatus, EventFeed, EventFilter, FeedError, InboxFeed, ItemVisibility, Store, StoreError,
+    VisibilityScope,
+};
+use board_store_sqlite::test_support::{self, CommitFault, Connection};
+use std::{sync::Arc, time::Duration};
+
+async fn assert_replay_requests(feed: &mut EventFeed, inbox: &mut InboxFeed) {
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::ZERO, feed.recv()).await,
+            Ok(Err(FeedError::Lagged(0)))
+        ),
+        "The event feed must request replay"
+    );
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::ZERO, inbox.recv()).await,
+            Ok(Err(FeedError::Lagged(0)))
+        ),
+        "The inbox feed must request replay"
+    );
+}
+
+fn error_fields(
+    reply: &(StatusCode, Value),
+) -> (StatusCode, Option<&str>, Option<&str>, Option<bool>) {
+    let (status, value) = reply;
+    let error = &value["error"];
+    (
+        *status,
+        error["code"].as_str(),
+        error["details"]["outcome"].as_str(),
+        error["retryable"].as_bool(),
+    )
+}
+
+async fn reopen(h: Harness) -> TestResult<(tempfile::TempDir, Connection)> {
+    let Harness {
+        temp,
+        board,
+        sqlite,
+        server,
+        ..
+    } = h;
+    board.request_shutdown();
+    server.await??;
+    drop(board);
+    Arc::try_unwrap(sqlite)
+        .map_err(|_| "store has another owner")?
+        .close()
+        .await?;
+    let db = Connection::open(temp.path().join("board.db"))?;
+    Ok((temp, db))
+}
+
+#[tokio::test]
+async fn authenticated_lists_and_claims_continue_without_a_last_seen_stamp() -> TestResult {
+    within(async {
+        let h = Harness::start().await?;
+        let board = "stamp-check";
+        let item = create_item(&h, board).await?;
+        // Use new agents so each request tries to write a stamp.
+        let (reader_id, reader) = h.fixture_agent("reader").await?;
+        let (_, claimant) = h.fixture_agent("claimant").await?;
+        h.fixture_membership("add_member", board, "reader").await?;
+        h.fixture_membership("add_member", board, "claimant")
+            .await?;
+
+        let db = Connection::open(h.temp.path().join("board.db"))?;
+        db.busy_timeout(Duration::from_secs(1))?;
+        db.execute_batch(
+            "CREATE TABLE stamp_check (
+                agent TEXT REFERENCES agents(id) DEFERRABLE INITIALLY DEFERRED
+            );
+            CREATE TRIGGER check_stamp AFTER UPDATE OF last_seen_at ON agents
+            WHEN NEW.last_seen_at IS NOT OLD.last_seen_at
+            BEGIN
+                INSERT INTO stamp_check VALUES ('');
+            END;",
+        )?;
+        drop(db);
+        assert!(matches!(
+            h.sqlite
+                .touch_agent(reader_id.parse()?, Timestamp::now())
+                .await,
+            Err(StoreError::Unavailable(_))
+        ));
+
+        let (list_status, list) = h
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method": "list_items", "params": {"board": board, "kind": "task"}}),
+            )
+            .await?;
+        let (claim_status, claim) = h
+            .rpc_as(
+                true,
+                Some(&claimant),
+                json!({
+                    "method": "claim_item",
+                    "params": {"item": item},
+                    "meta": {"idempotency_key": "claim-key"}
+                }),
+            )
+            .await?;
+        assert_eq!(
+            (list_status, claim_status),
+            (StatusCode::OK, StatusCode::OK),
+            "The list and keyed claim must succeed"
+        );
+        assert!(
+            list["result"]["items"][0]["id"].as_str() == Some(item.as_str()),
+            "The list must include the task"
+        );
+        assert!(
+            claim["result"]["item"]["owner"]["name"] == "claimant",
+            "The claim must assign the task"
+        );
+        for name in ["reader", "claimant"] {
+            assert!(
+                h.sqlite
+                    .get_agent(&name.parse()?)
+                    .await?
+                    .last_seen_at
+                    .is_none(),
+                "The request must leave the stamp empty for {name}"
+            );
+        }
+        h.finish().await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_commit_closes_a_writer_with_an_open_transaction() -> TestResult {
+    within(async {
+        let h = Harness::start().await?;
+        h.create_fixture_board("commit-check").await?;
+        h.fixture_membership("add_member", "commit-check", "test-agent")
+            .await?;
+        // Apply the commit test hook to the request writes.
+        h.board.authenticate(&h.token).await?;
+        let mut feed = h.sqlite.feed();
+        let mut inbox = h.sqlite.inbox_feed();
+        let before = h.sqlite.head().await?;
+        let create = json!({
+            "method": "create_item",
+            "params": {"board": "commit-check", "kind": "task", "title": "Task"}
+        });
+        let mut keyed = create.clone();
+        keyed["meta"] = json!({"idempotency_key": "write-key"});
+        test_support::set_commit_fault(&h.sqlite, CommitFault::OpenTransaction);
+        let (release, reached) = test_support::hold_next_batch(&h.sqlite);
+        let (unkeyed, keyed, queued) =
+            tokio::join!(h.tcp_rpc(create.clone()), h.tcp_rpc(keyed), async {
+                tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(3)))
+                    .await??;
+                while test_support::queued_jobs(&h.sqlite) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                release.send(())?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            });
+        queued?;
+        let unkeyed = unkeyed?;
+        let keyed = keyed?;
+        let followup = h.tcp_rpc(create).await?;
+        let db = Connection::open(h.temp.path().join("board.db"))?;
+        db.busy_timeout(Duration::from_millis(200))?;
+        let lock = db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
+        drop(db);
+        assert_replay_requests(&mut feed, &mut inbox).await;
+        assert_eq!(feed.drain_ready(1), DrainStatus::Idle);
+        assert_eq!(inbox.drain_ready(1), DrainStatus::Idle);
+        let (_temp, db) = reopen(h).await?;
+        let (items, seq, keys): (i64, i64, i64) = db.query_row(
+            "SELECT (SELECT COUNT(*) FROM items), (SELECT MAX(seq) FROM events),
+                    (SELECT COUNT(*) FROM idempotency)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!((items, seq, keys), (0, i64::try_from(before.seq.0)?, 0));
+        assert_eq!(
+            (
+                error_fields(&unkeyed),
+                error_fields(&keyed),
+                error_fields(&followup),
+                lock
+            ),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("unavailable"),
+                    Some("unknown"),
+                    Some(false)
+                ),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("unavailable"),
+                    Some("unknown"),
+                    Some(true)
+                ),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("unavailable"),
+                    None,
+                    Some(true)
+                ),
+                true,
+            ),
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn check_delete(fault: Option<CommitFault>, stored: bool) -> TestResult {
+    let h = Harness::start().await?;
+    let id = create_item(&h, "commit-check").await?;
+    let agent = h.sqlite.get_agent(&"test-agent".parse()?).await?.id;
+    let item_id = id.parse::<ItemId>()?;
+    let scope = VisibilityScope::hosted(agent, vec![], ItemVisibility::Items(vec![item_id]));
+    let watch = h.sqlite.watch_visibility(scope).await?;
+    assert!(watch.is_open());
+    let noted = h.sqlite.redaction_generation().finished;
+    let before = h.sqlite.head().await?;
+    let mut feed = h.sqlite.feed();
+    let mut inbox = h.sqlite.inbox_feed();
+    if let Some(fault) = fault {
+        test_support::set_commit_fault(&h.sqlite, fault);
+    } else {
+        test_support::fail_next_revoking_commit(&h.sqlite);
+    }
+    let reply = h
+        .rpc(json!({"method": "delete_item", "params": {"item": id}}))
+        .await?;
+    let unknown = fault.is_some();
+    if unknown {
+        assert_replay_requests(&mut feed, &mut inbox).await;
+    }
+    assert_eq!(feed.drain_ready(1), DrainStatus::Idle);
+    assert_eq!(inbox.drain_ready(1), DrainStatus::Idle);
+    if stored {
+        let replay = h
+            .sqlite
+            .events_after(&before, &EventFilter::default(), 2)
+            .await?;
+        let [event] = replay.as_slice() else {
+            panic!("The replay must contain one event");
+        };
+        assert_eq!(event.seq, Seq(before.seq.0 + 1));
+        assert!(
+            matches!(&event.body, EventBody::ItemDeleted { item_id: deleted, .. } if *deleted == item_id),
+            "The replay must contain the item deletion"
+        );
+    }
+    let watch_open = watch.is_open();
+    let open_for_event = watch.is_open_for(Some(Seq(before.seq.0 + 1)));
+    let redacted = h.sqlite.redaction_generation().committed_since(noted);
+    let (_temp, db) = reopen(h).await?;
+    let (items, events): (i64, i64) = db.query_row(
+        "SELECT (SELECT COUNT(*) FROM items), (SELECT COUNT(*) FROM events WHERE seq > ?)",
+        [i64::try_from(before.seq.0)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(
+        (
+            error_fields(&reply),
+            watch_open,
+            open_for_event,
+            redacted,
+            items,
+            events,
+        ),
+        (
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("unavailable"),
+                unknown.then_some("unknown"),
+                Some(!unknown)
+            ),
+            !unknown,
+            !unknown,
+            unknown,
+            i64::from(!stored),
+            i64::from(stored),
+        ),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_commit_reports_io_as_unknown_even_with_a_durable_event() -> TestResult {
+    within(check_delete(Some(CommitFault::IoAfterCommit), true)).await
+}
+
+#[tokio::test]
+async fn sqlite_commit_reports_full_as_unknown() -> TestResult {
+    within(check_delete(Some(CommitFault::Full), false)).await
+}
+
+#[tokio::test]
+async fn sqlite_commit_keeps_watches_open_after_a_confirmed_rollback() -> TestResult {
+    within(check_delete(None, false)).await
+}

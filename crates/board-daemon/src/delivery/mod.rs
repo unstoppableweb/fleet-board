@@ -2321,6 +2321,7 @@ pub(crate) async fn run(
         }
         #[cfg(test)]
         process::wait_event(process::WaitEvent::Delay(delay));
+        let retry_at = tokio::time::Instant::now() + delay;
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
@@ -2345,10 +2346,13 @@ pub(crate) async fn run(
                 if result.is_err() { inbox = store.inbox_feed(); }
             },
             result = events.recv() => { if result.is_err() { events = store.feed(); } },
-            () = tokio::time::sleep(delay) => {
+            () = tokio::time::sleep_until(retry_at) => {
                 #[cfg(test)]
                 process::wait_event(process::WaitEvent::Wake("sleep"));
             },
+        }
+        if store_failed && !*shutdown.borrow() {
+            let _ = tokio::time::timeout_at(retry_at, shutdown.changed()).await;
         }
     }
     // Drop the carried probe, waiting probes and request queue before joining active jobs.

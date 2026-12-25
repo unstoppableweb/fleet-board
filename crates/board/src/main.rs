@@ -73,8 +73,8 @@ use args::{
     OwnerGuard, Status, Task,
 };
 
-const UNKNOWN_OUTCOME_MESSAGE: &str = "request timed out; outcome is unknown. Retry with the same --idempotency-key, or check state first.";
-const LOST_RESPONSE_MESSAGE: &str = "the connection was lost after the request was sent; outcome is unknown. Retry with the same --idempotency-key, or check state first.";
+const UNKNOWN_OUTCOME_MESSAGE: &str = "The request timed out. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.";
+const LOST_RESPONSE_MESSAGE: &str = "The connection closed after the request was sent. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.";
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
@@ -356,6 +356,9 @@ async fn main() -> ExitCode {
                     ApiError::new(code, format!("{context}: {message}"))
                 })
             };
+            if timeout_method.or(lost_method).is_some() {
+                value.retryable = client_error.is_some_and(unconfirmed_retryable);
+            }
             if admin_required {
                 value.message = message;
             }
@@ -434,6 +437,7 @@ fn error_exit_code(
             ErrorCode::Conflict => ErrorExitCode::Conflict,
             ErrorCode::NotFound => ErrorExitCode::NotFound,
             ErrorCode::Timeout => ErrorExitCode::UnknownOutcome,
+            ErrorCode::Unavailable if api.outcome_is_unknown() => ErrorExitCode::UnknownOutcome,
             _ if error
                 .downcast_ref::<ClientError>()
                 .is_some_and(|client| matches!(client, ClientError::ResponseLost { .. })) =>
@@ -449,6 +453,15 @@ fn error_exit_code(
             }
             _ => ErrorExitCode::Other,
         }
+    }
+}
+
+fn unconfirmed_retryable(error: &ClientError) -> bool {
+    match error {
+        ClientError::Timeout { retryable, .. } | ClientError::ResponseLost { retryable, .. } => {
+            *retryable
+        }
+        _ => false,
     }
 }
 
@@ -486,7 +499,7 @@ fn delivery_probe_error(error: &ClientError) -> ApiError {
         code,
         output::safe_text(message),
         unknown.map(|method| json!({"outcome":"unknown","method":method})),
-        unknown.is_some(),
+        unconfirmed_retryable(error),
     )
 }
 
@@ -497,6 +510,7 @@ fn delivery_probe_errors_have_fixed_codes_and_exit_codes() {
         (
             ClientError::Timeout {
                 method: "test_delivery",
+                retryable: false,
                 timeout: Duration::from_secs(1),
                 log: PathBuf::new(),
             },
@@ -912,7 +926,8 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     }
     if let Command::Watch { item, after } = cli.command {
         let item = app.optional_item(item.as_deref())?;
-        let stream = client.events(app.boards.clone(), item, after);
+        let report = |status| eprintln!("board: watch: connection {status}");
+        let stream = client.events_with_presence(app.boards.clone(), item, after, false, report);
         futures::pin_mut!(stream);
         loop {
             tokio::select! {
@@ -3545,8 +3560,11 @@ async fn daemon(app: &App, command: Daemon) -> Result<u8> {
             }
             _ => String::new(),
         };
+        let skipped = result["delivery_skipped"]
+            .as_u64()
+            .map_or_else(String::new, |count| format!(" delivery-skipped={count}"));
         println!(
-            "running pid={} {} fleet-bin={}{delivery}",
+            "running pid={} {} fleet-bin={}{delivery}{skipped}",
             result["pid"],
             result["http_url"].as_str().unwrap_or(""),
             result["fleet_bin"].as_str().unwrap_or("not found")

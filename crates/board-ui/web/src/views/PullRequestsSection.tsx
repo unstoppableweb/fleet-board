@@ -4,8 +4,9 @@ import { countEdits, registerDraft } from "../navGuard";
 import type { ItemController } from "../store/itemController";
 import { redactText } from "../safeLinks";
 import { PrChip } from "./PullRequests";
-import { addForm } from "./addForm";
+import { addForm, SectionAdd } from "./addForm";
 import { Button } from "../ui/Button";
+import { onItemAction, type ItemActionRequest } from "./itemActions";
 import { CloseIcon } from "../ui/icons";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
@@ -17,14 +18,14 @@ type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<u
  * message shows inline. Writes follow the
  * panel's rules (`write`, disabled while a reload is pending).
  */
-export function PullRequestsSection(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean; startAdding?: boolean }): JSX.Element {
+export function PullRequestsSection(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean; action: ItemActionRequest }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [input, setInput] = createSignal("");
   // A pull request typed and not added asks before a move or a session switch drops it (`navGuard.ts`).
   onCleanup(registerDraft("a pull request", () => input().trim() !== ""));
   const [invalid, setInvalid] = createSignal<string | null>(null);
   const adder = addForm();
-  if (p.startAdding) adder.openPolitely();
+  onItemAction(p.action, "prs", p.frozen, adder.openPolitely);
   const frozen = p.frozen;
   const refs = (): readonly string[] => {
     p.track();
@@ -56,15 +57,15 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
     void p.write("remove the pull request", setBusy, () => p.controller.removePullRequest(ref));
   };
   return (
-    <section class="item-section" aria-labelledby="item-prs-head" data-testid="pr-section">
+    <section class="item-section" aria-labelledby="item-prs-head" data-testid="pr-section" hidden={refs().length === 0 && !adder.open() && input().trim() === ""}>
       <div class="section-head">
         <h3 id="item-prs-head">
           Pull requests <span class="muted" data-testid="pr-count">{refs().length}</span>
         </h3>
         <span class="spacer" />
-        <Button variant="secondary" size="sm" testid="pr-open" ref={adder.button} aria-expanded={adder.open()} disabled={frozen()} onClick={adder.toggle}>
-          Add PR
-        </Button>
+        <Show when={!frozen() && (refs().length || adder.open())}>
+          <SectionAdd label="Add pull request" testid="pr-open" adder={adder} />
+        </Show>
       </div>
       <Show when={refs().length > 0}>
         <ul class="item-prs" data-testid="item-prs">

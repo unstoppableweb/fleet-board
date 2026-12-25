@@ -31,6 +31,7 @@ interface Account {
 export const Navigation = createContext<{
   favoritesInbox: InboxUi | null;
   loadBoards(): void;
+  notify(text: string): void;
   bind(next?: Account, previous?: Account): void;
 }>();
 
@@ -53,6 +54,7 @@ export function Shell(props: {
   isCurrent: (hash: string) => boolean;
   alias?: string;
   onUnauthorized: () => void;
+  notify: (text: string) => void;
   children: JSX.Element;
 }): JSX.Element {
   const desktop = matchMedia("(min-width: 900px)");
@@ -154,6 +156,7 @@ export function Shell(props: {
       favoritesInbox: agent && hasFavorites(manifest) ? inbox : null,
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
       loadBoards,
+      notify: props.notify,
     }}>
       <div class="shell">
         <div class="nav-slot" hidden={!navVisible()} role={drawer() ? "dialog" : undefined}

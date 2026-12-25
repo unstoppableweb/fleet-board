@@ -35,7 +35,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/lint/` | the design lint, a dev-only package (stylelint, ESLint with typescript-eslint on TypeScript 6, the ratchet `baseline.json`, the disable allowlist); `build-ui.sh` runs it; see docs/design/lint.md |
 | `crates/board-ui/web/src/ui/` | the shared primitives (DESIGN.md, `docs/design/primitives.md`): `Button`, `Menu` (`MenuList`, `Menu`, `MenuButton`), `Combobox`, `Select`, `Popover` with `place.ts`, `Chip`, `StatusGlyph` and `PriorityIcon`, `Badge`, `Count` and `Dot`, `TextField` and `TextArea`, `Notice`, `ConfirmDialog`, `Tooltip`, `Tabs`, and the shortcut registry (`shortcuts.ts`); each file imports its own CSS (token roles only), so only what the app uses is bundled; `catalogue/` is the headless catalogue page, built on its own (`vite.catalogue.config.ts`, never shipped) |
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
-| `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
+| `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's lazy dependency section), `ItemFields` (the panel's lazy free-form fields), `ItemActionsMenu` (the lazy More actions menu shared by item pages), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
 | `crates/board-ui/web/src/views/files/AttachmentTree.tsx`, `views/attachmentTree.ts`, `views/attachmentName.ts` | The lazy tree groups and searches files by `path ?? name` with `attachment.paths`. Tab labels use the leaf `name`. Blob downloads use the daemon's `Content-Disposition` filename. |
 | `crates/board-ui/web/src/store/attachmentPreview.ts` | Only the lazy preview loads the JSON formatter, content type checks, size limits and tab navigation helper. |
@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 166,780 B**: what a typical task open loads (the first load,
+- **Task content ≤ 166,911 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 166,780 B
-  content cap (166,680 B measured with the header link, plus 100 B of room).
+  Count all other files against the 166,911 B
+  content cap (166,811 B measured with the header link, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -195,17 +195,19 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 381,586 B** (about 372.6 KB) covers all JS and CSS in
+- **Total at most 384,782 B** (about 375.8 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total with the board picker (381,486 B), plus
-  100 B of room. Main measured 376,698 B with board identity before the picker.
-  The prior cap (370,495 B) used 370,395 B with deferred drag and the
-  move-message dialog in the entry bundle, plus 100 B of room.
+  The cap uses the measured total with the board picker (384,682 B), plus
+  100 B of room. The shared right column measured 379,945 B. Before it,
+  main measured 376,698 B with board identity and used a cap of 376,798 B.
+  Before board identity, main measured 371,832 B. Earlier caps used
+  371,867 B with multiple waits and 370,395 B with deferred drag and the
+  move-message dialog, with 100 B of room in each.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
@@ -305,12 +307,7 @@ longer serves). Today: **the item panel** (`ItemPanel.tsx` with
 `store/itemController.ts`, `store/item.ts`, `store/feed.ts`, its fields,
 the light "Waiting on" section (`WaitingShell.tsx`; the
 full `WaitingSection.tsx` is a chunk of its own, loaded when the task waits
-or on "Ask…": the ItemPanel split, so a typical open loads
-less), the light "Dependencies" and "Fields" sections (`DependenciesShell.tsx`
-and `ItemFieldsShell.tsx`, with `lazySection.ts`; the full `Dependencies.tsx`
-and `ItemFields.tsx` are chunks of their own, loaded when the task has a
-dependency or a dependent, or the item a field, or on Add or "Add field";
-pointing at or focusing the button starts the load: the ItemPanel headroom)
+or on "Ask…"), the right column's lazy sections and `ItemActionsMenu`
 and attachment controls; loaded the first time a card or an
 item link opens, so first paint is the board alone: its cards, counts,
 pull-request chips, attachment counts, presence dots and the "Waiting on
@@ -1472,18 +1469,18 @@ activity feed (history with values and comments interleaved by time; see
   There is one kind of comment: no kind picker, and a
   `progress` note from an older client renders exactly like a comment (no
   label, no border; history says "commented").
-- Priority (`item-priority`): a select of the levels in
+- Priority (`item-priority`): a menu of the levels in
   Linear's order (No priority, Urgent, High, Medium, Low; a level this
   client does not know shows as "Unknown" until changed) with the level's
   `PriorityIcon`, editable like the owner picker: disabled while a write or
   a reload is pending, refusals worded like the other writes (a non-member
   gets the join prompt). `update_item { priority }` with one idempotency key
   per choice (`DraftKey`: a retry of the same choice replays its answer) and
-  the item's version as `if_version`, sent by the pickers' write queue (a
-  conflict reads the item again; `setPriority` requires the version). The
+  the displayed item's version as `if_version`. A conflict reads the item
+  again before the panel accepts another pick. The
   e2e priority path checks it on the wire. The answer applies
   on its timeline and the live `item_updated` by the card's version rule;
-  after a failure the select shows the item's priority again.
+  after a failure the row shows the item's priority.
 - Pickers: owner (`set_owner`) and subscribers (`add_subscribers`,
   `remove_subscribers`) from `list_agents` (active agents; the owner is not
   offered as a subscriber), and Watch / Unsubscribe for the signed-in human (hidden
@@ -1801,9 +1798,8 @@ UI ships with its daemon).
   `aria-label="Blocked by N open dependencies"`; the card's own label names
   the block too), nothing when it is 0 or absent. Cards follow
   `item_updated { fields: [open_deps] }` by version like any card change.
-- **Panel** (`DependenciesSection`, below the PR section; a lazy chunk behind
-  the light `DependenciesShell.tsx`, loaded when the task has a dependency or
-  a dependent, or on Add): `detail.dependencies`
+- **Panel** (`DependenciesSection`, in the right column, loaded when the task
+  has a dependency or a dependent, or on Add dependency): `detail.dependencies`
   from `get_item` (`dep-entry`, `data-dep`, `data-done`: ✓ or ○, `#n Title`
   linking to that task's panel, its status chip). The list is detail-only
   (`store/item.ts`): an `item_updated` naming `dependencies`, `open_deps` or
@@ -2857,8 +2853,8 @@ reclassified) carries no version bump, so the board and panel stores accept
 it at an equal version and change only the category.
 
 **Item fields** (`views/ItemFields.tsx`, `itemFields.ts`; shown when the
-manifest has `item.fields`; a lazy chunk behind the light `ItemFieldsShell.tsx`,
-loaded when the item has a field or on "Add field"): the panel lists the item's fields as plain text
+manifest has `item.fields`; a lazy chunk loaded when the item has a field or
+on "Add field"): the panel lists the item's fields as plain text
 and adds, edits and removes them with `update_item { set_fields |
 unset_fields }` and the card's `if_version`, retrying once after a version
 conflict only while the field still holds the value the edit started from
@@ -3129,14 +3125,13 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
     read again).
   - **Priority**: above.
   - **Owner** (`owner-me` "Assign to me", `owner-none`, `owner-option`): the
-    board's active agents. The menu opens at once with its two quick rows;
-    the agents join when they are read (once per page). From a card, `set_owner` with `if_owner` (the
+    board's active agents. Card menus share a directory read and can
+    refresh it on reopening. The panel uses its current directory. From a card, `set_owner` with `if_owner` (the
     owner as shown): another agent's item is never taken over from a card;
     the refusal says "Someone else owns demo#4 now. Open the task to take it
-    over." The panel's owner select keeps its take-over confirmation, and
-    `A` there opens the menu at the select, writing through the same path.
-    The panel's Priority and Owner selects and `I` pick through the queue
-    too.
+    over." The panel's Owner row and `A` open the same menu.
+    Its take-over confirmation stays open through a refresh. A change of
+    owner or access closes the question and gives the reason.
   - **Labels** (`label-option`, `label-group`): multi-select (the menu stays
     open). A label group is a nested submenu of radio rows: picking another
     label of the group swaps it in (the daemon's exclusive groups). A
@@ -3147,47 +3142,30 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
     (`create_label`), then applied; a name another session took meanwhile is
     read back from `list_labels` and used. A name the board already has in
     another group (or a grouped label named as the group) is refused, never
-    reused: names are unique on a board. An inline creation is one write in
-    the queue from the pick, its catalog writes included. A group shows its
+    reused: names are unique on a board. The same choice runs the catalog
+    writes and applies the label. A group shows its
     labels that apply to the item even when the group label itself applies
     to the other kind.
   - **Project and parent** (`project-option`, `parent-option`,
     `project-none`, `parent-none`): #27's title search (`find_items`
     through `searchItems`), this board first; "No project" / "No parent"
     detaches.
-- **Write order** (`properties/queue.ts`, a race guard): every picker write
-  of an item (a card's menus and keys, the panel's menus and selects) goes
-  through one queue per item, one at a time, in pick order, across menus,
-  surfaces and reopenings.
-  - A pick shows at once (the menu's check), until the item shows a version
-    at or after the write's answer. So a pick back to the value the item
-    shows is still sent while an earlier pick is unseen: it undoes it (the
-    answer can come before the event).
-  - A write is bound to the board the pick was made on. Before it is sent,
-    the queue waits (at most 2 s) until the item shows the previous write,
-    reads the item again when what it shows is older than the queue knows,
-    checks the board, and sends the item's version as `if_version`.
-  - A version conflict reads the item again. On another board, the write is
-    dropped ("demo#4 moved to another board, so the change was not sent").
-    The panel shows it even when the panel that showed it was replaced by
-    the one that follows the task to its new board (an item's notices are
-    kept by item id for 10 s; a closed panel's notice goes with it).
-    A status is never sent again. Another property is sent once more only
-    if it still holds the value the pick was made against (labels are
-    deltas: sent again); else the refusal shows and the other change stays.
-  - Labels, project and parent go over the board's RPC: closing the panel
-    does not cancel them. Status, priority and owner from the panel go
-    through its controller (which applies the answer at once): closing the
-    panel aborts one in flight, and one still queued then fails.
-- **Redaction**: names, titles, the group count, the typed filter and the
-  creation row are shown through `redactText`, in `data-*` attributes too:
-  an access link or a board-format token in them never reaches the page.
-  Raw values stay in memory for matching and writes.
-- **Panel**: Status is a button (`status-edit`, the name in `item-status`);
-  Labels show their chips and a `labels-edit` button ("Add label" when
-  none); a task's Project and Parent rows always show, with `project-edit`
-  and `parent-edit`. Priority and Owner keep their selects (disabled while
-  a write is in flight). Refusals show as the panel's notices.
+- **Writes**: card pickers use the existing per-item queue
+  (`properties/queue.ts`). Task and project panels use one in-flight
+  property write. Their rows disable during a write or refresh and while
+  card choices are pending for the item. An open picker keeps its filter
+  and shows “Saving…” while its choices wait. A refresh updates the
+  current choice and item version before it enables picks again.
+  A pick uses the displayed item version at the time of selection. A
+  refusal shows by the property. The panel applies successful answers
+  before their events arrive.
+- **Input**: menu searches and inline creation share a query check.
+  Search requests use the normalized text. Creation accepts complete
+  valid input. Names, titles and the typed filter are shown through
+  `redactText`, including when used in attributes.
+- **Panel**: the menus edit status, priority, owner, labels, project,
+  parent and estimate. Due and target dates use the date picker.
+  Subscriber actions use the same write state and version precondition.
 - **Shortcuts** (the registry, scope `card`): `S` status, `P` priority, `A`
   owner, `I` assign to me (at once), `L` labels, `Shift P` project. They act
   on the focused card; else on the open item when focus is in its panel;
@@ -3197,8 +3175,7 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
   project does nothing (a project has no project).
 - **Linear**: followed: the keys, the menus' shape, groups as submenus,
   inline creation, "Assign to me". Departures: a card never takes an item
-  over from its owner (the panel asks first); the panel keeps the Priority
-  and Owner selects; parent has no key (Linear's is a command-menu action).
+  over from its owner (the panel asks first); Parent is a More actions item.
 
 ## Unified view
 

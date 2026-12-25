@@ -13,11 +13,9 @@
 // links to its panel there, and a "Blocks" list shows `get_item`'s
 // `dependents` (the tasks waiting on this one, any board).
 //
-// A lazy chunk (the ItemPanel headroom): the panel shows a
-// light heading (`DependenciesShell.tsx`) until the task has a dependency or
-// a dependent, or the viewer chooses Add (`startAdding`: the form opens).
 import { createResource, createSignal, For, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
+import { onItemAction, type ItemActionRequest } from "./itemActions";
 import type { BoardSummary, DependencyRef, Rpc } from "../api/types";
 import { itemHash } from "../route";
 import { cycleDependency, dependencyRef, errorCode, type ItemController } from "../store/itemController";
@@ -26,7 +24,7 @@ import { allBoards } from "./BoardPicker";
 import { redactText } from "../safeLinks";
 import { ItemPicker, looksLikeRef } from "./relationPicker";
 import { capped } from "./capped";
-import { addForm } from "./addForm";
+import { addForm, SectionAdd } from "./addForm";
 import "./panelStyles";
 import { CloseIcon } from "../ui/icons";
 import { StatusGlyph } from "../ui/StatusGlyph";
@@ -63,16 +61,12 @@ export function DependenciesSection(p: {
   rpc: Rpc;
   /** Rows a list shows before "Show N more" (the task page's gutter); none: every row. */
   cap?: number;
-  /** The shell's Add was chosen: open the form, with the focus in its input. */
-  startAdding?: boolean;
+  action: ItemActionRequest;
 }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [input, setInput] = createSignal("");
   const adder = addForm();
-  // The shell's Add was chosen before this chunk loaded. Open the form; take the
-  // focus only if it is still free (the shell's button is gone, so on <body>): a
-  // viewer who moved on meanwhile keeps their place (PR #150 review run 1).
-  if (p.startAdding === true) adder.openPolitely();
+  onItemAction(p.action, "deps", p.frozen, adder.openPolitely);
   const [invalid, setInvalid] = createSignal<string | null>(null);
   // The other boards for the select, read once per panel; on failure only this board is offered (`ops#12` still works).
   const [boards] = createResource(
@@ -171,8 +165,10 @@ export function DependenciesSection(p: {
       <span class="sr-only">{dep.done ? "(done)" : "(open)"}</span>
     </>
   );
+  const visible = (): boolean => deps().length > 0 || dependents().length > 0 || adder.open();
   return (
-    <section class="item-section" aria-labelledby="item-deps-head" data-testid="deps-section">
+    <section class="item-section" aria-label="Dependencies" data-testid="deps-section" hidden={!visible()}>
+      <Show when={visible()}>
       <div class="section-head">
         <h3 id="item-deps-head">
           Dependencies <span class="muted" data-testid="deps-count">{deps().length}</span>
@@ -183,10 +179,11 @@ export function DependenciesSection(p: {
           </span>
         </Show>
         <span class="spacer" />
-        <Button variant="secondary" size="sm" testid="dep-open" ref={adder.button} aria-expanded={adder.open()} disabled={frozen()} onClick={adder.toggle}>
-          Add
-        </Button>
+        <Show when={!frozen()}>
+          <SectionAdd label="Add dependency" testid="dep-open" adder={adder} />
+        </Show>
       </div>
+      </Show>
       <Show when={deps().length > 0}>
         <ul class="item-deps" data-testid="item-deps">
           <For each={depRows.shown()}>

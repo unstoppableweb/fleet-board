@@ -568,6 +568,7 @@ impl<'a> HostedGate<'a> {
             | StoreError::TokenInText { .. }
             | StoreError::SnapshotRequired
             | StoreError::Unavailable(_)
+            | StoreError::WriteOutcomeUnknown
             | StoreError::SchemaMismatch(_)
             | StoreError::Unsupported(_)
             | StoreError::QueryBudget(_)
@@ -647,6 +648,7 @@ impl<'a> HostedGate<'a> {
             | StoreError::TokenInText { .. }
             | StoreError::SnapshotRequired
             | StoreError::Unavailable(_)
+            | StoreError::WriteOutcomeUnknown
             | StoreError::SchemaMismatch(_)
             | StoreError::Unsupported(_)
             | StoreError::QueryBudget(_)

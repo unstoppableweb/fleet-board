@@ -11,6 +11,7 @@ import { BoardView } from "./views/BoardView";
 import { createInbox } from "./views/Inbox";
 import { createPresence } from "./views/Presence";
 import { createWaiting } from "./views/Waiting";
+import { createToast } from "./views/Topbar";
 import { lazyPanel } from "./views/lazy";
 import { arrivedAt, guardMark, historyIndex, indexedState, navigateAnyway, navigationBlocked, setLeavePrompt, setRelocator, traverseAnyway, unsavedOnUnload, unsavedPlaces, type Leave } from "./navGuard";
 import { pushAddress, replaceAddress } from "./egress";
@@ -76,8 +77,6 @@ export function Unauthorized(): JSX.Element {
     </div>
   );
 }
-
-const TOAST_MS = 5000;
 
 /**
  * A `#token=` link waiting for the viewer's choice: its
@@ -175,12 +174,10 @@ export function App(): JSX.Element {
   // The board settings page shares the task view's key: opening it keeps the view mounted.
   const settings = createMemo(() => current().settings);
   const unifiedItem = createMemo(() => current().unifiedItem, null, { equals: sameItem });
-  /** The 403 toast's text, null when hidden. */
-  const [forbidden, setForbidden] = createSignal<string | null>(null);
+  const { notify, dispose: disposeToast, view: toast } = createToast("alert", true, "forbidden");
+  onCleanup(disposeToast);
   /** Where the viewer asked to go while drafts were unsaved: the unsaved-changes question is open. */
   const [leaving, setLeaving] = createSignal<Leave | null>(null);
-  let forbiddenTimer: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(forbiddenTimer));
 
   let stopRestoring = (): void => undefined;
   onCleanup(() => stopRestoring());
@@ -192,9 +189,7 @@ export function App(): JSX.Element {
       // A 403 leaves the session intact: the agent is known, only this action is refused.
       created.onForbidden = (reason) => {
         if (sessions.client !== created) return;
-        setForbidden(reason === ADMIN_REQUIRED ? "Only board admins can do that on this board." : "Not allowed: this agent may not do that.");
-        clearTimeout(forbiddenTimer);
-        forbiddenTimer = setTimeout(() => setForbidden(null), TOAST_MS);
+        notify(reason === ADMIN_REQUIRED ? "Only board admins can do that on this board." : "Not allowed: this agent may not do that.");
       };
       // A stream (re)connecting means the daemon is back: ask hello again if it never answered.
       created.onStreamConnected = () => {
@@ -696,6 +691,7 @@ export function App(): JSX.Element {
           const picker = () => BoardPicker(shared);
           return (
             <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()}
+              notify={(text) => { if (sessions.client === c) notify(text); }}
               listedItem={!!unifiedItem() && canList(current().view)} isCurrent={isCurrent} onUnauthorized={unauthorized}>
               <Show when={current().board ?? current().view} keyed fallback={picker()}>
                 {(view) => {
@@ -759,11 +755,7 @@ export function App(): JSX.Element {
         </div>
       )}
     </Show>
-    <Show when={forbidden()}>
-      <div class="toast" role="alert" data-testid="forbidden">
-        {forbidden()}
-      </div>
-    </Show>
+    {toast()}
     </>
   );
 }

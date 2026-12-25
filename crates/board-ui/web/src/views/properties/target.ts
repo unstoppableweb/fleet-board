@@ -2,9 +2,8 @@
 // card adapter writes through the board's RPC and lets the board's events
 // update the card (the status move stays the board's optimistic move); the
 // item panel builds its own target on its write paths (ItemPanel.tsx).
-// The pickers send every write through the item's queue (`queue.ts`), which
-// gives each one its `if_version`. Every write carries a fresh idempotency
-// key. Lazy (the pickers' chunk).
+// The panel captures the version at the pick. Cards send picks through
+// `queue.ts`. Lazy (the pickers' chunk).
 import { isApiError, newIdempotencyKey } from "../../api/client";
 import type { ItemCard, ItemKind, Label, LabelId, Priority, Rpc, Status, StatusId, UpdateItemParams } from "../../api/types";
 import { boardMembershipGuidance } from "../../features";
@@ -66,8 +65,7 @@ export function refusalText(error: unknown, what: string, ref: string, selfJoinA
  * plain name in one write (`create_missing`), `Group/Name` as the group (found
  * or created), then the label in it, then applied. A name another session
  * took meanwhile is read back and used. Not atomic: a failure part-way leaves
- * at most an unused label. The menu runs it as one write in the item's queue,
- * the catalog writes included, so a later pick never overtakes it.
+ * at most an unused label. The catalog writes are part of the same pick.
  */
 export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVersion: number, fresh?: ItemCard): Promise<ItemCard | void> {
   const send = target.write.labels;
@@ -77,14 +75,18 @@ export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVe
     if (label.group !== group) throw new Error(`a label with that name already exists ${label.group === undefined ? "outside the group" : "in another group"}`);
     return label;
   };
+  const requireAvailable = (): void => {
+    if (target.unavailable?.()) throw new Error("The item is unavailable.");
+  };
   const ensure = async (name: string, group?: LabelId): Promise<Label> => {
-    if (target.unavailable?.()) throw new Error("The board is unavailable.");
+    requireAvailable();
     const known = labelByName(target.labels(), name);
     if (known) return fits(known, group);
     try {
       return (await target.rpc("create_label", { board: target.boardId, name, ...(group ? { group } : {}) })).label;
     } catch (error) {
       // Created meanwhile (by another session): read the catalog back.
+      requireAvailable();
       const listed = await target.rpc("list_labels", { board: target.boardId, limit: 500 });
       const found = labelByName(listed.items, name);
       if (found) return fits(found, group);
@@ -93,7 +95,7 @@ export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVe
   };
   const group = await ensure(parsed.group);
   const label = await ensure(parsed.name, group.id);
-  if (target.unavailable?.()) return;
+  requireAvailable();
   return send({ add: [label.id], remove: [] }, ifVersion, fresh);
 }
 

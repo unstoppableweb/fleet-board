@@ -3862,6 +3862,66 @@ async fn scoped_fixture_board(
         .id)
 }
 
+#[tokio::test]
+async fn live_feeds_request_ordered_replay_after_an_unknown_outcome() -> TestResult {
+    use board_core::Seq;
+    use board_store::{DrainStatus, FeedError};
+    use std::time::Duration;
+    use test_support::CommitFault;
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "feed-replay").await?;
+    let item = store
+        .create_item(&admin, task_input(board, "First task")?, None)
+        .await?
+        .value
+        .item;
+    let mut feed = store.feed();
+    let mut inbox = store.inbox_feed();
+    let cursor = store.head().await?;
+
+    test_support::fail_next_revoking_commit(&store);
+    let result = store
+        .delete_item(&admin, item.id, false, false, Precondition::default())
+        .await;
+    assert!(matches!(result, Err(StoreError::Unavailable(_))));
+    assert_eq!(feed.drain_ready(1), DrainStatus::Idle);
+    assert_eq!(inbox.drain_ready(1), DrainStatus::Idle);
+
+    test_support::set_commit_fault(&store, CommitFault::IoAfterCommit);
+    let result = store
+        .create_item(&admin, task_input(board, "Second task")?, None)
+        .await;
+    assert!(matches!(result, Err(StoreError::WriteOutcomeUnknown)));
+    let next = store
+        .create_item(&admin, task_input(board, "Third task")?, None)
+        .await?;
+
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::ZERO, feed.recv()).await,
+            Ok(Err(FeedError::Lagged(0)))
+        ),
+        "the event feed requests replay before the next event"
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::ZERO, inbox.recv()).await,
+        Ok(Err(FeedError::Lagged(0)))
+    ));
+    let _live = store.feed();
+    let replay = store
+        .events_after(&cursor, &EventFilter::default(), 10)
+        .await?;
+    let seqs: Vec<_> = replay.iter().map(|event| event.seq).collect();
+    assert_eq!(seqs, [Seq(cursor.seq.0 + 1), Seq(cursor.seq.0 + 2)]);
+    assert_eq!(seqs[1], next.cursor.seq);
+    Ok(())
+}
+
 /// The inbox scoping reads each message's item from the item's row: a
 /// message about an item that has no row has no item and board reference, as
 /// has a message about an item on a board without a grant. A direct message

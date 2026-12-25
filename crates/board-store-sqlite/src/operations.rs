@@ -3864,7 +3864,7 @@ impl Store for SqliteStore {
     }
 
     fn inbox_feed(&self) -> board_store::InboxFeed {
-        board_store::InboxFeed::new(self.inbox_feed.subscribe())
+        board_store::InboxFeed::from_messages(self.inbox_feed.subscribe())
     }
     async fn inbox_head(&self, agent: board_core::AgentId) -> Result<Cursor> {
         self.read(move |c, b| crate::inbox::head(c, b, agent)).await
@@ -4455,7 +4455,7 @@ impl Store for SqliteStore {
         self.store_id
     }
     fn feed(&self) -> EventFeed {
-        EventFeed::new(self.feed.subscribe())
+        EventFeed::from_messages(self.feed.subscribe())
     }
     fn redaction_generation(&self) -> board_store::RedactionGeneration {
         self.redaction.read()

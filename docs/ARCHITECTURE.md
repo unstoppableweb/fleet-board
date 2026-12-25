@@ -1903,6 +1903,9 @@ unauthenticated local-administrator Unix socket.
   `details: {"reason":"query_budget"}`. A page that waited for a free read
   connection until its deadline, and did not start, receives `unavailable`
   (retryable) with `details: {"reason":"query_busy"}` (see "Query items").
+- An unknown commit returns `unavailable` (503) with `details.outcome: "unknown"`.
+  The reply has `retryable: true` only if the request had an idempotency key.
+  Read the current state first. For a keyed retry, use the original key and arguments.
 - A keyed replay whose stored result a delete removed or replaced while
   the reply was prepared receives `unavailable` (not retryable) with
   `details: {"read_first":true}` (feature `error.read_first`): the client
@@ -2669,7 +2672,8 @@ changes nothing (setting what is already there) emits nothing and does not
 bump `version`. Two deliberate exceptions, both bookkeeping rather than
 board or inbox state:
 - an agent's `last_seen_at` is telemetry, updated at most once a minute, and
-  writes no event (it would be pure noise on every stream);
+  writes no event. If the stamp fails, the daemon logs `agent.touch.failed`
+  and continues the request.
 - the delivery outbox's attempt states (`pending`, `in_flight`, `retrying`,
   `delivered`, `cancelled`; §8.5) are the worker's own progress, changed on
   every attempt, and so is a degraded channel's probe schedule (and the
@@ -2934,6 +2938,7 @@ many rows and no per-row history is needed.
   as the change they describe. `seq` is assigned in commit order and is
   strictly increasing with no gaps visible to readers.
 - The writer publishes events in `seq` order **after** commit confirmation.
+  Every backend must provide the same publication order (§6).
   Each feed uses a bounded broadcast with capacity 4,096. A replay request
   takes one slot in the same queue as the events. It carries no data.
   `Lagged(0)` requests replay from the last cursor. A positive count reports
@@ -3090,10 +3095,10 @@ the writer raises `started` before a batch with a delete or a purge
 commits (such a job runs alone, §6), sets `committed` to that `started`
 value when the commit succeeds, and then sets `finished`. After a failed
 commit, the SQLite writer runs `ROLLBACK` before it sets `finished` and
-settles the read watches. If the transaction stays open, the counters
-and watches treat the batch as committed. The write still returns the
-commit error. A confirmed rollback advances `started` and `finished`
-but does not change `committed`. Readers use `committed_since(noted)`
+settles the read watches. An unknown outcome advances `committed` and ends
+the affected watches without an exception for an event number. A confirmed
+rollback advances `started` and `finished` and leaves `committed` as it was.
+Readers use `committed_since(noted)`
 with the `finished` value they noted before the read. A reader that waits
 registers for `Store::redaction_settled` before it checks these counters.
 The writer wakes all readers after it sets `finished`. Each
@@ -4279,7 +4284,7 @@ fn feed(&self) -> EventFeed;
 - **No backend types cross the trait.** Arguments and results are
   `board-core` / `board-store` types; `StoreError` is `NotFound`,
   `Conflict(ConflictReason)`, typed `Forbidden(ForbiddenReason)`, `Invalid`,
-  `Unavailable`, `SchemaMismatch(String)`,
+  `Unavailable`, `WriteOutcomeUnknown`, `SchemaMismatch(String)`,
   `Internal(String)` -- never a `rusqlite::Error`.
 - **Backend-neutral semantics** (the contract the conformance suite pins):
   1. every successful mutation writes its events in the same transaction,
@@ -4367,6 +4372,14 @@ One database file `$BOARD_HOME/board.db`.
   as a copy already delivered (§5 "Comment deletes"). A backend test pauses
   the writer to queue an edit and a delete into one window and checks the cut
   (`a_comment_delete_never_shares_a_writer_batch_with_an_edit`).
+- A failed `COMMIT` reports `WriteOutcomeUnknown` to each job if
+  `ROLLBACK` leaves the transaction open, or if `COMMIT` reports
+  `SQLITE_IOERR` or `SQLITE_FULL`. If the transaction stays open, the writer
+  exits and closes the connection. No more jobs run on that connection.
+  Other commit failures with a confirmed rollback are retryable
+  `unavailable`. For an unknown outcome, the writer requests replay on both
+  feeds before it replies. Subscribers read from their last cursors to get
+  any events and inbox notices that the database stored.
 - **Reads** run on a small pool of read-only connections (default 5) via
   `spawn_blocking`; each snapshot read is one read transaction (consistent
   with the cursor it returns).
@@ -6096,8 +6109,10 @@ and advisory lock key). At commit:
   apply on the server. The stale transaction keeps the row lock of
   `settings.postgres_write_lock` to its end, so that write is ordered
   before the first write of a successor.
-- A COMMIT with a disrupted reply leaves the caller without a
-  result.
+- A COMMIT without proof of success or rollback returns
+  `StoreError::WriteOutcomeUnknown`. This includes a COMMIT reply with
+  SQLSTATE `57014` (query cancel). The writer closes the session
+  and signals both feeds to resync.
 
 `WriteFence::trip` changes the state and notifies the attached arm on
 its first call only. `boardd migrate` checks the fence flag before its
@@ -6188,9 +6203,13 @@ It takes `FOR SHARE` on the workspace write lock row in a separate
 `READ COMMITTED` transaction and checks the store ID and schema version.
 The writer holds this row `FOR UPDATE` until its transaction ends. The
 reader commits, marks only the observed generation as settled and checks
-again. The barrier uses the query deadline or a five-second limit.
-Only a successful barrier permits replay in a fresh `REPEATABLE READ`
-snapshot. A stream that cannot read the log ends before any later event.
+again. One reader runs the barrier. Other readers share its result.
+The barrier uses the query deadline or a five-second limit. Readers reuse
+a failure for 250 ms. A reader session returns to the pool after a
+successful rollback and health check.
+A successful barrier permits replay in a fresh `REPEATABLE READ` snapshot.
+The store sets the stream recovery limit, if any, for permit waits and log
+reads (five seconds for PostgreSQL).
 
 Performance runbook for `PgStore`: on a disposable PostgreSQL
 17 server with the store grants, open one `PgStore` per simulated process and
@@ -6509,9 +6528,9 @@ board admin backup <dir>                                # local administrator: a
   `details.outcome: "unknown"`, exit 9. That is the safe side too: a keyed
   retry replays, and an unkeyed caller learns that it may have applied.
 
-  An agent keys `next`, `claim` and `create` with a key derived from the work
-  item, so a retry after exit 9 replays the recorded result instead of acting
-  twice.
+  An agent keys `next`, `claim` and `create` before the first request.
+  After exit 9, read the current state first. If you retry a keyed write,
+  use the original key and arguments.
 
   A command that needs an identity and finds none fails with exit 7 and a
   hint to run `board agent register`.
@@ -6543,11 +6562,11 @@ on the owner event; message options accept `-` to read stdin.
     `urgent_sender_required` (an urgent send by an agent outside
     `delivery.urgent_senders`), or a refused `settings` change), `8` not a member of the board (the hint
     names `board board join`) or `conflict/too_many_aliases` (release an
-    alias before renaming), `9` unknown outcome (the client timed out,
-    error code `timeout`, or the connection broke after the request was
-    sent, `unavailable`; both with `details.outcome: "unknown"` and
-    `retryable: true`),
-    `64` usage or invalid request (EX_USAGE, clap's parse errors included);
+    alias before renaming), `9` unknown outcome (`timeout` or
+    `unavailable` with `details.outcome: "unknown"`). The daemon's
+    unknown commit reply has `retryable: true` only for a request with
+    an idempotency key.
+  - `64` usage or invalid request (EX_USAGE, clap's parse errors included).
   - usage errors used to exit `2`. They exit `64` now, so `2` only means a
     wait's condition was met, and `asyncRewake` hooks that wake on `2` need no
     change.
@@ -6819,20 +6838,22 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 166,780 B together
-  (166,680 B measured with the header link, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 166,911 B together
+  (166,811 B measured with the header link, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 381,586 B (about 372.6 KB)
+  and the total JS and CSS stays at or below 384,782 B (about 375.8 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The cap uses the measured total with the board picker (381,486 B), plus
-  100 B of room. Main measured 376,698 B with board identity before the picker.
-  The prior cap (370,495 B) used 370,395 B with deferred drag and the
-  move-message dialog in the entry bundle, plus 100 B of room.
+  The cap uses the measured total with the board picker (384,682 B), plus
+  100 B of room. The shared right column measured 379,945 B. Before it,
+  main measured 376,698 B with board identity and used a cap of 376,798 B.
+  Before board identity, main measured 371,832 B. Earlier caps used
+  371,867 B with multiple waits and 370,395 B with deferred drag and the
+  move-message dialog, with 100 B of room in each.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
@@ -6946,7 +6967,10 @@ its 250 ms budget is left out of that reply).
   decide, not the status code), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
   lost or timed out is `unavailable` with `details.outcome: "unknown"` and
-  `retryable: false`. `board mcp` retries a keyed change once with the same
+  `retryable: false`. For any unknown write outcome, read the current state
+  first. If you retry a keyed write, use the original key and arguments.
+  A store reply with `details.outcome: "unknown"` has `retryable: true` only
+  if the request had an idempotency key. `board mcp` retries a keyed change once with the same
   key after a lost or a stalled reply. After a first attempt that may have
   applied, only a success or a replay of the same key resolves the outcome;
   every other end keeps `details.outcome: "unknown"` (and
@@ -7358,6 +7382,12 @@ pending | retrying → cancelled
   `daemon_status` fields `delivery_held` (channels now held) and
   `delivery_unresolved` (failed or cancelled reaps since daemon startup).
   These process-local counts start at zero and do not produce store events.
+  PostgreSQL reports `delivery_skipped` for distinct outbox rows with unreadable
+  data. The claim keeps the row and records a bookkeeping marker in workspace settings.
+  The channel waits for repair of the stored data. An administrator can repair a source event with its original data.
+  Channel replacement and agent disable cancel queued deliveries on the affected channels.
+  Each new marker permits one warning with the delivery sequence and channel ID.
+  **Log limit.** A daemon stop between marker commit and logging can omit the warning. The count stays correct.
 - **Degraded channels.** Three consecutive dead batches (or one batch
   refused as `unauthorized_caller`, see Failure reasons) mark the channel
   `degraded` (shown with its next probe by `board agent show`) and pause

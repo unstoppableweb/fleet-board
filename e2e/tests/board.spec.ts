@@ -16,6 +16,7 @@ import {
   moveItem,
   newAgent,
   openBoard,
+  pickItemAction,
   readState,
   rpc,
   uniqueSlug,
@@ -550,7 +551,8 @@ test("an open move dialog rejoins the source board in place", async ({ page }) =
   const submit = dialog.getByTestId("move-board-submit");
   const join = dialog.getByRole("button", { name: "Join board", exact: true });
   const openMove = async () => {
-    await panel.getByTestId("item-move-board").click();
+    await waitForDrag(card(page, `${source}#${item.number}`));
+    await panel.getByTestId("item-board").click();
     await dialog.getByTestId("move-board-target").click();
     await page.keyboard.type(target);
     await page.locator(`.ui-menu-row[data-row-id="${targetId}"]`).click();
@@ -897,7 +899,7 @@ test("a membership refusal keeps comment files and their upload keys", async ({ 
   expect(uploads[1].key).toBe(uploads[0].key);
 });
 
-test("a queued label creation is dropped when the open item loses membership", async ({ page }) => {
+test("label creation stays disabled when a write is held and membership ends", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "queued-membership");
   const visitor = await newAgent(state, "label-visitor", "human");
@@ -910,7 +912,7 @@ test("a queued label creation is dropped when the open item loses membership", a
   const writes: string[] = [];
   await page.route("**/api/v1/rpc", async (route) => {
     const request = route.request().postDataJSON();
-    if (request?.method === "create_label") writes.push(request.method);
+    if (request?.method === "create_label" || (request?.method === "update_item" && request.params?.create_missing)) writes.push(request.method);
     if (request?.method !== "update_item" || !request.params?.add_labels?.includes(label.id)) return route.continue();
     const response = await route.fetch();
     await held;
@@ -921,18 +923,20 @@ test("a queued label creation is dropped when the open item loses membership", a
     await card(page, ref).click();
     const panel = page.getByTestId("item-panel");
     await panel.getByTestId("labels-edit").click();
-    await page.getByTestId("labels-menu").getByTestId("label-option").filter({ hasText: "bug" }).click();
+    const menu = page.getByTestId("labels-menu");
+    await menu.getByRole("searchbox").fill("bu");
+    await menu.getByTestId("label-option").filter({ hasText: "bug" }).click();
     await expect.poll(async () => (await getItem(state, ref)).item.labels).toEqual([label.id]);
-    await page.keyboard.type("Type/Regression");
-    await page.getByRole("menuitem", { name: "Create “Type/Regression” (group/label)" }).click();
+    const create = menu.getByRole("menuitem", { name: "Create label “bu”" });
+    await expect(create).toBeDisabled();
+    await create.dispatchEvent("click");
     await rpc(state, "leave_board", { board }, visitor);
     await expect(panel.getByTestId("item-join")).toBeVisible();
   } finally {
     release();
   }
-  // The queue may wait up to two seconds for the preceding write's version.
-  await page.waitForTimeout(2500);
-  expect(writes, "The queued label creation sends no write after leaving").toHaveLength(0);
+  await expect(page.getByTestId("labels-menu")).toHaveCount(0);
+  expect(writes, "Label creation sends no write after leaving").toHaveLength(0);
 });
 
 test("a pending owner confirmation does not open after the viewer leaves the board", async ({ page }) => {
@@ -953,10 +957,15 @@ test("a pending owner confirmation does not open after the viewer leaves the boa
   try {
     await openBoard(page, state, board, visitor);
     await card(page, `${board}#${item.number}`).click();
-    await panel.getByTestId("owner-picker").selectOption(visitor.agent.id);
+    await panel.getByTestId("owner-picker").click();
+    await page.getByTestId("owner-me").click();
     await requested;
     await rpc(state, "leave_board", { board }, visitor);
     await expect(panel.getByTestId("item-join")).toBeVisible();
+    await expect(panel.getByTestId("item-board")).not.toHaveAttribute("aria-haspopup", "dialog");
+    await panel.getByTestId("item-actions").press("Enter");
+    const menu = page.getByTestId("item-actions-menu");
+    await expect(menu.getByRole("menuitem")).toHaveText([/Copy ID/, /Copy branch name/, /Copy link/]);
   } finally {
     release();
   }
@@ -1041,6 +1050,14 @@ test("an access-end reload keeps the history positions and shows the notice", as
   await expect(panel.getByTestId("item-title")).toHaveText(title);
   await draft.click();
   await draft.pressSequentially("A draft that quotes the open task");
+  await pickItemAction(page, "action-links");
+  const linkForm = panel.getByTestId("link-form");
+  const linkTarget = linkForm.getByTestId("link-target");
+  const draftLink = "https://example.com/draft-link";
+  await linkTarget.fill(draftLink);
+  await panel.getByTestId("item-priority").click();
+  const priorityMenu = page.getByTestId("priority-menu");
+  await expect(priorityMenu).toBeVisible();
   const taskUrl = `${boardUrl(state, board)}/i/${item.number}`;
   const taskEntry: number = await page.evaluate(() => history.state.i);
   const atEntry = (i: number) => expect.poll(() => page.evaluate(() => history.state.i)).toBe(i);
@@ -1053,6 +1070,8 @@ test("an access-end reload keeps the history positions and shows the notice", as
   stream.end();
   await expect(page.getByTestId("out-of-sync")).toBeAttached();
   await expect(draft).toHaveText("A draft that quotes the open task");
+  await expect(linkTarget).toHaveValue(draftLink);
+  await expect(priorityMenu).toBeVisible();
   expect(reloads).toBe(0);
 
   await rpc(state, "leave_board", { board }, visitor);
@@ -1060,6 +1079,8 @@ test("an access-end reload keeps the history positions and shows the notice", as
   await expect.poll(() => reloads, { timeout: 10_000 }).toBe(1);
   await expect(page.getByTestId("connecting")).toBeVisible();
   await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+  await expect(linkForm).toHaveCount(0);
+  await expect(priorityMenu).toHaveCount(0);
   await expect(page).toHaveURL(taskUrl);
   await atEntry(taskEntry);
   await page.goBack();
@@ -1079,6 +1100,8 @@ test("an access-end reload keeps the history positions and shows the notice", as
   await expect(page).toHaveURL(taskUrl);
   await atEntry(taskEntry);
   await expect(notice).toBeVisible();
+  await expect(linkForm).toHaveCount(0);
+  await expect(priorityMenu).toHaveCount(0);
   expect(reloads).toBe(1);
 });
 

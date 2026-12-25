@@ -585,6 +585,15 @@ fn active<T>(tx: Option<T>) -> T {
 }
 
 impl Tx<'_> {
+    /// Bounds the writer's wait for a COMMIT reply.
+    pub(super) fn commit_bounded(self) -> Result<(), Error> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let timer = watchdog(self.runtime, self.driver, deadline);
+        let result = self.commit();
+        timer.abort();
+        result
+    }
+
     fn prepared<T>(
         &mut self,
         sql: &str,

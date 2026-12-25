@@ -97,7 +97,7 @@ impl Outcome {
 
 enum JobError {
     Known(StoreError),
-    Uncertain(StoreError),
+    Uncertain,
 }
 
 impl From<StoreError> for JobError {
@@ -111,9 +111,23 @@ type Work = Box<dyn FnOnce(&mut PgClient, &Recovery) -> Result<Outcome, JobError
 struct Recovery {
     issued: AtomicU64,
     settled: AtomicU64,
+    barrier: Mutex<Option<(Instant, StoreError)>>,
 }
 
 impl Recovery {
+    fn pending(&self) -> bool {
+        self.issued.load(Ordering::SeqCst) > self.settled.load(Ordering::SeqCst)
+    }
+
+    fn recent_failure(&self) -> Option<StoreError> {
+        if !self.pending() {
+            return None;
+        }
+        let barrier = self.barrier.try_lock().ok()?;
+        let (retry_at, error) = barrier.as_ref()?;
+        (Instant::now() < *retry_at).then(|| error.clone())
+    }
+
     /// Each barrier covers only the generations observed before it began.
     fn settle(
         &self,
@@ -121,22 +135,47 @@ impl Recovery {
         schema: &str,
         store_id: StoreId,
         deadline: Option<Instant>,
-    ) -> Result<()> {
+    ) -> Result<(), (StoreError, bool)> {
+        if !self.pending() {
+            return Ok(());
+        }
+        let mut failure = self
+            .barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut issued = self.issued.load(Ordering::SeqCst);
         if issued <= self.settled.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
-        client.arm(deadline.map_or(until, |at| at + STALL_GRACE));
-        loop {
-            db::settle_writes(client, schema, store_id, until)?;
-            self.settled.fetch_max(issued, Ordering::SeqCst);
+        let now = Instant::now();
+        if let Some((retry_at, error)) = failure.as_ref()
+            && now < *retry_at
+        {
+            return Err((error.clone(), true));
+        }
+        let limit = deadline.unwrap_or(now + Duration::from_secs(5));
+        if now >= limit {
+            return Err((StoreError::QueryBudget(String::new()), true));
+        }
+        client.arm(limit + STALL_GRACE);
+        let result = loop {
+            if let Err(error) = db::settle_writes(client, schema, store_id, limit) {
+                break Err(error);
+            }
+            self.settled.store(issued, Ordering::SeqCst);
             issued = self.issued.load(Ordering::SeqCst);
             if issued <= self.settled.load(Ordering::SeqCst) {
-                client.ready();
-                return Ok(());
+                break Ok(());
             }
+        };
+        let reusable = !lost_session(&result, client);
+        client.ready();
+        if let Err(error) = result {
+            *failure = Some((Instant::now() + Duration::from_millis(250), error.clone()));
+            return Err((error, reusable && !client.is_closed()));
         }
+        *failure = None;
+        Ok(())
     }
 }
 
@@ -378,6 +417,7 @@ impl PgStore {
         let recovery = Arc::new(Recovery {
             issued: AtomicU64::new(1),
             settled: AtomicU64::new(0),
+            barrier: Mutex::new(None),
         });
         let generations = Arc::clone(&recovery);
         let reconnect = Arc::clone(&connect);
@@ -425,11 +465,11 @@ impl PgStore {
                     let result = match (job.work)(&mut client, &generations) {
                         Ok(outcome) => Ok(outcome),
                         Err(JobError::Known(error)) => Err(error),
-                        Err(JobError::Uncertain(error)) => {
+                        Err(JobError::Uncertain) => {
                             client.abort();
                             let _ = publisher.send(FeedMessage::Resync);
                             let _ = private_publisher.send(FeedMessage::Resync);
-                            let _ = job.reply.send(Err(error));
+                            let _ = job.reply.send(Err(StoreError::WriteOutcomeUnknown));
                             continue;
                         }
                     };
@@ -500,7 +540,13 @@ impl PgStore {
         budget: Option<Duration>,
         f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let deadline = budget.map(|budget| (budget, Instant::now() + budget));
+        if let Some(error) = self.recovery.recent_failure() {
+            return Err(error);
+        }
+        let now = Instant::now();
+        let deadline = budget.map(|budget| (budget, now + budget)).or_else(|| {
+            board_store::replay_deadline().map(|at| (at.saturating_duration_since(now), at))
+        });
         let query_permit = match deadline {
             Some(deadline) => Some(acquire(&self.query_permits, Some(deadline)).await?),
             None => None,
@@ -524,11 +570,16 @@ impl PgStore {
                 return Err(StoreError::QueryBusy(String::new()));
             }
             let mut client = checkout(&readers, &connect, store_id, deadline)?;
-            if let Err(error) =
+            if let Err((error, reusable)) =
                 recovery.settle(&mut client, &schema, store_id, deadline.map(|(_, at)| at))
             {
-                client.abort();
-                check_in(&readers, Slot::Empty)?;
+                let slot = if reusable {
+                    Slot::Live(Box::new(client))
+                } else {
+                    client.abort();
+                    Slot::Empty
+                };
+                check_in(&readers, slot)?;
                 return Err(error);
             }
             // One absolute deadline: a read that cannot start in time is busy.
@@ -570,10 +621,14 @@ impl PgStore {
         let joined = |joined: std::result::Result<Result<T>, tokio::task::JoinError>| {
             joined.map_err(|e| StoreError::Internal(e.to_string()))?
         };
+        let replaying = budget.is_none();
         let Some((budget, at)) = deadline else {
             return joined(work.await);
         };
         let spent = || {
+            if replaying {
+                return StoreError::Unavailable(CANCELED.into());
+            }
             StoreError::QueryBudget(format!(
                 "the query used all of its time budget ({} ms); narrow the filter or the scope before you send it again",
                 budget.as_millis()
@@ -672,7 +727,7 @@ impl PgStore {
         }
         let outcome = receive
             .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))??;
+            .map_err(|_| StoreError::WriteOutcomeUnknown)??;
         let seq = outcome.seq();
         board_store::commit_note::record_at(outcome.generation, outcome.checkpoint, seq);
         Ok(Written {

@@ -1206,7 +1206,14 @@ pub fn lost_sessions_reconnect_and_revalidate(new: NewFixture<'_>) -> TestResult
         })
         .await;
         expect!(write, Err(StoreError::SchemaMismatch(_)));
-        let read = until_ok(7, || store2.head()).await;
+        let read = until_ok(7, || async {
+            let result = store2.head().await;
+            if matches!(result, Err(StoreError::Unavailable(_))) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            result
+        })
+        .await;
         expect!(read, Err(StoreError::SchemaMismatch(_)));
         Ok(())
     })
@@ -1367,6 +1374,93 @@ pub fn recovery_reads_events_after_commit(new: NewFixture<'_>) -> TestResult {
     recovery_waits_for_writer(new, true)
 }
 
+pub fn recovery_readers_share_the_barrier_result(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
+    let role = workspace.runtime.get_user().ok_or("runtime role")?;
+    let two_waiters = format!(
+        "SELECT count(*) > 1 FROM pg_stat_activity WHERE usename='{role}' AND wait_event_type='Lock'"
+    );
+    run(async {
+        assert!(as_admin(&blocker.locker, blocker.lock.clone()).await?);
+        let observe = async {
+            wait_for_lock(&blocker.observer, &blocker.waiting).await?;
+            let two = tokio::time::timeout(
+                Duration::from_millis(500),
+                wait_for_lock(&blocker.observer, &two_waiters),
+            )
+            .await;
+            assert!(two.is_err(), "one reader takes the shared lock");
+            Ok::<_, Box<dyn Error>>(())
+        };
+        let (first, second, observed) = tokio::join!(store.head(), store.head(), observe);
+        observed?;
+        assert!(matches!((&first, &second), (Err(_), Err(_))) && first == second);
+        as_admin(&blocker.locker, "ROLLBACK".into()).await?;
+        let all = u32::try_from(READERS)?;
+        let permits = store.permits.acquire_many(all).await?;
+        let cached = tokio::time::timeout(Duration::from_millis(100), store.head()).await?;
+        assert!(matches!(cached, Err(ref error) if first.as_ref().err() == Some(error)));
+        drop(permits);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        store.head().await?;
+        Ok(())
+    })
+}
+
+pub fn recovery_reuses_readers_after_rollback(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
+    run(async {
+        assert!(as_admin(&blocker.locker, blocker.lock.clone()).await?);
+        let start = board_core::Cursor::start(store.store_id());
+        let result = store
+            .events_after_budgeted(&start, &EventFilter::default(), 1)
+            .await;
+        assert!(matches!(result, Err(StoreError::QueryBudget(_))));
+        let all = u32::try_from(READERS)?;
+        let _permits =
+            tokio::time::timeout(Duration::from_secs(3), store.permits.acquire_many(all)).await??;
+        assert!(
+            pool(&store.readers)?
+                .slots
+                .iter()
+                .all(|slot| matches!(slot, Slot::Live(_))),
+            "all reader sessions can serve another transaction"
+        );
+        as_admin(&blocker.locker, "ROLLBACK".into()).await?;
+        Ok(())
+    })
+}
+
+pub fn commit_deadline_requests_replay(new: NewFixture<'_>) -> TestResult {
+    let workspace = new()?;
+    let proxy = Proxy::start(&workspace, IpAddr::V4(Ipv4Addr::LOCALHOST))?;
+    let config = proxy.config(&workspace, "127.0.0.1", Duration::from_secs(5));
+    let store = Arc::new(PgStore::open(&config, NoTls, &workspace.schema, None)?);
+    let guard = store.test_fence().arm_post_probe();
+    run(async {
+        let mut feed = store.feed();
+        let writer = Arc::clone(&store);
+        let write = tokio::spawn(async move { register_typed(&*writer, "writer").await });
+        guard.signal.recv_timeout(Duration::from_secs(5))?;
+        let release = Release(&proxy, 0);
+        proxy.hold(0, true)?;
+        guard.gate.send(())?;
+        let result = tokio::time::timeout(Duration::from_secs(35), write).await;
+        drop(release);
+        assert!(matches!(
+            result,
+            Ok(Ok(Err(StoreError::WriteOutcomeUnknown)))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), feed.recv()).await,
+            Ok(Err(board_store::FeedError::Lagged(0)))
+        ));
+        Ok(())
+    })
+}
+
 pub fn recovery_reads_no_events_after_rollback(new: NewFixture<'_>) -> TestResult {
     recovery_waits_for_writer(new, false)
 }
@@ -1376,7 +1470,7 @@ pub fn fatal_commit_conflict_has_no_retry_hint(new: NewFixture<'_>) -> TestResul
         b"SFATAL\0VFATAL\0C40001\0Mcommit reply\0\0".as_slice(),
         b"SFATAL\0VFATAL\0C40P01\0Mcommit reply\0\0",
     ] {
-        commit_conflict_has_no_retry_hint(new, reply)?;
+        commit_reply_reports_unknown_outcome(new, reply)?;
     }
     Ok(())
 }
@@ -1386,12 +1480,16 @@ pub fn localized_fatal_commit_conflict_has_no_retry_hint(new: NewFixture<'_>) ->
         b"SFEHLER\0VFATAL\0C40001\0Mcommit reply\0\0".as_slice(),
         b"SFEHLER\0VFATAL\0C40P01\0Mcommit reply\0\0",
     ] {
-        commit_conflict_has_no_retry_hint(new, reply)?;
+        commit_reply_reports_unknown_outcome(new, reply)?;
     }
     Ok(())
 }
 
-fn commit_conflict_has_no_retry_hint(new: NewFixture<'_>, reply: &'static [u8]) -> TestResult {
+pub fn commit_cancel_reports_unknown_outcome(new: NewFixture<'_>) -> TestResult {
+    commit_reply_reports_unknown_outcome(new, b"SERROR\0VERROR\0C57014\0Mcommit reply\0\0")
+}
+
+fn commit_reply_reports_unknown_outcome(new: NewFixture<'_>, reply: &'static [u8]) -> TestResult {
     let workspace = new()?;
     let armed = Arc::new(AtomicBool::new(false));
     let proxy = Proxy::listen(
@@ -1423,11 +1521,11 @@ fn commit_conflict_has_no_retry_hint(new: NewFixture<'_>, reply: &'static [u8]) 
                 tokio::time::timeout(limit, feed.recv()).await,
                 Ok(Err(board_store::FeedError::Lagged(0)))
             ),
-            "a FATAL commit reply must request a feed replay"
+            "an unknown commit reply requests a feed replay"
         );
         assert!(
-            matches!(result, Err(StoreError::Unavailable(text)) if text == "PostgreSQL commit outcome is uncertain"),
-            "a FATAL commit reply must return the uncertain outcome"
+            matches!(result, Err(StoreError::WriteOutcomeUnknown)),
+            "an unknown commit reply returns the unknown write outcome"
         );
         let events = store
             .events_after(&start, &EventFilter::default(), 10)
@@ -1579,6 +1677,8 @@ pub fn recovery_snapshot_follows_the_workspace_lock(new: NewFixture<'_>) -> Test
         let filter = EventFilter::default();
         let read = store.events_after_budgeted(&start, &filter, 10).await;
         assert!(matches!(read, Err(StoreError::QueryBudget(_))));
+        drop(tokio::time::timeout(limit, store.hold_query_permits()).await??);
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let mut head = Box::pin(store.head());
         assert!(
             tokio::time::timeout(Duration::from_millis(150), &mut head)

@@ -2,7 +2,7 @@
 // actions and previous / next within the view the page was opened from. It
 // rides in the item panel's lazy chunk; the page and the peek share every
 // section below it (ItemPanel.tsx), only the layout differs.
-import { createEffect, createMemo, onCleanup, Show, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import type { ItemKind } from "../api/types";
 import type { Openable, PageWalk } from "./itemOpener";
 import { itemHash, parseRoute } from "../route";
@@ -10,7 +10,8 @@ import { panelItemRefs } from "../relations";
 import { redactText } from "../safeLinks";
 import { registerShortcut } from "../ui/shortcuts";
 import { IconButton } from "../ui/Button";
-import { BranchIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, HashIcon, LinkIcon } from "../ui/icons";
+import { BoardsIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, MoreIcon } from "../ui/icons";
+import { dismissPending, type ItemAction } from "./itemActions";
 import "../styles/task-page.css";
 import { writeClipboard } from "../egress";
 
@@ -81,9 +82,19 @@ export function pageLink(hash: string): string {
   return `${location.origin}${location.pathname}${hash}`;
 }
 
+export type CopyAction = "copy-ref" | "copy-branch" | "copy-link";
+type ActionProps = {
+  disabled: () => boolean;
+  available: (action: ItemAction) => boolean;
+  act: (action: ItemAction, trigger: HTMLElement) => void;
+  failed: () => void;
+  beforeOpen: () => void;
+};
+
 export interface PageHeaderProps {
   /** The board's slug (the first crumb). */
   slug: string;
+  boardName: string;
   addressBoard?: string;
   /** The board view's address (the first crumb's link). */
   boardHref: string;
@@ -97,8 +108,44 @@ export interface PageHeaderProps {
   close: () => void;
   /** Says what was copied (or that copying failed). */
   notify: (text: string, ok: boolean) => void;
-  /** Extra header tools (Move to board…). */
+  actions: ActionProps;
   children?: JSX.Element;
+}
+
+export function ItemActionsTrigger(p: ActionProps & { copy?: (id: CopyAction) => void }): JSX.Element {
+  let trigger!: HTMLButtonElement;
+  const [open, setOpen] = createSignal(false);
+  const [menu, setMenu] = createSignal<typeof import("./ItemActionsMenu").default>();
+  const close = (): void => { setOpen(false); };
+  createEffect(() => {
+    if (!open() || menu()) return;
+    const stop = dismissPending(trigger, close);
+    let active = true;
+    onCleanup(() => {
+      active = false;
+      stop();
+    });
+    void import("./ItemActionsMenu").then(
+      (module) => { if (active) setMenu(() => module.default); },
+      () => { if (active) { close(); p.failed(); } },
+    );
+  });
+  return (
+    <>
+      <IconButton ref={(el) => (trigger = el)} size="sm" label="More actions" icon={MoreIcon} testid="item-actions"
+        aria-haspopup="menu" aria-expanded={open()} disabled={!open() && p.disabled()} onClick={() => {
+          if (!open()) p.beforeOpen();
+          setOpen(!open());
+        }} />
+      <Show when={open() ? menu() : undefined}>
+        {(loaded) => {
+          const Menu = loaded();
+          return <Menu anchor={() => trigger} close={close} available={p.available}
+            act={(id) => p.act(id, trigger)} copy={p.copy} />;
+        }}
+      </Show>
+    </>
+  );
 }
 
 /** Writes `text` to the clipboard; false when the browser refuses. */
@@ -113,16 +160,19 @@ async function copy(text: string): Promise<boolean> {
 
 export function PageHeader(props: PageHeaderProps): JSX.Element {
   const refs = createMemo(() => panelItemRefs(props.slug, props.number, props.addressBoard));
-  const copyRef = (): void => void copy(refs().address).then((ok) => props.notify(ok ? `Copied ${refs().label}` : "Could not copy the ID", ok));
+  const copyText = (text: string, copied: string, what: string): void =>
+    void copy(text).then((ok) => props.notify(ok ? copied : `Could not copy ${what}`, ok));
+  const copyRef = (): void => copyText(refs().address, `Copied ${refs().label}`, "the ID");
   const copyBranch = (): void => {
     // The title is agent-written: a token in it never reaches the clipboard, even in part.
     const name = branchName(props.slug, props.number, redactText(props.title));
-    void copy(name).then((ok) => props.notify(ok ? `Copied branch ${name}` : "Could not copy the branch name", ok));
+    copyText(name, `Copied branch ${name}`, "the branch name");
   };
   const copyLink = (): void => {
     const hash = itemHash(props.addressBoard ?? props.slug, props.kind, props.number, parseRoute(location.hash)?.tab);
-    void copy(pageLink(hash)).then((ok) => props.notify(ok ? "Copied the link" : "Could not copy the link", ok));
+    copyText(pageLink(hash), "Copied the link", "the link");
   };
+  const copies = { "copy-ref": copyRef, "copy-branch": copyBranch, "copy-link": copyLink };
   const step = (to: (() => void) | null | undefined): void => to?.();
   // Linear's keys: ⌘. copies the ID, ⌘⇧. the branch, ⌘⇧, the link. A shifted
   // `.` arrives as `>` on most layouts (`,` as `<`), so the shifted spellings
@@ -142,7 +192,7 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
     <header class="panel-head page-head" data-testid="page-head">
       <nav class="page-crumbs" aria-label="Breadcrumbs">
         <a href={props.boardHref} data-testid="page-crumb-board">
-          {props.slug}
+          <BoardsIcon /><span>{props.boardName}</span>
         </a>
         <Show when={props.middle}>
           {(middle) => (
@@ -170,19 +220,16 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
         <span class="page-crumb-sep" aria-hidden="true">
           ›
         </span>
-        <span class="item-ref" data-testid="item-ref" aria-current="page">
-          {refs().label}
+        <span class="item-ref" data-testid="item-ref" aria-current="page" title={refs().label}>
+          <span class="sr-only">{props.slug}</span>#{props.number}
         </span>
+        <span class="page-crumb-title" title={redactText(props.title)}>{redactText(props.title)}</span>
       </nav>
-      <span class="spacer" />
-      <Show when={!props.blocked}>
-        <div class="page-copy" role="group" aria-label="Copy">
-          <IconButton size="sm" label="Copy ID" shortcut="Mod+." icon={HashIcon} testid="page-copy-ref" onClick={copyRef} />
-          <IconButton size="sm" label="Copy branch name" shortcut="Mod+Shift+." icon={BranchIcon} testid="page-copy-branch" onClick={copyBranch} />
-          <IconButton size="sm" label="Copy link" shortcut="Mod+Shift+," icon={LinkIcon} testid="page-copy-link" onClick={copyLink} />
-        </div>
-      </Show>
       {props.children}
+      <Show when={!props.blocked}>
+        <ItemActionsTrigger {...props.actions} copy={(id) => copies[id]()} />
+      </Show>
+      <span class="spacer" />
       <Show when={props.siblings}>
         {(s) => (
           <div class="page-nav" role="group" aria-label="Tasks in this view">
@@ -196,7 +243,7 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
           </div>
         )}
       </Show>
-      <IconButton size="sm" label="Close task page" shortcut="Escape" icon={CloseIcon} testid="item-close" onClick={() => props.close()} />
+      <IconButton size="sm" label={`Close ${props.kind} page`} shortcut="Escape" icon={CloseIcon} testid="item-close" onClick={() => props.close()} />
     </header>
   );
 }

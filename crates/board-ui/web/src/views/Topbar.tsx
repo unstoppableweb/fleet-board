@@ -78,11 +78,14 @@ export function Topbar(props: {
 }
 
 /** A self-clearing redacted toast banner for a view. */
-export function createToast(role: "alert" | "status" = "alert", redactOnNotify = true) {
+export function createToast(role: "alert" | "status" = "alert", redactOnNotify = true, testid = "toast") {
   const [toast, setToast] = createSignal<string | null>(null);
   let timer: ReturnType<typeof setTimeout> | undefined;
   return {
-    dispose: (): void => clearTimeout(timer),
+    dispose(): void {
+      clearTimeout(timer);
+      setToast(null);
+    },
     notify(text: string): void {
       // Scanned when it is added: the toast's text, its live region and any copy of it.
       setToast(redactOnNotify ? redactText(text) : text);
@@ -92,7 +95,7 @@ export function createToast(role: "alert" | "status" = "alert", redactOnNotify =
     view: () => (
       <Show when={toast()}>
         {(text) => (
-          <div class="toast" role={role} data-testid="toast">
+          <div class="toast" role={role} data-testid={testid}>
             {redactText(text())}
           </div>
         )}

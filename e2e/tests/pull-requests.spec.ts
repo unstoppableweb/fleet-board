@@ -1,6 +1,6 @@
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, getItem, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug, type E2EState } from "../helpers";
+import { pickItemAction, authorize, boardUrl, createBoard, createTask, getItem, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug, type E2EState } from "../helpers";
 import { RpcError, type Credential } from "../rpc";
 
 // Pull-request references on tasks (ARCHITECTURE §3): chips on cards and in
@@ -111,12 +111,11 @@ test("the panel adds a reference in either form and removes one, confirmed over 
   const ref = `${board}#${created.item.number}`;
   await openItem(page, state, board, created.item.number);
   const panel = itemPanel(page);
-  await expect(panel.locator('[data-testid="pr-section"]')).toBeVisible();
-  await expect(panel.locator('[data-testid="pr-count"]')).toHaveText("0");
+  await expect(panel.getByTestId("pr-section")).toBeHidden();
 
   // A GitHub URL with a trailing path, sent as typed: the daemon canonicalizes it.
-  // The form opens from the heading's "Add PR" and stays open after an add.
-  await panel.locator('[data-testid="pr-open"]').click();
+  // The form opens from More actions and stays open after an add.
+  await pickItemAction(page, "action-prs");
   await panel.locator('[data-testid="pr-input"]').fill(`https://github.com/${api}/pull/12/files`);
   await panel.locator('[data-testid="pr-add"]').click();
   await expect(panel.locator('[data-testid="pr-entry"]')).toHaveCount(1);
@@ -226,7 +225,7 @@ test("a reference added over RPC by another agent appears live on the card and i
   await expect(card(page, ref).locator('[data-testid="pr-chip"]')).toHaveText([`${lower}#21`]);
 
   // The panel's next write uses the live version (if_version) and succeeds.
-  await itemPanel(page).locator('[data-testid="pr-open"]').click();
+  await pickItemAction(page, "action-prs");
   await itemPanel(page).locator('[data-testid="pr-input"]').fill(`${api}#22`);
   await itemPanel(page).locator('[data-testid="pr-add"]').click();
   await expect(itemPanel(page).locator('[data-testid="pr-entry"]')).toHaveCount(2);

@@ -23,10 +23,12 @@
 // Agent-written labels are text only.
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, PlusIcon } from "./icons";
+import { SearchField } from "./SearchField";
 import { uid } from "./ids";
 import type { Placement, Rect } from "./place";
 import { Popover, type CloseReason } from "./Popover";
 import { redactText } from "../safeLinks";
+
 import { highlight, matchesQuery, type Filterable } from "./menuFilter";
 import { keyLabel, shortcutKey } from "./shortcuts";
 import "./button.css";
@@ -94,6 +96,8 @@ export interface MenuListProps {
   mode?: "menu" | "listbox";
   /** `type` (menu mode): typing filters. `none`: no filter. In listbox mode the caller passes `query`. */
   filter?: "type" | "none";
+  /** An editable filter in the menu, including on touch devices. */
+  searchLabel?: string;
   /** The filter text from the caller's field (listbox mode). */
   query?: () => string;
   /** Several choices (listbox mode: `aria-multiselectable`). */
@@ -101,6 +105,9 @@ export interface MenuListProps {
   /** A row was picked. Return `keep` to stay open (checkbox rows always stay). */
   onSelect: (item: MenuItem) => void | "keep";
   onClose: (reason: CloseReason) => void;
+  waiting?: boolean;
+  stayOpen?: boolean;
+  notice?: string;
   create?: MenuCreate;
   /** Shown after the rows; gets what was shown and the total. */
   footer?: (info: { shown: number; total: number; query: string }) => JSX.Element;
@@ -136,7 +143,20 @@ const rowRole = (item: MenuItem, mode: "menu" | "listbox"): "option" | "menuitem
 export function MenuList(props: MenuListProps): JSX.Element {
   const listId = uid("menu");
   const mode = (): "menu" | "listbox" => props.mode ?? "menu";
-  const [typed, setTyped] = createSignal("");
+  const [typed, writeTyped] = createSignal("");
+  const [filtered, setFiltered] = createSignal(false);
+  let search: HTMLInputElement | undefined;
+  const normalize = (value: string): string => {
+    const next = redactText(value);
+    if (props.create) setFiltered((was) => next !== value || (was && next.includes("…")));
+    return next;
+  };
+  const setTyped = (value: string): void => {
+    const next = normalize(value);
+    if (search && search.value !== next) search.value = next;
+    writeTyped(next);
+  };
+  const searching = (): boolean => search !== undefined && document.activeElement === search;
   const query = (): string => (mode() === "listbox" ? (props.query?.() ?? "") : typed());
 
   /** An end asked for before an async source's rows arrived (true: the last row): it takes the current row when they do. */
@@ -169,7 +189,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   const fetchRows = (q: string, mine: number): void => {
     const source = props.items;
     if (typeof source !== "function" || mine !== asking) return;
-    source(q).then(
+    source(props.searchLabel ? redactText(q) : q).then(
       (items) => mine === asking && setAsked({ state: "ready", items, answeredFor: q }),
       () => mine === asking && setAsked((prev) => ({ ...prev, state: "error" })),
     );
@@ -205,7 +225,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   const shown = createMemo(() => matched().slice(0, cap()));
   const createRow = createMemo((): MenuItem | null => {
     const q = query().trim();
-    if (props.create === undefined || q === "" || all().some((item) => item.label.toLowerCase() === q.toLowerCase())) return null;
+    if (props.create === undefined || q === "" || filtered() || redactText(q) !== q || all().some((item) => item.label.toLowerCase() === q.toLowerCase())) return null;
     return { id: CREATE_ID, label: props.create.label ? props.create.label(q) : redactText(`Create “${q}”`), icon: () => <PlusIcon /> };
   });
   const state = (): "loading" | "ready" | "error" => (typeof props.items === "function" ? asked().state : "ready");
@@ -303,7 +323,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
     // yet keeps focus on its list (the initial list, below).
     if (answered && (mode() !== "menu" || id !== null)) {
       const first = enabled()[0]?.id ?? null;
-      if (mode() !== "menu") {
+      if (mode() !== "menu" || searching()) {
         setActive(first);
         return;
       }
@@ -314,7 +334,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
       return;
     }
     if (filtered) {
-      if (mode() !== "menu") {
+      if (mode() !== "menu" || searching()) {
         if (!kept) setActive(enabled()[0]?.id ?? null);
         return;
       }
@@ -378,6 +398,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   const [submenu, setSubmenu] = createSignal<string | null>(null);
   let hoverTimer = 0;
   const [submenuFocus, setSubmenuFocus] = createSignal(false);
+  createEffect(() => { if (props.waiting) clearTimeout(hoverTimer); });
   /** The open submenu's list, so → or Enter on its row moves focus into a submenu hover opened. */
   let submenuApi: MenuListApi | undefined;
   const openSubmenu = (item: MenuItem, focus: boolean): void => {
@@ -395,7 +416,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
 
   // ---- Picking ---------------------------------------------------------------------
   const activate = (item: MenuItem | undefined): boolean => {
-    if (item === undefined || item.disabled === true) return false;
+    if (props.waiting || item === undefined || item.disabled === true) return false;
     if (item.submenu !== undefined) {
       openSubmenu(item, true);
       return true;
@@ -405,15 +426,17 @@ export function MenuList(props: MenuListProps): JSX.Element {
       return true;
     }
     if (item.id === CREATE_ID) {
-      handOff();
-      props.create?.run(query().trim());
-      props.onClose("select");
+      const q = query().trim();
+      if (filtered() || redactText(q) !== q) return false;
+      if (!props.stayOpen) handOff();
+      props.create?.run(q);
+      if (!props.stayOpen) props.onClose("select");
       return true;
     }
     // An action closes the menu: focus moves to the trigger first, so a dialog the pick
     // opens remembers the trigger, not a row about to leave the document. A pick that keeps
     // the menu open (`keep`) gets its row back.
-    const closing = item.kind !== "checkbox";
+    const closing = !props.stayOpen && item.kind !== "checkbox";
     if (closing) handOff();
     const keep = props.onSelect(item);
     if (keep !== "keep" && closing) props.onClose("select");
@@ -439,9 +462,10 @@ export function MenuList(props: MenuListProps): JSX.Element {
    * can see picks that row (`activate`).
    */
   const pickCurrent = (first: boolean): boolean => {
+    if (props.waiting) return false;
     const item = current() ?? (first ? enabled()[0] : undefined);
     if (stale() && item?.id !== RETRY_ID) {
-      if (state() === "error") return false;
+      if (props.stayOpen || state() === "error") return false;
       pendingPick = query();
       return true;
     }
@@ -489,6 +513,10 @@ export function MenuList(props: MenuListProps): JSX.Element {
     // Only keys that start in this list: a submenu's popover renders inside its row, so a key
     // the submenu leaves alone would otherwise reach this list too (Solid follows the portal).
     if (!(e.target instanceof Node) || listEl?.contains(e.target) !== true) return;
+    if (props.waiting) {
+      if (e.key !== "Tab") e.preventDefault();
+      return;
+    }
     // The focused row, when focus is on one (its element tells which).
     const focusedId = e.target instanceof HTMLElement ? e.target.dataset.rowId : undefined;
     if (focusedId !== undefined && focusedId !== active()) setActive(focusedId);
@@ -549,6 +577,10 @@ export function MenuList(props: MenuListProps): JSX.Element {
         setTyped(typed().slice(0, -1));
         break;
       case "Tab":
+        if (e.shiftKey && search) {
+          search.focus();
+          break;
+        }
         props.onClose("tab");
         return;
       default:
@@ -615,7 +647,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
           tabindex={mode() === "menu" ? (isActive() ? 0 : -1) : undefined}
           aria-checked={mode() === "menu" && item().kind !== undefined && item().kind !== "action" ? item().checked === true : undefined}
           aria-selected={mode() === "listbox" ? item().checked === true || (props.multiple === true ? false : isActive()) : undefined}
-          aria-disabled={item().disabled === true ? true : undefined}
+          aria-disabled={item().disabled || props.waiting || undefined}
           aria-haspopup={hasSub() ? "menu" : undefined}
           aria-expanded={hasSub() ? submenu() === id : undefined}
           data-row-id={id}
@@ -624,11 +656,13 @@ export function MenuList(props: MenuListProps): JSX.Element {
           data-testid={item().testid}
           title={item().title}
           onClick={() => {
+            if (props.waiting) return;
             setCurrent(id, false);
             activate(item());
           }}
           onFocus={() => setActive(id)}
           onMouseMove={() => {
+            if (props.waiting) return;
             // A real pointer move takes the current row.
             setPainted(true);
             // A disabled row never takes the current row (or focus), so Enter can't land on one.
@@ -690,6 +724,8 @@ export function MenuList(props: MenuListProps): JSX.Element {
             focus={submenuFocus()}
             api={(next) => (submenuApi = next)}
             onSelect={props.onSelect}
+            waiting={props.waiting}
+            stayOpen={props.stayOpen}
             onClose={(reason) => {
               // Select and Tab close every layer (the top-level menu returns focus to its
               // trigger first); Esc and ← close this one, back to its row.
@@ -711,9 +747,25 @@ export function MenuList(props: MenuListProps): JSX.Element {
       // takes it (a pick by pointer leaves the field focused).
       onPointerDown={(e) => mode() === "listbox" && e.preventDefault()}
     >
-      <Show when={mode() === "menu" && typed() !== ""}>
+      <Show when={props.searchLabel}>
+        {(label) => <div onKeyDown={(e) => {
+          if (e.isComposing || props.waiting) return;
+          if (e.key === "Tab" && e.shiftKey && e.target === search) return props.onClose("tab");
+          if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && (e.key !== "Tab" || e.shiftKey)) return;
+          toEnd(e.key === "ArrowUp");
+          e.preventDefault();
+        }}>
+          <SearchField label={label()} placeholder={label()} ref={(input) => (search = input)}
+            readOnly={props.waiting}
+            normalize={normalize}
+            value={typed()} onEnter={() => {
+              if (typed().trim() && state() !== "error") pickCurrent(true);
+            }} onInput={setTyped} />
+        </div>}
+      </Show>
+      <Show when={!props.searchLabel && mode() === "menu" && typed() !== ""}>
         <div class="ui-menu-filter" aria-live="polite">
-          <span class="ui-menu-filter-label">Filter</span> {redactText(typed())}
+          <span class="ui-menu-filter-label">Filter</span> {typed()}
         </div>
       </Show>
       <Show when={state() === "error"}>
@@ -753,6 +805,9 @@ export function MenuList(props: MenuListProps): JSX.Element {
           </Show>
         </div>
       </Show>
+      <Show when={props.stayOpen && !props.nested}>
+        <p class="ui-menu-state ui-menu-notice" role="status">{props.waiting ? "Saving…" : props.notice}</p>
+      </Show>
     </div>
   );
 }
@@ -766,14 +821,16 @@ function Submenu(p: {
   focus: boolean;
   api: (api: MenuListApi) => void;
   onSelect: MenuListProps["onSelect"];
+  waiting?: boolean;
+  stayOpen?: boolean;
   onClose: (reason: CloseReason) => void;
 }): JSX.Element {
   const layer = uid("layer");
   // Opened from the keyboard (→, Enter): its first row takes focus. Opened by hover: focus
   // stays on the parent row (WAI-ARIA, Linear), so ↓ still moves in the parent menu.
   return (
-    <Popover open anchor={p.anchor} placement="right-start" parent={p.parent} layer={layer} onClose={p.onClose}>
-      <MenuList items={p.item.submenu as MenuSource} label={p.item.label} layer={layer} nested autoFocus={p.focus ? "first" : "none"} returnFocus={p.returnFocus} api={p.api} onSelect={p.onSelect} onClose={p.onClose} />
+    <Popover open anchor={p.anchor} placement="right-start" parent={p.parent} layer={layer} onClose={p.onClose} dismissable={() => !p.waiting}>
+      <MenuList items={p.item.submenu as MenuSource} label={p.item.label} layer={layer} nested autoFocus={p.focus ? "first" : "none"} returnFocus={p.returnFocus} api={p.api} onSelect={p.onSelect} onClose={p.onClose} waiting={p.waiting} stayOpen={p.stayOpen} />
     </Popover>
   );
 }
@@ -803,7 +860,7 @@ export function Menu(props: MenuProps): JSX.Element {
     if (reason === "escape" || reason === "select" || reason === "back") props.returnFocus?.()?.focus();
   };
   return (
-    <Popover open={props.open} anchor={props.anchor} placement={props.placement} layer={layer} onClose={close} testid={props.layerTestid}>
+    <Popover open={props.open} anchor={props.anchor} placement={props.placement} layer={layer} onClose={close} testid={props.layerTestid} dismissable={() => !props.waiting}>
       <MenuList {...props} layer={layer} mode="menu" onClose={close} returnFocus={props.returnFocus} />
     </Popover>
   );

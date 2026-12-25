@@ -58,6 +58,11 @@ impl Store for PgStore {
     #[rustfmt::skip]    fn store_id(&self) -> StoreId { self.store_id }
     #[rustfmt::skip]    fn feed(&self) -> EventFeed { EventFeed::from_messages(self.feed.subscribe()) }
     #[rustfmt::skip]    fn inbox_feed(&self) -> InboxFeed { InboxFeed::from_messages(self.inbox_feed.subscribe()) }
+
+    fn recovery_deadline(&self) -> Option<tokio::time::Instant> {
+        Some(tokio::time::Instant::now() + Duration::from_secs(5))
+    }
+
     #[rustfmt::skip]    async fn head(&self) -> Result<Cursor> { self.read(db::head).await }
     async fn check_cursor(&self, cursor: &Cursor) -> Result<()> {
         let cursor = *cursor;
@@ -713,9 +718,14 @@ impl Store for PgStore {
     ) -> Result<Option<DeliveryBatch>> {
         let excluded = excluded.clone();
         let ctx = bookkeeping_at(now);
-        self.write(&ctx, excluded, |m, excluded| delivery::claim(m, &excluded))
-            .await
-            .map(|w| w.value)
+        let (batch, marked) = self
+            .write(&ctx, excluded, |m, excluded| delivery::claim(m, &excluded))
+            .await?
+            .value;
+        for (seq, channel) in marked {
+            delivery::log_skipped_head(seq, &channel);
+        }
+        Ok(batch)
     }
     async fn finish_delivery_with_failure(
         &self,
@@ -747,6 +757,9 @@ impl Store for PgStore {
     }
     async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> {
         self.read(|c, _| delivery::delivery_counts(c)).await
+    }
+    async fn delivery_skipped(&self) -> Result<Option<u64>> {
+        self.read(|c, _| delivery::skipped_count(c).map(Some)).await
     }
     async fn delivery_batch(&self, channel: &str, key: &str) -> Result<Option<DeliveryBatch>> {
         let channel = channel.to_owned();

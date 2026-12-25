@@ -18,21 +18,26 @@
 }
 
 .page-head {
-  flex-wrap: wrap;
   border-bottom: 1px solid var(--line-primary);
 }
 
-.page-crumbs {
+.page-crumbs,
+.page-crumbs > a:first-child,
+.page-nav {
   display: flex;
   align-items: center;
   gap: var(--space-tight);
+}
+
+.page-crumbs {
   min-width: 0;
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
 }
 
 .page-crumbs a,
-.page-crumb-middle {
+.page-crumb-middle,
+.page-crumb-title {
   color: var(--fg-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -52,21 +57,31 @@
   max-width: 320px;
 }
 
-.page-crumb-sep {
-  color: var(--fg-tertiary);
+.page-crumbs > a:first-child > span,
+.prop-row > span,
+.parent-link {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.page-copy,
-.page-nav {
-  display: flex;
-  align-items: center;
-  gap: var(--space-tight);
+.parent-link { display: block; white-space: nowrap; }
+
+.item-page .page-head .page-crumbs .item-ref {
+  flex: none;
+}
+
+.page-crumb-title { color: var(--fg-primary); }
+
+.page-crumb-sep {
+  color: var(--fg-tertiary);
 }
 
 .page-pos {
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* The peek (the side panel) shows the page's containers as one column, in the
@@ -137,10 +152,6 @@
   min-width: 0;
 }
 
-.item-page .page-gutter .item-fields {
-  grid-template-columns: 84px minmax(0, 1fr);
-}
-
 .show-more {
   align-self: flex-start;
 }
@@ -148,7 +159,14 @@
 /* A subscriber chip is never wider than its cell (the gutter is narrow): a long
    name and the level wrap inside it. Here, not in item-panel.css,
    so the first load does not grow: the chips show only in the panel. */
-.item-fields .subscriber {
+.item-panel .subscribers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-tight);
+}
+
+.item-panel .subscriber {
   flex-wrap: wrap;
   max-width: 100%;
   min-width: 0;
@@ -156,13 +174,17 @@
 }
 
 /* The dot and the name: one item that shrinks, its text wrapping beside the dot. */
-.item-fields .subscriber-name {
+.item-panel .subscriber-name {
   flex: 0 1 auto;
   min-width: 0;
 }
 
 /* Narrow: the gutter folds under the title as a properties strip. */
 @container (max-width: 900px) {
+  .page-head {
+    gap: var(--space-tight);
+  }
+
   .item-page .page-grid {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
@@ -180,7 +202,7 @@
     margin-bottom: var(--space-group);
   }
 
-  .page-copy .tool {
-    padding: 0 var(--space-tight);
+  .page-crumb-title {
+    display: none;
   }
 }
