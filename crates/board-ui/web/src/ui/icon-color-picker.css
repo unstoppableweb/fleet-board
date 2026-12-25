@@ -93,9 +93,7 @@
     grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
   }
 
-  .appearance-picker .ui-button,
-  .appearance-picker .editor,
-  .appearance-picker input[type="range"] {
+  .appearance-picker :is(.ui-button, .editor, input) {
     min-height: 44px;
   }
 }

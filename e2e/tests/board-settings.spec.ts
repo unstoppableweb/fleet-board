@@ -985,6 +985,41 @@ appearanceTest("appearance: discarding General during the feature check never se
   }
 });
 
+appearanceTest("appearance: a General pick after Discard asks again before a queued Back", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openBoard(page, state, board);
+  await page.getByTestId("board-settings-open").click();
+  const picker = appearancePicker(page);
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await page.evaluate(() => {
+    const go = history.go.bind(history);
+    let held: number | undefined;
+    history.go = (delta) => {
+      held = delta;
+      history.go = go;
+    };
+    Object.assign(window, { finishUndo: () => go(held) });
+  });
+  await page.evaluate(() => history.back());
+  const confirm = page.getByRole("dialog", { name: "Discard unsaved changes?" });
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole("button", { name: "Discard changes" }).click();
+  await expect(confirm).toHaveCount(0);
+  // The header and picker are outside the form's native edit listeners.
+  await page.getByRole("link", { name: "Change board icon and color" }).press("Enter");
+  await picker.getByRole("button", { name: "Gem", exact: true }).click();
+  await page.evaluate(() => (window as unknown as { finishUndo(): void }).finishUndo());
+  await expect(confirm).toBeVisible();
+  await expect(page.getByTestId("unsaved-sections")).toHaveText("You have unsaved changes in General. Leaving discards them.");
+  await expect(picker).toHaveCount(0);
+  await confirm.getByRole("button", { name: "Keep editing" }).click();
+  await page.getByTestId("general-save").click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.icon).toBe("gem");
+});
+
 appearanceTest("appearance: checks the manifest again before writing", async ({ page, appearanceBoard: board }) => {
   const state = readState();
   let hide = false;

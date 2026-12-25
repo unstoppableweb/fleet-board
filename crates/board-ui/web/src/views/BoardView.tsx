@@ -913,15 +913,15 @@ export function BoardView(props: {
   const heading = (
     <span class="entity-label">
       <Show when={board()}>{(current) => {
-        const shown = () => appearanceEditor()?.preview() ?? current();
+        const shown = () => appearanceEditor()?.preview()?.value ?? current();
         return <a class="entity-label"
           href={appearance && admin() ? settingsHash(current().slug, (appearanceEditor() && section()) ?? "appearance") : undefined}
           aria-label={appearance && admin() ? "Change board icon and color" : undefined}
           onClick={(event) => {
-            const editor = appearanceEditor();
-            if (!editor || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            const open = appearanceEditor()?.open;
+            if (!open || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
             event.preventDefault();
-            editor.open(event.currentTarget);
+            open(event.currentTarget);
           }}>
           <EntityIcon icon={shown().icon} color={shown().color} size={20} fallback={current().id} />
         </a>;

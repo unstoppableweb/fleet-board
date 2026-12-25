@@ -1,5 +1,4 @@
-import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
-import { Button } from "./Button";
+import { createSignal, For, Show, type JSX } from "solid-js";
 import { EntityIcon } from "./EntityIcon";
 import drawings from "./entityDrawings";
 import { Popover } from "./Popover";
@@ -19,38 +18,37 @@ interface Props {
   onClose(): void;
 }
 
-const { presets } = EntityIcon.choices;
+const { presets, setDrawings } = EntityIcon.choices;
 const iconNames = ["kanban", ...EntityIcon.choices.iconNames];
-EntityIcon.choices.setDrawings(drawings);
+setDrawings(drawings);
 
 const words = (name: string) => name.replaceAll("-", " ");
 const colorNames = "Gray Red Orange Yellow Green Teal Blue Indigo Pink".split(" ");
-const groups = ["Work", "Technology", "Nature", "Symbols"];
+const groups = "Work Technology Nature Symbols".split(" ");
 const fallbackColor = "#3976cb";
 type HSV = [hue: number, saturation: number, brightness: number];
 
 function parseHex(text: string): string | undefined {
   const hex = text.trim().toLowerCase();
   if (!/^#(?:[0-9a-f]{3}){1,2}$/.test(hex)) return;
-  return hex.length === 7 ? hex : "#" + [...hex.slice(1)].map((digit) => digit.repeat(2)).join("");
+  return hex.length === 7 ? hex : hex.replace(/[0-9a-f]/g, "$&$&");
 }
 
 function toHSV(hex: string): HSV {
-  const rgb = Number.parseInt(hex.slice(1), 16);
+  const rgb = parseInt(hex.slice(1), 16);
   const r = rgb >> 16;
   const g = (rgb >> 8) & 255;
   const b = rgb & 255;
   const v = Math.max(r, g, b);
   const d = v - Math.min(r, g, b);
-  const h = d === 0 ? 0 : v === r ? (g - b) / d : v === g ? (b - r) / d + 2 : (r - g) / d + 4;
-  return [Math.round(h * 60 + 360) % 360, v ? d / v : 0, v / 255];
+  const h = v === r ? g - b : v === g ? b - r + 2 * d : r - g + 4 * d;
+  return [d ? Math.round(h * 60 / d + 360) % 360 : 0, d / (v || 1), v / 255];
 }
 
 function toHex([h, s, v]: HSV): string {
   return "#" + [5, 3, 1].map((n) => {
     const k = (n + h / 60) % 6;
-    const channel = v - v * s * Math.max(0, Math.min(k, 4 - k, 1));
-    return Math.round(channel * 255).toString(16).padStart(2, "0");
+    return Math.round((v - v * s * Math.max(0, Math.min(k, 4 - k, 1))) * 255).toString(16).padStart(2, "0");
   }).join("");
 }
 
@@ -65,16 +63,15 @@ export default function IconColorPicker(props: Props): JSX.Element {
   const [hex, setHex] = createSignal<string>();
   const [plane, setPlane] = createSignal<HSV>();
   const color = () => props.value.color;
-  const invalid = createMemo(() => hex() !== undefined && !parseHex(hex()!));
+  const invalid = () => hex() !== undefined && !parseHex(hex()!);
   const hsv = () => plane() ?? toHSV(color() ?? fallbackColor);
 
-  const selectColor = (text: string) => {
+  const selectColor = (text?: string) => {
     setHex(text);
-    const value = parseHex(text);
-    if (value) {
-      setPlane(undefined);
-      props.onPick({ color: value });
-    }
+    const color = parseHex(text ?? "");
+    if (text !== undefined && !color) return;
+    setPlane(undefined);
+    props.onPick(text === undefined ? { icon: undefined, color } : { color });
   };
   const selectHSV = (value: HSV) => {
     if (props.busy) return;
@@ -82,17 +79,16 @@ export default function IconColorPicker(props: Props): JSX.Element {
     setHex(undefined);
     props.onPick({ color: toHex(value) });
   };
-  const matches = createMemo(() => {
+  const matches = () => {
     const query = words(search().trim().toLowerCase());
-    return groups.map((name, index) => ({
+    return groups.map((name, index) => [
       name,
-      icons: iconNames.slice(index * 15, (index + 1) * 15).filter((icon) => words(icon).includes(query)),
-    })).filter((group) => group.icons.length);
-  });
+      iconNames.slice(index * 15, index * 15 + 15).filter((icon) => words(icon).includes(query)),
+    ] as const).filter((group) => group[1].length);
+  };
 
-  const choices = (group: string, values: readonly string[], swatches = false) => {
-    const selected = swatches ? color : () => props.value.icon ?? "kanban";
-    return <div class="appearance-choices" classList={{ "appearance-colors": swatches }} role="group" aria-label={group} onFocusIn={(event) => {
+  const choices = (group: string, values: readonly string[], swatches?: boolean) => (
+    <div class={swatches ? "appearance-choices appearance-colors" : "appearance-choices"} role="group" aria-label={group} onFocusIn={(event) => {
       const previous = event.currentTarget.querySelector<HTMLElement>('[tabindex="0"]');
       if (previous) previous.tabIndex = -1;
       (event.target as HTMLElement).tabIndex = 0;
@@ -108,7 +104,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
       <For each={values}>{(value, index) => {
         const name = swatches ? colorNames[index()] : words(value[0]!.toUpperCase() + value.slice(1));
         return <button type="button" class="ui-button ui-icon-button" data-variant="ghost"
-          aria-label={name} title={name} aria-pressed={selected() === value} disabled={props.busy}
+          aria-label={name} title={name} aria-pressed={(swatches ? color() : props.value.icon ?? "kanban") === value} disabled={props.busy}
           tabIndex={index() === 0 ? 0 : -1}
           style={swatches ? { "--swatch-color": value } : undefined}
           onClick={() => swatches ? selectColor(value) : props.onPick({ icon: value })}
@@ -119,8 +115,8 @@ export default function IconColorPicker(props: Props): JSX.Element {
       {swatches && <button type="button" class="ui-button ui-icon-button" data-variant="ghost"
         title="Custom color" aria-label="Custom color" aria-expanded={custom()}
         tabIndex={-1} onClick={() => setCustom(!custom())}>+</button>}
-    </div>;
-  };
+    </div>
+  );
 
   return <Popover
     open anchor={() => props.anchor} opener={props.anchor} role="dialog" label="Board icon and color"
@@ -140,7 +136,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
               "--picker-plane": `linear-gradient(transparent,#000),linear-gradient(90deg,#fff,transparent),hsl(${hsv()[0]} 100% 50%)`,
             }}
             onPointerDown={pickPoint}
-            onPointerMove={(event) => { if (event.buttons === 1) pickPoint(event); }}
+            onPointerMove={pickPoint}
             onKeyDown={(event) => {
               const delta = arrows[event.key];
               if (!delta) return;
@@ -158,24 +154,21 @@ export default function IconColorPicker(props: Props): JSX.Element {
           <Show when={invalid()}><p id="appearance-invalid" class="notice error" role="alert">Enter a color like #3976cb.</p></Show>
         </div>
       </Show>
-      <For each={matches()} fallback={<p role="status">No matching icons.</p>}>{(group) => <>
-        <div class="muted">{group.name}</div>
-        {choices(group.name, group.icons)}
+      <For each={matches()} fallback={<p role="status">No matching icons.</p>}>{([name, icons]) => <>
+        <div class="muted">{name}</div>
+        {choices(name, icons)}
       </>}</For>
     </div>
     <div class="editor-actions">
-      <Button size="sm" variant="ghost" disabled={props.busy} onClick={() => {
-        setHex(undefined);
-        setPlane(undefined);
-        props.onPick({ icon: undefined, color: undefined });
-      }}>Reset</Button>
+      <button type="button" class="ui-button" data-variant="ghost" data-size="sm" disabled={props.busy} onClick={() => selectColor()}>Reset</button>
       <span class="spacer" />
-      <Button size="sm" onClick={props.onClose}>Close</Button>
+      <button type="button" class="ui-button" data-size="sm" onClick={props.onClose}>Close</button>
     </div>
   </Popover>;
 
   function pickPoint(event: PointerEvent & { currentTarget: HTMLButtonElement }) {
-    const { left, top, width, height } = event.currentTarget.getBoundingClientRect();
-    selectHSV([hsv()[0], clamp((event.clientX - left) / width), clamp(1 - (event.clientY - top) / height)]);
+    if (event.type === "pointermove" && event.buttons !== 1) return;
+    const { clientWidth, clientHeight } = event.currentTarget;
+    selectHSV([hsv()[0], clamp(event.offsetX / clientWidth), clamp(1 - event.offsetY / clientHeight)]);
   }
 }
