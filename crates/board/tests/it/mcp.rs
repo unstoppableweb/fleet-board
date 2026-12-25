@@ -751,29 +751,45 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         .context("item id")?
         .to_owned();
     let mut mcp = home.mcp(Some("alice"))?;
-    let pending = mcp.send(
+    let pending1 = mcp.send(
+        "tools/call",
+        json!({ "name": "board_task_wait",
+                "arguments": { "item": item, "status": "Done", "timeout_secs": 4 } }),
+    )?;
+    let pending2 = mcp.send(
         "tools/call",
         json!({ "name": "board_task_wait",
                 "arguments": { "item": item, "status": "Done", "timeout_secs": 4 } }),
     )?;
     let following = std::time::Instant::now() + Duration::from_secs(5);
-    while home.ok(None, &["daemon", "status"])?["subscribers"].as_u64() != Some(1) {
+    while home.ok(None, &["daemon", "status"])?["subscribers"].as_u64() != Some(2) {
         ensure!(
             std::time::Instant::now() < following,
-            "the wait does not follow the event stream"
+            "the waits do not follow the event stream"
         );
         thread::sleep(Duration::from_millis(20));
     }
     home.ok(Some("alice"), &["agent", "rotate-token"])?;
-    let result = mcp.reply(pending)?["result"].clone();
-    assert_eq!(
-        result["structuredContent"]["reason"], "timeout",
-        "the wait did not time out: {result}"
-    );
-    assert_eq!(
-        result["structuredContent"]["may_have_missed"], true,
-        "a timeout after a credential retry does not say so: {result}"
-    );
+    let mut pending = vec![pending1, pending2];
+    while !pending.is_empty() {
+        let line = mcp
+            .replies
+            .recv_timeout(REPLY_TIMEOUT)
+            .context("no reply from board mcp")??;
+        let frame: Value = serde_json::from_str(&line)?;
+        if let Some(pos) = pending.iter().position(|id| frame["id"] == json!(id)) {
+            pending.remove(pos);
+            let result = &frame["result"];
+            assert_eq!(
+                result["structuredContent"]["reason"], "timeout",
+                "the wait did not time out: {result}"
+            );
+            assert_eq!(
+                result["structuredContent"]["may_have_missed"], true,
+                "a timeout after a credential retry does not say so: {result}"
+            );
+        }
+    }
     Ok(())
 }
 
