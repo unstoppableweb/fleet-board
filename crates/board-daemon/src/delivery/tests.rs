@@ -3536,8 +3536,8 @@ fn update_channels(channels: &[serde_json::Value]) -> TestResult<board_protocol:
     }))?)
 }
 
-/// Where the delete (or the receiver's disable or expiry) commits in a
-/// claimed batch's delivery.
+/// Where the delete, receiver disable, credential expiry or channel removal or
+/// replacement commits in a claimed batch's delivery.
 #[derive(Clone, Copy)]
 enum DeleteAt {
     /// After the claim, before the worker's own check.
@@ -4857,7 +4857,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         let body = tokio::time::timeout(Duration::from_secs(60), quiet).await???;
         assert_eq!(
             body, 0,
-            "zero body bytes go out after the disable or expiry"
+            "zero body bytes go out after the disable, expiry or channel change"
         );
         return Ok(());
     }
@@ -6019,6 +6019,108 @@ async fn hosted_disable_preserves_the_manual_probe_diagnosis() -> TestResult {
 #[tokio::test]
 async fn hosted_disable_preserves_the_recovery_probe_diagnosis() -> TestResult {
     Box::pin(check_probe_stop(true, ProbeStop::Disable)).await
+}
+
+/// A channel update that stops a local manual or recovery probe at its handoff
+/// records no failure and keeps the channel's existing `last_error`.
+#[tokio::test]
+async fn a_channel_change_stops_a_local_probe_without_recording_a_failure() -> TestResult {
+    for recovery in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let spec = serde_json::json!({"kind": "webhook", "url": url, "timeout_secs": 5});
+        let (store, batch) = claimed_channel(dir.path(), registration(spec.clone())).await?;
+        let prior = channels::failure(DeliveryFailureReason::UnauthorizedCaller);
+        store
+            .finish_delivery_with_failure(
+                &batch,
+                DeliveryOutcome::Dead,
+                Some(prior.clone()),
+                Timestamp::now(),
+            )
+            .await?;
+        let agent = batch.agent;
+        let channel = latest_delivery_channel(store.as_ref(), agent.id, &batch.channel.id)
+            .await
+            .ok_or("channel")?;
+        assert_eq!(channel.state, board_core::DeliveryChannelState::Degraded);
+        let daemon_store: Arc<dyn Store> = store.clone();
+        let daemon = crate::Board::new(
+            daemon_store,
+            crate::DaemonMeta {
+                version: "test".to_owned(),
+                build: "delivery-test".to_owned(),
+                pid: std::process::id(),
+                started_at: Timestamp(1),
+                http_url: None,
+                fleet_bin: None,
+            },
+        );
+        let epochs = daemon.disables.watch(agent.id, inactive_shutdown());
+        let (pause, due, resume) = SendPause::new();
+        let seams = process::Seams {
+            probe_pause: Some(Arc::new(pause)),
+            ..Default::default()
+        };
+        let transports = transports(dir.path());
+        let (mut probe, answer) = manual_probe(channel.clone());
+        probe.agent = agent.clone();
+        let mut run = std::pin::pin!(process::SEAMS.scope(seams, async {
+            if recovery {
+                let probe = ChannelProbe {
+                    agent: agent.clone(),
+                    channel,
+                    session: String::new(),
+                };
+                deliver_channel_probe(
+                    store.clone(),
+                    transports.webhook,
+                    transports.fleet,
+                    probe,
+                    epochs,
+                )
+                .await
+            } else {
+                deliver_probe(
+                    store.clone(),
+                    transports.webhook,
+                    transports.fleet,
+                    probe,
+                    epochs,
+                )
+                .await
+            }
+        }));
+        tokio::select! {
+            result = tokio::time::timeout(DECISION_BUDGET, due) => result??,
+            _ = &mut run => return Err("expected a probe start".into()),
+        }
+        let update: board_protocol::Request = serde_json::from_value(serde_json::json!({
+            "method": "update_agent",
+            "params": {
+                "agent": agent.name.as_str(),
+                "delivery_channels": [spec],
+            }
+        }))?;
+        daemon
+            .dispatch(update, &board_core::ActorRef::LocalAdmin)
+            .await?;
+        let _ = resume.send(());
+        assert!(tokio::time::timeout(DECISION_BUDGET, run).await?.is_none());
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
+        let after = latest_delivery_channel(store.as_ref(), agent.id, &batch.channel.id)
+            .await
+            .ok_or("channel")?;
+        assert_eq!(after.state, board_core::DeliveryChannelState::Degraded);
+        assert_eq!(after.last_error, Some(prior));
+        if !recovery {
+            let reply = tokio::time::timeout(DECISION_BUDGET, answer).await???;
+            assert_eq!(reply.outcome, TestDeliveryOutcome::Retrying);
+            assert!(reply.failure.is_none());
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
