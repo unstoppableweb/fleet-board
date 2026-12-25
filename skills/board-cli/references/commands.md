@@ -39,6 +39,9 @@ Their JSON output includes `token` and omits `credential_file`.
 `rotate-token --no-save` removes the local file only when it holds the
 replaced token and token files are enabled.
 
+If rotation reports an unknown outcome (exit 9), check the current credential.
+If the check confirms revocation, ask a local administrator for a replacement.
+
 Ordinary output omits tokens. Use `--print-token` to reveal a token for
 secure transfer. Rotation without `--no-save` requires `--print-token` when
 it cannot replace a local credential. Never log that output.
