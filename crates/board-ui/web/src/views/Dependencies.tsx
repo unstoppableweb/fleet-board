@@ -54,7 +54,7 @@ export function DependenciesSection(p: {
   slug: () => string;
   addressBoard?: string;
   boardId: string;
-  boardName: (id: string) => string | undefined;
+  boardSlug: (board: string, field?: "slug" | "name") => string | undefined;
   number: number;
   /** The daemon has `task.cross_board_dependencies`: other boards' tasks in the picker, and "Blocks". */
   crossBoard?: boolean;
@@ -149,7 +149,7 @@ export function DependenciesSection(p: {
     void p.write("remove the dependency", setBusy, () => p.controller.removeDependency(dep.id)).then(() => restoreItemFocus(addButton));
   };
   const otherBoard = (board: NonNullable<DependencyRef["board"]>): string =>
-    knownBoardName(p.rpc, board.id) ?? p.boardName(board.id) ?? boards()?.find((item) => item.id === board.id)?.name ?? board.slug;
+    knownBoardName(p.rpc, board.id) ?? p.boardSlug(board.id, "name") ?? boards()?.find((item) => item.id === board.id)?.name ?? board.slug;
   const row = (dep: DependencyRef, blocker: boolean): JSX.Element => (
     <ColumnRow testid={blocker ? "dep-entry" : "blocks-entry"}
       data={{ dep: dep.number, ref: refName(dep), done: dep.done }}

@@ -676,17 +676,12 @@ export class ItemController {
       this.dispose();
       return;
     }
-    if (this.sameStore(event.cursor)) {
-      const data = isRecord(event.data) ? event.data : undefined;
-      const id = event.item ?? (typeof data?.item_id === "string" ? data.item_id : undefined);
-      if (id && this.related.has(id)) {
-        if (event.kind === "item_deleted") this.putRelated(id, null, Infinity, event.seq);
-        else {
-          const item = isRecord(data?.item) ? data.item : undefined;
-          if (item?.id === id && typeof item.version === "number" && typeof item.status_id === "string") {
-            this.putRelated(id, item as unknown as ItemCard, item.version, event.seq);
-          }
-        }
+    const relatedData = isRecord(event.data) ? event.data : undefined;
+    const relatedId = this.sameStore(event.cursor) ? (event.item ?? (typeof relatedData?.item_id === "string" ? relatedData.item_id : undefined)) : undefined;
+    if (relatedId && this.related.has(relatedId)) {
+      if (event.kind === "item_deleted") this.putRelated(relatedId, null, Infinity, event.seq);
+      else if (isRecord(relatedData?.item) && relatedData.item.id === relatedId && typeof relatedData.item.version === "number" && typeof relatedData.item.status_id === "string") {
+        this.putRelated(relatedId, relatedData.item as unknown as ItemCard, relatedData.item.version, event.seq);
       }
     }
     // Before any read this event starts, so that read counts as after it.

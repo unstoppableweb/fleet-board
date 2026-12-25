@@ -13,14 +13,13 @@ export function TaskReference(p: {
   status?: string;
   testid: string;
 }): JSX.Element {
-  const title = () => redactText(p.title || p.reference);
   const name = () => redactText([p.reference, p.title, p.status].filter(Boolean).join(" · "));
   return (
     <Tooltip label={name()} testid="task-reference-preview" dismissFromPage>
       <a class="task-reference" href={p.href} data-testid={p.testid} aria-label={name()}>
         <StatusGlyph category={p.category ?? "unknown"} />
         <Show when={p.board}><BoardsIcon /></Show>
-        <span class="column-text">{p.board ? redactText(p.board) + " · " : ""}{title()}</span>
+        <span class="column-text">{redactText((p.board ? `${p.board} · ` : "") + (p.title || p.reference))}</span>
       </a>
     </Tooltip>
   );

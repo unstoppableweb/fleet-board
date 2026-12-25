@@ -834,22 +834,14 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               }, "duplicate");
               const showFields = show(() => !!props.fields, "fields", () => Object.keys(c().fields ?? {}).length > 0);
               const showLinks = show(() => true, "links", () => store.links.length > 0);
-              const titleSearch = props.titleSearch === true;
-              const section = (C: typeof ItemLinks) => <C action={action} controller={controller} track={track} write={write} frozen={writeFrozen} readOnly={readOnly} />;
-              const deps = (
-                <Show when={showDeps()}>
-                  <Dependencies
-                    action={action} controller={controller} track={track} write={write} frozen={writeFrozen}
-                    slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} number={props.number}
-                    boardName={(id) => boardSlug(id, "name")}
-                    crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc}
-                    readOnly={readOnly}
-                  />
-                </Show>
+              const section = (on: Accessor<boolean>, C: typeof ItemLinks) => (
+                <Show when={on()}><C action={action} controller={controller} track={track} write={write} frozen={writeFrozen} readOnly={readOnly} /></Show>
               );
-              const relations = (
-                <Show when={showRelations()}>
-                  <RelationsSection action={action} controller={controller} track={track} write={write} frozen={writeFrozen} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} readOnly={readOnly} />
+              const taskSection = (on: Accessor<boolean>, C: typeof Dependencies) => (
+                <Show when={on()}>
+                  <C action={action} controller={controller} track={track} write={write} frozen={writeFrozen} readOnly={readOnly}
+                    slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug}
+                    number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={props.titleSearch === true} rpc={props.rpc} />
                 </Show>
               );
               const description = <Description controller={controller} track={track} write={write} frozen={writeFrozen} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
@@ -911,12 +903,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   {pageTop}
                   {/* Linear's sidebar: pull requests pinned first, then the properties and the relationships. */}
                   <section class="page-gutter" data-testid="page-gutter" aria-label="Properties">
-                    <Show when={showPrs()}>{section(PullRequests)}</Show>
+                    {section(showPrs, PullRequests)}
                     {fields}
-                    {deps}
-                    {relations}
-                    <Show when={showFields()}>{section(ItemFields)}</Show>
-                    <Show when={showLinks()}>{section(ItemLinks)}</Show>
+                    {taskSection(showDeps, Dependencies)}
+                    {taskSection(showRelations, RelationsSection)}
+                    {section(showFields, ItemFields)}
+                    {section(showLinks, ItemLinks)}
                     {extra}
                   </section>
                   <div class="page-lane" data-testid="page-lane">
@@ -1434,6 +1426,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   };
   const boardName = (): string => redactText(props.boardName() ?? props.slug());
   const boardRow = (): JSX.Element => <PropertyValue icon={BoardsIcon} text={boardName()} />;
+  const dueRow = (): JSX.Element => <PropertyValue icon={CalendarIcon} text={dueText()} />;
   const subscriberUnavailable = () => props.agents() === undefined;
   const PropButton = (b: { kind: PropertyRow; label: string; testid: string; unset?: boolean; disabled?: boolean; children: JSX.Element }): JSX.Element => (
     <>
@@ -1511,14 +1504,14 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         </Show>
         <Show when={props.due}>
           <div class="due-property">
-            <Show when={!writeBlocked()} fallback={<span class="prop-row due-button" data-testid="item-due" data-mark={dueState()} aria-label={dueAria()}><PropertyValue icon={CalendarIcon} text={dueText()} /></span>}>
+            <Show when={!writeBlocked()} fallback={<span class="prop-row due-button" data-testid="item-due" data-mark={dueState()} aria-label={dueAria()}>{dueRow()}</span>}>
               <button ref={dueButton} type="button" class="prop-row prop-btn due-button"
                 onPointerEnter={LazyDuePopover.preload} onFocus={LazyDuePopover.preload}
                 data-testid="item-due" data-unset={card().due === undefined || undefined}
                 data-mark={dueState()}
                 aria-haspopup="dialog" aria-expanded={dueOpen()} aria-label={dueAria()} aria-keyshortcuts={DUE_KEY}
                 disabled={disabled()} onClick={() => setDueOpen(!dueOpen())}>
-                <PropertyValue icon={CalendarIcon} text={dueText()} />
+                {dueRow()}
               </button>
               <Show when={dueOpen()}>
                 <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} waiting={disabled()} notice={failure()?.row === "due" ? failure()?.text : undefined} />
@@ -1636,52 +1629,29 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         </Show>
         <RowError row="subscribers" />
       </section>
-      <Show when={menu()}>
-        {(open) => {
-          const was = open();
-          if (was.kind === "subscriber" || was.kind === "subscription-level") {
-            const { SubscriberMenu } = was.mod;
-            const id = was.subscriber;
-            const adding = was.kind === "subscriber";
-            const anchor = () => {
-              const live = adding ? subscriberButton() : undefined;
-              return live?.isConnected ? live : was.anchor.isConnected ? was.anchor : undefined;
-            };
-            return (
-              <SubscriberMenu
-                agents={adding ? props.agents : undefined}
-                card={card}
-                controller={controller}
-                subscriber={id}
-                levelLabels={LEVEL_LABEL}
-                level={() => id === undefined ? joinLevel() : levelOf(id)}
-                levels={levels}
-                waiting={disabled}
-                anchor={anchor}
-                closed={() => setMenu(null)}
-                presence={props.presence ?? null}
-                save={save}
-                joinLevel={setJoinLevel}
-              />
-            );
-          }
-          const Menu = was.mod.default;
+      <Show when={menu()} keyed>
+        {(was) => {
+          const Menu = was.mod.PanelMenu;
           return (
             <Menu
-              kind={was.kind}
+              open={was}
               target={target}
-              anchor={() => (was.anchor.isConnected ? was.anchor : undefined)}
-              returnFocus={() => (was.back.isConnected ? was.back : was.anchor.isConnected ? was.anchor : undefined)}
-              closed={closePicker}
-              saving={disabled()}
+              controller={controller}
+              levelLabels={LEVEL_LABEL}
+              level={() => was.subscriber === undefined ? joinLevel() : levelOf(was.subscriber)}
+              levels={levels}
+              joinLevel={setJoinLevel}
+              subAnchor={subscriberButton}
+              closed={(restore) => restore ? closePicker() : setMenu(null)}
+              waiting={disabled}
               notice={failure()?.row === was.kind ? failure()?.text : undefined}
-              save={(prop: PropertyKind, send: (version: number) => Promise<unknown>) => save(prop, PANEL_WHAT[prop], send)}
+              save={save}
+              what={PANEL_WHAT}
               agents={props.agents}
               titleSearch={props.titleSearch === true}
-              searchable
               estimateScale={scale}
               setEstimate={setEstimate}
-              presence={(agent) => <PresenceDot ui={props.presence ?? null} agent={agent} />}
+              presence={props.presence ?? null}
             />
           );
         }}
