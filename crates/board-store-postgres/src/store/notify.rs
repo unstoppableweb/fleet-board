@@ -433,11 +433,14 @@ pub(super) fn notify(m: &mut Mutation<'_, '_>, event: &Event) -> Result<()> {
         ..
     } = &event.body
         && active_agents.contains(&agent.id)
-        && (notify_self || Some(agent.id) != event.actor)
     {
-        notifications.push(member_removed_notification(
-            m, event, &board, agent.id, *released,
-        )?);
+        if notify_self || Some(agent.id) != event.actor {
+            notifications.push(member_removed_notification(
+                m, event, &board, agent.id, *released,
+            )?);
+        } else if m.admin_grants_only {
+            inbox::emit(m, agent.id, board_core::InboxEventBody::BoardAccessEnded {})?;
+        }
     }
     let move_source = match &event.body {
         EventBody::ItemBoardChanged { from, .. } => Some(from.board_id),

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use board_core::{
-    BoardId, ConflictReason, EventBody, ItemChange, ItemDetail, ItemId, ItemKind,
+    BoardId, ConflictReason, EventBody, InboxEventBody, ItemChange, ItemDetail, ItemId, ItemKind,
     input::Precondition,
 };
 use board_store::StoreError;
@@ -14,7 +14,7 @@ use super::{
 use crate::store::{
     Mutation, Result,
     db::{col, decode, invalid, unsigned},
-    favorites,
+    favorites, inbox,
     ops::require_admin,
 };
 
@@ -163,6 +163,9 @@ pub(in crate::store) fn delete_board(
     )? {
         let agent = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
         mutation.deleted_board_grants.push((agent, board));
+        if mutation.admin_grants_only {
+            inbox::emit(mutation, agent, InboxEventBody::BoardAccessEnded {})?;
+        }
     }
     mutation
         .c

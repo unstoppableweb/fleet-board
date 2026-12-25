@@ -1098,11 +1098,14 @@ pub(crate) fn notify_event(
         ..
     } = &event.body
         && active_agents.contains(&agent.id)
-        && (notify_self || Some(agent.id) != event.actor)
     {
-        notifications.push(member_removed_notification(
-            m, event, &board, agent.id, *released,
-        )?);
+        if notify_self || Some(agent.id) != event.actor {
+            notifications.push(member_removed_notification(
+                m, event, &board, agent.id, *released,
+            )?);
+        } else if m.admin_grants_only {
+            emit(m, agent.id, InboxEventBody::BoardAccessEnded {})?;
+        }
     }
     let move_source = match &event.body {
         EventBody::ItemBoardChanged { from, .. } => Some(from.board_id),

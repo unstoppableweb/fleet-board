@@ -91,6 +91,19 @@ fn wiki_transaction_clock(store: &SqliteStore) -> impl FnMut(board_core::Timesta
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn rolled_back_board_deletion_preserves_grants_and_private_cursors()
+-> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let store = SqliteStore::open(&directory.path().join("board.db"))?;
+    board_store::conformance::rolled_back_board_deletion_preserves_grants_and_private_cursors(
+        &store,
+        || board_store_sqlite::test_support::fail_next_revoking_commit(&store),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wiki_revision_rollback() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let database = directory.path().join("board.db");

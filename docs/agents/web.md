@@ -203,11 +203,12 @@ Two growth guards follow:
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
   The cap uses the measured total with the board picker (384,682 B), plus
-  100 B of room. The shared right column measured 379,945 B. Before it,
-  main measured 376,698 B with board identity and used a cap of 376,798 B.
-  Before board identity, main measured 371,832 B. Earlier caps used
-  371,867 B with multiple waits and 370,395 B with deferred drag and the
-  move-message dialog, with 100 B of room in each.
+  100 B of room. Main measured 380,082 B total and 166,775 B for task content
+  after adding the access-end signal. The shared right column measured
+  379,945 B. Before it, main measured 376,698 B with board identity and used a
+  cap of 376,798 B. Before board identity, main measured 371,832 B. Earlier
+  caps used 371,867 B with multiple waits and 370,395 B with deferred drag
+  and the move-message dialog, with 100 B of room in each.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
@@ -3373,15 +3374,20 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   first). After a burst of events it is confirmed with `inbox_counts`;
   that answer, and `X-Board-Unread` on any RPC response, are dropped when an
   event was applied after their request was sent.
-- **Reset**: when the server resets the inbox stream (no replay from the cursor), the hosted page
-  reloads through the same access-end path as a removal notice, with the
-  same one-minute reload limit. In local mode the inbox re-lists and
+- **Reset**: an inbox stream reset invokes the access-end path in hosted
+  mode. In local mode the inbox re-lists and
   restarts from the new list's cursor. Replaying events after a reconnect
   does not itself reload the page. An overflow digest keeps the page open.
-- **Board access**: after a hosted grant ends, the server refuses every
-  read and write for that board in all cases. The tab stores its reload time
-  and pending notice in session storage. The session check consumes the
-  pending notice and keeps the reload time. The navigation list reads
+- **Board access**: the server refuses board reads and writes after a hosted
+  grant ends. For daemons that list `board_access_ended`, the tab reads its
+  inbox cursor before it mounts scoped views. The page says “Connecting…”
+  during this read and any retries. Every hosted access-end path clears the
+  page and shows the notice. For an automatic reload, the tab records its
+  reload time and a pending notice in session storage. The next session
+  check consumes the flag and displays the notice.
+  A repeat inside one minute clears the page without another automatic
+  reload. A tab whose daemon lists the event waits a random delay of up to
+  three seconds before an automatic reload. The navigation list reads
   again on focus, certain view changes, board changes and stream recovery.
   The hosted unified view also checks every 15 seconds.
 - Opening a message calls `read_messages`; its body (and, for

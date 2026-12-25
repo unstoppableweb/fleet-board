@@ -249,6 +249,7 @@ async fn watch(
             signal = tokio::signal::ctrl_c() => { signal?; return Ok(0); }
             event = stream.next() => match event {
                 Some(Ok(ClientInboxEvent::Event(event))) => {
+                    if event.kind == "board_access_ended" { continue; }
                     if app.json { println!("{}", serde_json::to_string(&event)?); }
                     else if let Some(InboxEventBody::MessageReceived { message }) = event.body()? {
                         let line = summary_line(client, &message, &mut senders).await;

@@ -3614,7 +3614,18 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         body: board_core::InboxEventBody::FavoritesChanged {},
         ..inbox_event()
     };
+    let mut ended = InboxEventEnvelope::from_event(store_id(), &changed);
+    ended.kind = "board_access_ended".into();
+    let ended_body = ended.body().unwrap().expect("access signal decodes");
+    let ended = InboxEventEnvelope::from_event(
+        store_id(),
+        &board_core::InboxEvent {
+            body: ended_body,
+            ..inbox_event()
+        },
+    );
     let private_events = json!({
+        "board_access_ended":round_trip(&ended),
         "favorites_changed":round_trip(&InboxEventEnvelope::from_event(store_id(), &changed)),
         "delivery_failed":round_trip(&failed),
         "delivery_maybe_started":round_trip(&maybe_started),

@@ -468,6 +468,8 @@ Each `member_removed` notice keeps its own row and counts toward the limit.
 At or above the limit, the server folds other board notices into an overflow
 digest. The unread count includes the digest and each unread removal notice.
 
+`watch` skips browser access-end signals in all output modes.
+
 When a delivery batch exhausts retries, the private inbox stream receives a `delivery_failed` event with its channel, batch and message IDs; the messages remain unread. When an attempt fails after its process may have started (reason `maybe_started`, feature `delivery.maybe_started`), the stream receives a `delivery_maybe_started` event with the channel, batch, attempt number and message IDs. The same message IDs may arrive again, so deduplicate by message ID. When boardd reclaimed the batch after a restart or an expired lease, the event is no proof that the earlier process stopped. A fleet `state_mismatch` is a wait: it does not count toward the one-hour failing limit, and its retry backoff is capped at five minutes. Three consecutive dead batches (or one `unauthorized_caller` refusal) mark the channel `degraded` and pause it. The worker probes every 15 minutes, and the agent's next authenticated request also nudges a probe. A successful probe recovers the channel and re-arms unread messages without an active delivery row; the messages stay in the inbox until read. A `delivery_degraded` or `delivery_recovered` notice goes to the channel's `escalate=` agent, or the default `delivery.escalate-to` agent. `agent show` reports channel routing, health and next probe time.
 
 ## Filters

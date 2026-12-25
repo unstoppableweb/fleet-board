@@ -2837,6 +2837,17 @@ activity and is never reused:
   `reason`: `expired` (retention) or `superseded` (an overflow digest
   replaced by a newer one).
 
+- `board_access_ended` has `data: {}`. The hosted manifest lists it. The
+  store appends it in the grant transaction for a self-removal with
+  `notify_self` off and for each grant a board deletion ends. Other removals
+  use `member_removed`. This event creates no message or delivery.
+  The web tab clears the page on access end. All hosted access-end paths
+  share a one-minute guard on automatic reloads. An automatic reload
+  records a pending notice for the next session check. If the manifest lists
+  this event, the tab waits
+  a random delay of up to three seconds before an automatic reload. It reads
+  its private cursor before it opens scoped views.
+
 Each agent reads only its own rows: `GET /api/v1/inbox/events` (SSE,
 authenticated as that agent; subscribe-before-replay exactly like the board
 stream) and `inbox_after`.
@@ -3236,9 +3247,10 @@ generation right before they send:
 - **Hosted release decision.** The request guard holds every hosted reply
   of an API route (not an SSE stream) to one decision within 5 s.
   RPC, HTTP MCP and wiki reads share that deadline across attempts and release.
-  A reply without a hosted check fails closed
-  with `internal`. It waits for a pending end of the reply's watch, a
-  delete that began after its noted generation and the caller's
+  If a reply has no hosted check, the guard gives `internal` or applies
+  the rule for an unknown write outcome below.
+  The decision waits for a pending end of the reply's watch,
+  a delete that began after its noted generation and the caller's
   credential lock, then checks again with no await before the hand-off; a
   rollback runs it again, and nothing leaves past the deadline. After a
   confirmed revocation or expiry (401) the answer follows the reply's
@@ -3256,7 +3268,10 @@ generation right before they send:
   a first-run `read_messages` gets `details.reread_ids`. A scoping read of
   a first-run `read_messages` that fails after the messages are marked read
   gets the same answer; the failure of a keyed replay is a plain retryable
-  `unavailable`. A client follows
+  `unavailable`. The guard replaces an unknown-outcome reply only with HTTP
+  401 for a confirmed revocation or expiry. For all other failed checks, the
+  reply contains only the unknown-outcome error. The error is retryable only
+  if the request used an idempotency key. A client follows
   `retryable` and the recovery details, not the status code. A wiki write
   reply holds no stored text. The hand-off
   is in process: the credential decision covers the return of the
@@ -4376,6 +4391,8 @@ One database file `$BOARD_HOME/board.db`.
   `ROLLBACK` leaves the transaction open, or if `COMMIT` reports
   `SQLITE_IOERR` or `SQLITE_FULL`. If the transaction stays open, the writer
   exits and closes the connection. No more jobs run on that connection.
+  The store signals boardd through `Store`. boardd drains briefly and exits
+  with code 1. Affected writes are retryable only with an idempotency key.
   Other commit failures with a confirmed rollback are retryable
   `unavailable`. For an unknown outcome, the writer requests replay on both
   feeds before it replies. Subscribers read from their last cursors to get
@@ -6849,11 +6866,12 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
   The cap uses the measured total with the board picker (384,682 B), plus
-  100 B of room. The shared right column measured 379,945 B. Before it,
-  main measured 376,698 B with board identity and used a cap of 376,798 B.
-  Before board identity, main measured 371,832 B. Earlier caps used
-  371,867 B with multiple waits and 370,395 B with deferred drag and the
-  move-message dialog, with 100 B of room in each.
+  100 B of room. Main measured 380,082 B total and 166,775 B for task content
+  after adding the access-end signal. The shared right column measured
+  379,945 B. Before it, main measured 376,698 B with board identity and used a
+  cap of 376,798 B. Before board identity, main measured 371,832 B. Earlier
+  caps used 371,867 B with multiple waits and 370,395 B with deferred drag
+  and the move-message dialog, with 100 B of room in each.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,

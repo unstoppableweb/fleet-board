@@ -531,6 +531,13 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
     "unread": 2
   },
   "delivery_private_events": {
+    "board_access_ended": {
+      "at": 1800000000123,
+      "cursor": "dbs_00000000000000000000000000.9.01020304",
+      "data": {},
+      "kind": "board_access_ended",
+      "seq": 9
+    },
     "delivery_failed": {
       "data": {
         "batch": "batch-test",

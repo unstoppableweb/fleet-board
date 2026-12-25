@@ -1209,6 +1209,7 @@ impl Board {
             manifest
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
+            manifest.events.push("board_access_ended".to_owned());
         }
         if !self.store.supports_activity_filters() {
             manifest
@@ -1965,6 +1966,7 @@ impl Board {
                 if error.outcome_is_unknown() {
                     error.retryable = ctx.idempotency.is_some();
                 }
+                let error = write_error(self.store.as_ref(), &ctx, error);
                 self.membership_error(&ctx.actor, error)
             })
         } else {
@@ -6560,6 +6562,25 @@ pub fn map_store_error(error: StoreError) -> ApiError {
             ApiError::internal("internal store error")
         }
     }
+}
+
+/// Reports a stopped store. An answer about a committed delete and a
+/// read-first answer keep their text and retry flag.
+pub(crate) fn write_error(store: &dyn Store, ctx: &WriteCtx, mut error: ApiError) -> ApiError {
+    let keep = error
+        .details
+        .as_ref()
+        .is_some_and(|d| d["read_first"] == true)
+        || error.message.contains(" is deleted, but ")
+        || error.message.contains(" delete did not finish ");
+    if !keep
+        && error.code == board_protocol::ErrorCode::Unavailable
+        && store.writer_stop().is_some_and(|stop| *stop.borrow())
+    {
+        error.message = "the board store stopped, the board restarts".into();
+        error.retryable = ctx.idempotency.is_some();
+    }
+    error
 }
 
 // Leaf enums deserialize unknown names to `Unknown` so a newer peer's
