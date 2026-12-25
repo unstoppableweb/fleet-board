@@ -3637,6 +3637,10 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    fn writer_stop(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        Some(self.writer_stop.clone())
+    }
+
     fn supports_activity_filters(&self) -> bool {
         true
     }
@@ -5124,15 +5128,16 @@ impl Store for SqliteStore {
             refresh_dependent_items(m, dependents, removed_by_dependent, &[])?;
             emit_dependents_changes(m, removed_by_dependency)?;
             // A board delete cascades grants without emitting member events.
-            m.deleted_board_grants.extend(
-                db::rows::<AgentId>(
-                    m.conn,
-                    "SELECT json_quote(agent_id) FROM board_members WHERE board_id=?",
-                    vec![id.to_string().into()],
-                )?
-                .into_iter()
-                .map(|agent| (agent, id)),
-            );
+            for agent in db::rows::<AgentId>(
+                m.conn,
+                "SELECT json_quote(agent_id) FROM board_members WHERE board_id=?",
+                vec![id.to_string().into()],
+            )? {
+                m.deleted_board_grants.push((agent, id));
+                if m.admin_grants_only {
+                    crate::inbox::emit(m, agent, board_core::InboxEventBody::BoardAccessEnded {})?;
+                }
+            }
             m.conn
                 .execute("DELETE FROM boards WHERE id=?", [id.to_string()])
                 .map_err(db::error)?;

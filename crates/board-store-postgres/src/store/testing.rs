@@ -485,6 +485,22 @@ pub fn hosted_inbox_scope_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::hosted_inbox_scope_contract)
 }
 
+pub fn rolled_back_board_deletion_preserves_grants_and_private_cursors(
+    new: NewFixture<'_>,
+) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    run(async {
+        conformance::rolled_back_board_deletion_preserves_grants_and_private_cursors(
+            &store,
+            || {
+                store.fail_next_commit_as_rollback();
+            },
+        )
+        .await?;
+        Ok(())
+    })
+}
+
 /// The write clock decides whether a recipient is expired: a recipient whose
 /// `expires_at` is the write time is refused, one tick before it is not.
 /// The shared contract runs against the wall clock; this pins the store's
@@ -1461,6 +1477,113 @@ pub fn commit_deadline_requests_replay(new: NewFixture<'_>) -> TestResult {
     })
 }
 
+pub fn commit_reply_deadline_keeps_one_write(new: NewFixture<'_>) -> TestResult {
+    let workspace = new()?;
+    let armed = Arc::new(AtomicBool::new(false));
+    let proxy = Proxy::listen(
+        &workspace,
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+        Startup::CommitReply(Arc::clone(&armed), CommitReply::Withhold),
+    )?;
+    let mut config = proxy.config(&workspace, "127.0.0.1", Duration::from_secs(5));
+    config.ssl_mode(postgres::config::SslMode::Disable);
+    let mut store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
+    let capture = Arc::new(Capture::default());
+    store.capture = Some(Arc::clone(&capture));
+    let (owner, board, start) = run(async {
+        let owner = agent(&store, "owner").await?;
+        let board = store_board(&store, &owner, "items").await?;
+        Ok((owner, board, store.head().await?))
+    })?;
+    let item: board_core::input::NewItem = serde_json::from_value(serde_json::json!({
+        "board": board, "kind": "task", "title": "Task", "creator_level": "none"
+    }))?;
+    let key = IdempotencyKey::parse("item-create")?;
+    let fingerprint = Fingerprint::from_bytes([1; 32]);
+    let method = "item.create";
+    let ctx = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: key.clone(),
+            method: method.into(),
+            fingerprint: fingerprint.clone(),
+        }),
+        ..owner.clone()
+    };
+    let mut db = workspace.admin.connect(NoTls)?;
+    let schema = &workspace.schema;
+    let sql = format!(
+        "SELECT (SELECT count(*) FROM {schema}.events WHERE seq > $1), \
+         count(*), min(id) FROM {schema}.items"
+    );
+    let seq = i64::try_from(start.seq.0)?;
+    let mut stored_item = |phase| -> Result<String, Box<dyn Error>> {
+        let row = db.query_one(&sql, &[&seq])?;
+        assert_eq!(row.try_get::<_, i64>(0)?, 1, "{phase}: stored events");
+        assert_eq!(row.try_get::<_, i64>(1)?, 1, "{phase}: stored items");
+        Ok(row.try_get(2)?)
+    };
+    let mut feed = store.feed();
+    let connections = proxy.accepted.load(Ordering::SeqCst);
+    armed.store(true, Ordering::SeqCst);
+    let statements = capture.start("FOR UPDATE");
+    let begun = Instant::now();
+    let result = run(async {
+        Ok(tokio::time::timeout(
+            Duration::from_secs(120),
+            store.create_item(&ctx, item.clone(), None),
+        )
+        .await?)
+    })?;
+    assert!(
+        !armed.load(Ordering::SeqCst),
+        "proxy received COMMIT success"
+    );
+    assert!(begun.elapsed() >= Duration::from_secs(30));
+    let attempts = statements
+        .take()?
+        .iter()
+        .filter(|sql| sql.contains(super::db::WRITE_LOCK))
+        .count();
+    assert_eq!(attempts, 1, "write transaction attempts");
+    let id = stored_item("deadline")?;
+    assert!(
+        matches!(result, Err(StoreError::WriteOutcomeUnknown)),
+        "expected unknown write outcome, got success: {}",
+        result.is_ok()
+    );
+    run(async {
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), feed.recv()).await,
+            Ok(Err(board_store::FeedError::Lagged(0)))
+        ));
+        store.write(&owner, (), |_, ()| Ok(())).await?;
+        Ok(())
+    })?;
+    assert_eq!(proxy.accepted.load(Ordering::SeqCst), connections + 1);
+    assert!(stored_item("reconnect")? == id, "same item after reconnect");
+    let replay = run(async {
+        let actor = owner.actor.id().ok_or("no agent")?;
+        let stored = store
+            .lookup_idempotency(actor, &key, method, &fingerprint, ctx.now)
+            .await?
+            .ok_or("expected stored result")?;
+        let replay = store.create_item(&ctx, item, None).await?;
+        assert_eq!((replay.replayed, replay.events.len()), (true, 0));
+        assert!(
+            replay.cursor == stored.cursor && serde_json::to_value(&replay.value)? == stored.value,
+            "replay returns the stored result"
+        );
+        assert_eq!(feed.drain_ready(1), board_store::DrainStatus::Idle);
+        Ok(replay)
+    })?;
+    assert!(
+        replay.value.item.id.to_string() == id,
+        "replay returns stored item"
+    );
+    assert!(stored_item("resend")? == id, "same item after resend");
+    Ok(())
+}
+
 pub fn recovery_reads_no_events_after_rollback(new: NewFixture<'_>) -> TestResult {
     recovery_waits_for_writer(new, false)
 }
@@ -1495,7 +1618,7 @@ fn commit_reply_reports_unknown_outcome(new: NewFixture<'_>, reply: &'static [u8
     let proxy = Proxy::listen(
         &workspace,
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
-        Startup::CommitReply(Arc::clone(&armed), reply),
+        Startup::CommitReply(Arc::clone(&armed), CommitReply::Replace(reply)),
     )?;
     let limit = Duration::from_secs(5);
     let mut config = proxy.config(&workspace, "127.0.0.1", limit);
@@ -1978,7 +2101,7 @@ pub fn host_lists_follow_the_driver_rules(new: NewFixture<'_>) -> TestResult {
 enum Startup {
     Normal,
     Count(Arc<AtomicUsize>),
-    CommitReply(Arc<AtomicBool>, &'static [u8]),
+    CommitReply(Arc<AtomicBool>, CommitReply),
     CaptureWriter(Arc<OnceLock<TcpStream>>),
     Notice,
     StallSetup,
@@ -1991,11 +2114,17 @@ enum Startup {
 enum Ready<'a> {
     Forward,
     Count(&'a AtomicUsize),
-    CommitReply(&'a AtomicBool, &'static [u8]),
+    CommitReply(&'a AtomicBool, &'a CommitReply),
     Notice,
     Cancel,
     Delay(Duration),
     Reject(&'static [u8]),
+}
+
+#[derive(Clone, Copy)]
+enum CommitReply {
+    Replace(&'static [u8]),
+    Withhold,
 }
 
 /// Forwards a response through its `ReadyForQuery` boundary.
@@ -2021,6 +2150,9 @@ fn through_ready(
             && body == b"COMMIT\0"
             && armed.swap(false, Ordering::SeqCst)
         {
+            let CommitReply::Replace(reply) = reply else {
+                return io::copy(server, &mut io::sink()).map(|_| ());
+            };
             let size = u32::try_from(reply.len()).unwrap_or_default() + 4;
             client.write_all(b"E")?;
             client.write_all(&size.to_be_bytes())?;
@@ -2109,7 +2241,7 @@ fn forward(
                         through_ready(
                             &mut from_server,
                             &mut to_client,
-                            Ready::CommitReply(&armed, reply),
+                            Ready::CommitReply(&armed, &reply),
                         )?;
                     }
                 }

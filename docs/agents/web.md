@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 166,658 B**: what a typical task open loads (the first load,
+- **Task content ≤ 166,875 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 166,658 B
-  content cap (166,598 B measured for the shared right column, plus 60 B of room).
+  Count all other files against the 166,875 B
+  content cap (166,775 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -195,17 +195,17 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 382,432 B** (about 373.5 KB) covers all JS and CSS in
+- **Total at most 380,182 B** (about 371.3 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The measured total is 382,332 B, with 100 B of room in the cap.
-  The previous cap was 380,045 B. With board identity, main measured
-  376,698 B and used a cap of 376,798 B. Before board identity, main
-  measured 371,832 B.
+  The access-end signal build measures 380,082 B, with 100 B of room in the
+  cap. The previous cap was 380,045 B for the shared right column. With
+  board identity, main measured 376,698 B and used a cap of
+  376,798 B. Before board identity, main measured 371,832 B.
   Earlier caps used 371,867 B with multiple waits and 370,395 B with
   deferred drag and the move-message dialog, with 100 B of room in each.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
@@ -3364,15 +3364,20 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   first). After a burst of events it is confirmed with `inbox_counts`;
   that answer, and `X-Board-Unread` on any RPC response, are dropped when an
   event was applied after their request was sent.
-- **Reset**: when the server resets the inbox stream (no replay from the cursor), the hosted page
-  reloads through the same access-end path as a removal notice, with the
-  same one-minute reload limit. In local mode the inbox re-lists and
+- **Reset**: an inbox stream reset invokes the access-end path in hosted
+  mode. In local mode the inbox re-lists and
   restarts from the new list's cursor. Replaying events after a reconnect
   does not itself reload the page. An overflow digest keeps the page open.
-- **Board access**: after a hosted grant ends, the server refuses every
-  read and write for that board in all cases. The tab stores its reload time
-  and pending notice in session storage. The session check consumes the
-  pending notice and keeps the reload time. The navigation list reads
+- **Board access**: the server refuses board reads and writes after a hosted
+  grant ends. For daemons that list `board_access_ended`, the tab reads its
+  inbox cursor before it mounts scoped views. The page says “Connecting…”
+  during this read and any retries. Every hosted access-end path clears the
+  page and shows the notice. For an automatic reload, the tab records its
+  reload time and a pending notice in session storage. The next session
+  check consumes the flag and displays the notice.
+  A repeat inside one minute clears the page without another automatic
+  reload. A tab whose daemon lists the event waits a random delay of up to
+  three seconds before an automatic reload. The navigation list reads
   again on focus, certain view changes, board changes and stream recovery.
   The hosted unified view also checks every 15 seconds.
 - Opening a message calls `read_messages`; its body (and, for

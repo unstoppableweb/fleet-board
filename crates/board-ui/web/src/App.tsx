@@ -1,6 +1,6 @@
 import { batch, createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
 import { ApiClient, forgetToken, keepTokenIf, storedToken, stripToken, type LinkToken } from "./api/client";
-import { setHostedRpc, showAccessEndAfterHello } from "./accessEnd";
+import { BOARD_ACCESS_ENDED, setHostedRpc, showAccessEndAfterHello } from "./accessEnd";
 import { ADMIN_REQUIRED, type Agent } from "./api/types";
 import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
@@ -73,6 +73,16 @@ export function Unauthorized(): JSX.Element {
         <p>
           Run <code>board web --as &lt;your human agent&gt;</code> for a new link.
         </p>
+      </main>
+    </div>
+  );
+}
+
+function Connecting(props: { retrying?: boolean }): JSX.Element {
+  return (
+    <div class="app">
+      <main class="gate" data-testid="connecting" data-state={props.retrying ? "reconnecting" : "connecting"}>
+        <p class="muted">{props.retrying ? "Reconnecting…" : "Connecting…"}</p>
       </main>
     </div>
   );
@@ -198,7 +208,8 @@ export function App(): JSX.Element {
       return created;
     },
     (next, state) => {
-      setHostedRpc(next && !allowsBoardSelfJoin(next.manifest?.features) && next.rpc);
+      setHostedRpc(next && !allowsBoardSelfJoin(next.manifest?.features) && next.rpc,
+        next?.manifest?.events.includes(BOARD_ACCESS_ENDED));
       // Every session, from any source (a link, the stored token, a reload),
       // signs in as a human agent or not at all (`board web` issues human
       // links only; an older build stored any agent's token): once its hello
@@ -666,11 +677,7 @@ export function App(): JSX.Element {
         <Unauthorized />
       </Match>
       <Match when={session() === "checking"}>
-        <div class="app">
-          <main class="gate" data-testid="connecting" data-state={retrying() ? "reconnecting" : "connecting"}>
-            <p class="muted">{retrying() ? "Reconnecting…" : "Connecting…"}</p>
-          </main>
-        </div>
+        <Connecting retrying={retrying()} />
       </Match>
       <Match when={mounted()} keyed>
         {({ client: c, identity }) => {
@@ -690,6 +697,7 @@ export function App(): JSX.Element {
           const shared = { client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized };
           const picker = () => BoardPicker(shared);
           return (
+            <Show when={inbox?.ready() ?? true} fallback={<Connecting />}>
             <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()}
               notify={(text) => { if (sessions.client === c) notify(text); }}
               listedItem={!!unifiedItem() && canList(current().view)} isCurrent={isCurrent} onUnauthorized={unauthorized}>
@@ -717,6 +725,7 @@ export function App(): JSX.Element {
                 <InboxPanel inbox={i()} presence={presence} activeBoard={current().board && (renamed()?.split(" ")[1] ?? current().board?.slug)} />
               </Show>}</Show>
             </Shell>
+            </Show>
           );
         }}
       </Match>
