@@ -1,6 +1,7 @@
 import { createComputed, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX, type Resource } from "solid-js";
+import { reloadOnAccessEnd } from "../accessEnd";
 import { isApiError, type ApiClient } from "../api/client";
-import type { BoardSummary, Rpc } from "../api/types";
+import type { BoardId, BoardSummary, Rpc } from "../api/types";
 import "../styles/picker.css";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash } from "../route";
@@ -18,10 +19,10 @@ const MAX_PAGES = 20;
  * order: the picker, the unified view and the item panel's dependency board
  * select.
  */
-export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal): Promise<BoardSummary[]> {
+export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal, maxPages = MAX_PAGES): Promise<BoardSummary[]> {
   const boards: BoardSummary[] = [];
   let after: string | undefined;
-  for (let page = 0; page < MAX_PAGES; page += 1) {
+  for (let page = 0; page < maxPages; page += 1) {
     signal?.throwIfAborted();
     const result = await client.rpc("list_boards", { limit: 500, after }, signal);
     boards.push(...result.items);
@@ -29,6 +30,16 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
     after = result.next;
   }
   return boards;
+}
+
+export async function compareBoardAccess(client: ApiClient, shown: ReadonlySet<BoardId>, signal: AbortSignal, active: () => boolean): Promise<void> {
+  while (active()) {
+    const count = shown.size;
+    const readable = new Set((await allBoards(client, signal, Infinity)).map((board) => board.id));
+    if (shown.size !== count) continue;
+    if (active() && [...shown].some((id) => !readable.has(id))) reloadOnAccessEnd(client.rpc);
+    return;
+  }
 }
 
 function inventory(client: ApiClient, inbox: InboxUi | null) {
@@ -45,6 +56,7 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
       try {
         const list = await allBoards(client, controller.signal);
         if (!controller.signal.aborted) {
+          if (inbox?.observeBoard) for (const board of list) inbox.observeBoard(board.id);
           setKnown(list);
           return list;
         }
