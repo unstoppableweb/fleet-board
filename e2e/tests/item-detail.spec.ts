@@ -1959,6 +1959,38 @@ test("due dates: Shift D, typed and grid picks, the card date and its marks, his
 // Escape, an outside press or focus leaving the due row cancels a pending open.
 // Focus returns to the due-date button unless it moved to another control.
 // A cancelled open never shows the picker when the chunk arrives.
+test("an open date picker follows a refreshed date and keeps typed text", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "date-refresh");
+  const { item } = await createTask(state, board, "Refresh a date");
+  await rpc(state, "update_item", { item: item.id, due: "2030-03-12" });
+  const refresh = await holdReload(page, item.id, { title: item.title });
+  const stream = await holdBoardStream(page);
+  await openItemQuiet(page, state, board, item.number);
+  const row = itemPanel(page).getByTestId("item-due");
+  await row.click();
+  const picker = page.getByTestId("due-popover");
+  const field = picker.getByTestId("due-input");
+  const grid = picker.getByTestId("due-grid");
+  await expect(grid).toHaveAccessibleName("March 2030");
+  await field.fill("in 2w");
+
+  try {
+    await rpc(state, "update_item", { item: item.id, due: "2030-04-18" });
+    refresh.arm();
+    stream.end();
+    await refresh.hit;
+    await expect(field).toHaveValue("in 2w");
+    await expect(row).toBeDisabled();
+  } finally {
+    refresh.release();
+  }
+  await expect(grid).toHaveAccessibleName("April 2030");
+  await expect(grid.locator('[aria-selected="true"] button')).toHaveAttribute("data-date", "2030-04-18");
+  await expect(field).toHaveValue("in 2w");
+  await expect(field).toBeFocused();
+});
+
 test("due dates: Escape, a press outside, a blur or a Tab out cancels a picker that is still loading", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "due-pending");

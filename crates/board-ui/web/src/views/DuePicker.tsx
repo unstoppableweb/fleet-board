@@ -4,7 +4,7 @@
 // Home and End to the week's start and end, and Enter or Space picks. Esc
 // closes it (the popover). Linear's picker works the same way. The popover
 // comes with this chunk (`DuePopover`), so a task open loads no overlay code.
-import { createMemo, createSignal, For, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onMount, Show, type JSX } from "solid-js";
 import { dueDays, dueFromDays, dueLabel } from "../due";
 import { Popover } from "../ui/Popover";
 import { parseDueInput } from "../dueInput";
@@ -41,8 +41,8 @@ function addMonths(date: string, delta: number): string {
 }
 
 export default function DuePicker(props: DuePickerProps): JSX.Element {
-  const start = props.value !== undefined && dueDays(props.value) !== undefined ? props.value : props.today;
-  const [focused, setFocused] = createSignal(start);
+  const start = (value = props.value): string => value !== undefined && dueDays(value) !== undefined ? value : props.today;
+  const [focused, setFocused] = createSignal(start());
   const [text, setText] = createSignal("");
   const parsed = createMemo(() => parseDueInput(text(), props.today));
   let field: HTMLInputElement | undefined;
@@ -70,6 +70,10 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
     setFocused(to);
     queueMicrotask(() => grid?.querySelector<HTMLElement>(`[data-date="${to}"]`)?.focus());
   };
+  createEffect(on(() => props.value, () => {
+    if (grid?.contains(document.activeElement)) move(start());
+    else setFocused(start());
+  }, { defer: true }));
   /** The day of an event's target, if it is a day of the grid. */
   const dayOf = (target: EventTarget | null): string | undefined =>
     target instanceof HTMLElement ? (target.closest("[data-date]")?.getAttribute("data-date") ?? undefined) : undefined;
