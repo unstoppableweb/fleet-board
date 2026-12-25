@@ -667,6 +667,7 @@ async fn guard(
                 let unread = UnreadBudget::new();
                 request.extensions_mut().insert(unread.clone());
                 let mut response = next.run(request).await;
+                let inbox_poll = response.extensions().get::<InboxPollReply>().is_some();
                 if agent.is_some()
                     && let Some(gate) = &state.egress
                 {
@@ -751,6 +752,9 @@ async fn guard(
                         Err(error) if mcp => response = mcp::refused(error),
                         Err(error) => response = api_error(error),
                     }
+                }
+                if hosted && inbox_poll && response.status() == StatusCode::GONE {
+                    note_hosted_inbox_reset();
                 }
                 response
             }
@@ -1817,6 +1821,13 @@ async fn watch_hosted(
     watch.map(Some).map_err(map_store_error)
 }
 
+#[derive(Clone)]
+struct InboxPollReply;
+
+fn note_hosted_inbox_reset() {
+    tracing::info!(name: "hosted.inbox_snapshot_required", "hosted.inbox_snapshot_required");
+}
+
 async fn rpc(
     State(state): State<Arc<HttpState>>,
     Extension(identity): Extension<Identity>,
@@ -1984,6 +1995,9 @@ async fn dispatch_rpc(
             }
         }
     };
+    if request_method == "inbox_after" {
+        response.extensions_mut().insert(InboxPollReply);
+    }
     if let Some(last) = last {
         response.extensions_mut().insert(last);
     }
@@ -3439,6 +3453,9 @@ async fn hosted_egress(
     let ReleaseDecision::Allow(_handoff) = release else {
         return Err(());
     };
+    if chunk.end && matches!(hosted.scope, HostedScope::Inbox(_)) {
+        note_hosted_inbox_reset();
+    }
     Ok(Some(chunk))
 }
 
