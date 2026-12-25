@@ -1,5 +1,5 @@
 import { type Page } from "@playwright/test";
-import { test, expect } from "../backstop";
+import { test, expect, quietRoutes } from "../backstop";
 import {
   admin,
   authorize,
@@ -1016,7 +1016,7 @@ test("hosted search reads and writes its field in memory", async ({ page }) => {
   await expect(page).toHaveURL(boardUrl(state, board));
 });
 
-test("private access signals clear both tabs and reload each tab one time", async ({ page, browser }) => {
+test("an overflow re-list and a delayed first inbox cursor clear boards and reload both tabs", async ({ page, browser }) => {
   const state = readState();
   const former = await createBoard(state, "former-board");
   const other = await createBoard(state, "open-board");
@@ -1032,7 +1032,7 @@ test("private access signals clear both tabs and reload each tab one time", asyn
   let cursorRequested = false;
   let firstLoadFailed = false;
   let cursorReleased = false;
-  let earlyScopedReads = 0;
+  let inboxReads = 0;
   let deleted = false;
   let closing = false;
   const counters = [0, 0];
@@ -1058,20 +1058,22 @@ test("private access signals clear both tabs and reload each tab one time", asyn
         if (closing) return;
         const after = route.request().headers()["last-event-id"];
         if (after === signal && counters[index] === 2) resumed[index] = true;
-        const body = after === head
-          ? `id: ${signal}\nevent: board_access_ended\ndata: ${JSON.stringify({ cursor: signal, seq: Number(signal.split(".")[1]), at: 1, kind: "board_access_ended", data: {} })}\n\n`
-          : ": ready\n\n";
+        const [store, seq] = head?.split(".") ?? [];
+        const overflow = { cursor: `${store}.${Number(seq) + 1}.00000001`, seq: Number(seq) + 1,
+          at: 1, kind: "message_received",
+          data: { message: { id: uniqueSlug("digest"), created_at: 1, topic: "overflow" } } };
+        const body = index === 0 && after === head
+          ? `id: ${overflow.cursor}\nevent: message_received\ndata: ${JSON.stringify(overflow)}\n\n` : ": ready\n\n";
         await route.fulfill({ contentType: "text/event-stream", body });
       });
       await tab.route("**/api/v1/rpc", async (route) => {
         const { method, params } = route.request().postDataJSON();
-        if (index === 1 && !cursorReleased &&
-            ["find_items", "list_boards"].includes(method)) earlyScopedReads++;
         if (method === "inbox_after") {
           await ended;
-          return route.fulfill({ json: { ok: true, result: { events: [], cursor: signal } } });
+          return route.fulfill({ json: { ok: true, result: { events: [], cursor: params.after } } });
         }
         if (method !== "list_inbox" || !params.unread_only) return route.fallback();
+        if (index === 1) inboxReads++;
         if (index === 1 && !cursorReleased) {
           if (!firstLoadFailed) {
             firstLoadFailed = true;
@@ -1083,29 +1085,31 @@ test("private access signals clear both tabs and reload each tab one time", asyn
         }
         const response = await route.fetch();
         const json = await response.json();
-        if (deleted) {
-          json.result.cursor = signal;
-        } else {
+        if (deleted && signal) json.result.cursor = signal;
+        else {
           head = json.result.cursor;
           const [store, seq] = head.split(".");
-          signal = `${store}.${Number(seq) + 1}.00000001`;
+          signal = deleted ? head : `${store}.${Number(seq) + 2}.00000001`;
         }
         await route.fulfill({ response, json });
       });
     }
-    await page.goto(boardUrl(state, former));
+    await page.goto(boardUrl(state, other));
     await otherTab.goto(`${state.httpUrl}/#/`);
     const picker = (board: string) => otherTab.locator(`.picker [data-slug="${board}"]`);
     const formerRail = (tab: Page) => tab.locator(`[data-testid="nav-board"][data-slug="${former}"]`);
-    await expect.poll(() => cursorRequested).toBe(true);
-    await expect(otherTab.getByTestId("connecting")).toHaveText("Connecting…");
-    expect(earlyScopedReads).toBe(0);
-    cursorReleased = true;
-    releaseCursor();
     await expect(picker(other)).toBeVisible();
     await expect(picker(former)).toBeVisible();
     await expect(formerRail(page)).toBeVisible();
-    await expect.poll(() => started.every(Boolean)).toBe(true);
+    await expect.poll(() => started[0]).toBe(true);
+    await otherTab.getByTestId("inbox-toggle").click();
+    const panel = otherTab.getByTestId("inbox-panel");
+    await expect(panel.getByTestId("inbox-empty")).toHaveText("Messages could not be loaded.");
+    const reads = inboxReads;
+    await panel.getByRole("button", { name: "Retry" }).click();
+    await expect.poll(() => inboxReads).toBeGreaterThan(reads);
+    await expect.poll(() => cursorRequested).toBe(true);
+    expect(started[1]).toBe(false);
     for (const [index, tab] of [page, otherTab].entries()) {
       tab.on("request", (request) => {
         if (request.isNavigationRequest() && request.frame() === tab.mainFrame()) counters[index]++;
@@ -1114,8 +1118,12 @@ test("private access signals clear both tabs and reload each tab one time", asyn
     await rpc(state, "delete_board", { board: former }, visitor);
     deleted = true;
     const reloaded = Promise.all([page.waitForEvent("load"), otherTab.waitForEvent("load")]);
+    cursorReleased = true;
+    releaseCursor();
     endAccess();
+    await expect(page.getByRole("alert")).toBeVisible();
     await expect(otherTab.getByRole("alert")).toBeVisible();
+    await expect(page.getByTestId("left-nav")).toHaveCount(0);
     await expect(picker(other)).toHaveCount(0);
     await expect(picker(former)).toHaveCount(0);
     expect(counters[1]).toBe(0);
@@ -1126,7 +1134,6 @@ test("private access signals clear both tabs and reload each tab one time", asyn
       await expect(tab.getByTestId("left-nav")).toHaveCount(0);
     }
     await Promise.all([page.reload(), otherTab.reload()]);
-    await expect(page.getByTestId("board-unavailable")).toBeVisible();
     await expect(page.locator(`[data-testid="nav-board"][data-slug="${other}"]`)).toBeVisible();
     await expect(formerRail(page)).toHaveCount(0);
     await expect(picker(other)).toBeVisible();
@@ -1137,8 +1144,50 @@ test("private access signals clear both tabs and reload each tab one time", asyn
     closing = true;
     endAccess();
     releaseCursor();
+    await quietRoutes(second);
     await second.close();
   }
+});
+
+test("another person's member removal reloads the page and removes the board from the rail and picker", async ({ page }) => {
+  const state = readState();
+  const name = "Board with a grant";
+  const former = await createBoard(state, "removed-grant", { name });
+  const other = await createBoard(state, "retained-grant");
+  const viewer = await newAgent(state, "removed-viewer", "human");
+  for (const board of [former, other]) await joinBoard(state, board, viewer);
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    json.manifest.events.push("board_access_ended");
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const request = route.request().postDataJSON();
+    if (request.method !== "list_boards") return route.fallback();
+    request.params.member = true;
+    await route.fulfill({ response: await route.fetch({ postData: request }) });
+  });
+  await authorize(page, state, viewer);
+  await page.goto(`${state.httpUrl}/#/`);
+  const rail = page.getByTestId("left-nav");
+  const picker = page.locator(".picker");
+  await expect(rail.getByText(name, { exact: true })).toBeVisible();
+  await expect(picker.getByText(name, { exact: true })).toBeVisible();
+  await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
+
+  const reload = page.waitForEvent("load");
+  await rpc(state, "remove_member", { board: former, agent: viewer.agent.id });
+  const inbox = await rpc(state, "list_inbox", { unread_only: true }, viewer);
+  expect(inbox.items.map((message: { topic?: string }) => message.topic)).toContain("member_removed");
+  await reload;
+  await expect(page.getByRole("alert")).toHaveText("A board is no longer available to you. Reload the page to continue.");
+  await page.reload();
+  await expect(rail.locator(`[data-slug="${other}"]`).first()).toBeVisible();
+  await expect(picker.locator(`[data-slug="${other}"]`)).toBeVisible();
+  await expect(rail.getByText(name, { exact: true })).toHaveCount(0);
+  await expect(picker.getByText(name, { exact: true })).toHaveCount(0);
 });
 
 test("a repeated hosted inbox reset shows the notice and limits reloads", async ({ page }) => {
