@@ -6856,13 +6856,13 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   (167,053 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 382,826 B (about 373.9 KB)
+  and the total JS and CSS stays at or below 382,940 B (about 374.0 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The measured total is 382,726 B, with 100 B of room in the cap.
+  The measured total is 382,840 B, with 100 B of room in the cap.
   The hosted inbox recovery build measured 380,460 B with a cap of
   380,560 B. The access-end signal build measured 380,082 B with a cap of
   380,182 B. The board identity build measured 376,698 B and used a cap
