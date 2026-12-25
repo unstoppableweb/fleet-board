@@ -1,6 +1,6 @@
 import { createComputed, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX, type Resource } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
-import type { BoardSummary } from "../api/types";
+import type { BoardSummary, Rpc } from "../api/types";
 import "../styles/picker.css";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash } from "../route";
@@ -33,6 +33,7 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
 
 function inventory(client: ApiClient, inbox: InboxUi | null) {
   const [request, publish] = createSignal<Promise<BoardSummary[]>>();
+  const [known, setKnown] = createSignal<BoardSummary[]>();
   const [searchScope, setScope] = createSignal(1);
   const resetSearch = (): void => { setScope((scope) => scope + 1); };
   let active: AbortController | undefined;
@@ -43,7 +44,10 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
       active = controller;
       try {
         const list = await allBoards(client, controller.signal);
-        if (!controller.signal.aborted) return list;
+        if (!controller.signal.aborted) {
+          setKnown(list);
+          return list;
+        }
       } catch (error) {
         if (!controller.signal.aborted) throw error;
       } finally {
@@ -57,6 +61,7 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
     else publish(scan());
   };
   const invalidate = (): void => {
+    setKnown(undefined);
     resetSearch();
     refresh();
   };
@@ -85,18 +90,22 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
       offReset?.();
       offReload?.();
       active?.abort();
-      inventories.delete(client);
+      inventories.delete(client.rpc);
     });
   };
-  return { request, refresh, subscribe, searchScope, resetSearch, ensure: () => { if (!active) refresh(); } };
+  return { request, known, refresh, subscribe, searchScope, resetSearch, ensure: () => { if (!active) refresh(); } };
 }
 
-const inventories = new WeakMap<ApiClient, ReturnType<typeof inventory>>();
+const inventories = new WeakMap<Rpc, ReturnType<typeof inventory>>();
+
+export function knownBoardName(rpc: Rpc, id: string): string | undefined {
+  return inventories.get(rpc)?.known()?.find((board) => board.id === id)?.name;
+}
 
 export function boardResource(props: { client: ApiClient; inbox: InboxUi | null; onUnauthorized: () => void }, enabled = () => true) {
   const client = props.client;
-  const shared = inventories.get(client) ?? inventory(client, props.inbox);
-  inventories.set(client, shared);
+  const shared = inventories.get(client.rpc) ?? inventory(client, props.inbox);
+  inventories.set(client.rpc, shared);
   shared.subscribe();
   createComputed(() => { if (enabled()) shared.ensure(); });
   const [boards, { mutate }] = createResource<BoardSummary[], Promise<BoardSummary[]>>(shared.request, async (request) => {

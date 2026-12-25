@@ -1,6 +1,6 @@
 import { CARD_CONTROL } from "../dnd/targets";
 import { createEffect, createMemo, createResource, createSignal, For, mapArray, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
-import { relocate } from "../navGuard";
+import { countEdits, registerDraft, relocate } from "../navGuard";
 import { errorReason, isApiError, type ApiClient } from "../api/client";
 import { createBoardSlugs } from "./boardSlugs";
 import { EventStream, type ConnectionState } from "../api/sse";
@@ -11,7 +11,7 @@ import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
 import { EntityIcon } from "../ui/EntityIcon";
 import { Notice } from "../ui/Notice";
-import { keepFocusOnChange } from "../ui/layers";
+import { keepFocusOnChange, wrapTab } from "../ui/layers";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
 import { readPreference, askForDropMessage, writePreference } from "../settings";
@@ -30,8 +30,6 @@ import { parsePrFilter } from "../pullRequests";
 import { BoardActivityPanel, createToast, Topbar, TopbarMore, type Drawer } from "./Topbar";
 import type { MenuItem } from "../ui/Menu";
 import { lazyPanel } from "./lazy";
-import { DropMessage } from "./dropMessageLazy";
-import type { PendingDrop } from "./DropMessage";
 import { loadBoardsOnFailure } from "./Navigation";
 import type { TaskRefScope } from "./ItemPanel";
 import { propertyPicker, propertyShortcuts } from "./properties";
@@ -70,6 +68,94 @@ export function InstructionsText(props: { text: string; refs?: TaskRefScope }): 
     <Show when={props.text.trim() !== ""} fallback={<p class="muted">This board has no instructions yet.</p>}>
       <Markdown text={props.text} class="instructions-text" testid="instructions-text" refs={props.refs} />
     </Show>
+  );
+}
+
+/** A drop waiting for its optional message. */
+export interface PendingDrop {
+  task: string;
+  status: string;
+  position: Position;
+  label: string;
+  to: string;
+}
+
+export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; readOnly: boolean; join?: () => Promise<void>; confirm: (message: string) => void; cancel: () => void }): JSX.Element {
+  const [message, setMessage] = createSignal("");
+  const [joining, setJoining] = createSignal(false);
+  // A move message typed and not sent asks before a move or a session switch drops it (`navGuard.ts`).
+  onCleanup(registerDraft("a move message", () => message().trim() !== ""));
+  let text: HTMLTextAreaElement | undefined;
+  let form: HTMLFormElement | undefined;
+  const task = props.drop.task;
+  onCleanup(() => queueMicrotask(() => {
+    if (document.activeElement === document.body) document.querySelector<HTMLElement>(`[data-task="${CSS.escape(task)}"]`)?.focus();
+  }));
+  const submit = (): void => { if (!props.hidden && !props.readOnly) props.confirm(message()); };
+  createEffect(() => { if (!props.hidden) text?.focus(); });
+  keepFocusOnChange(() => props.readOnly, (element) => form?.contains(element) === true, () => props.hidden ? undefined : text);
+  return (
+    <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden}>
+      <form
+        ref={(el) => countEdits((form = el))}
+        class="dialog"
+        role="dialog"
+        aria-modal={props.hidden ? undefined : "true"}
+        aria-labelledby="drop-message-title"
+        data-testid="drop-message"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+        onKeyDown={(e) => {
+          if (props.hidden) return;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            props.cancel();
+          } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            submit();
+          } else if (e.key === "Tab" && form) {
+            wrapTab(e, form);
+          }
+        }}
+      >
+        <h2 id="drop-message-title">
+          {redactText(`Move ${props.drop.label} to ${props.drop.to}`)}
+        </h2>
+        <Show when={props.readOnly}>
+          <Notice actions={props.join ? (
+            <Button variant="primary" size="sm" busy={joining()} onClick={() => {
+              setJoining(true);
+              void props.join?.().finally(() => setJoining(false));
+            }}>{joining() ? "Joining…" : "Join board"}</Button>
+          ) : undefined}>
+            {boardMembershipGuidance("Join this board to move this item.", props.join !== undefined)}
+          </Notice>
+        </Show>
+        <textarea
+          ref={text}
+          class="editor"
+          data-testid="drop-message-text"
+          aria-label="Message (optional, markdown)"
+          rows={4}
+          maxLength={4096}
+          placeholder="Why it moved (optional)"
+          value={message()}
+          onInput={(e) => setMessage(e.currentTarget.value)}
+        />
+        <div class="editor-actions">
+          <span class="muted">Kept in the item's history and sent to its subscribers.</span>
+          <span class="spacer" />
+          <button type="button" class="tool" data-testid="drop-message-cancel" onClick={() => props.cancel()}>
+            Cancel
+          </button>
+          <Button type="submit" size="sm" variant={props.readOnly ? "secondary" : "primary"} disabled={props.readOnly} testid="drop-message-move">
+            Move
+          </Button>
+        </div>
+      </form>
+    </div>
   );
 }
 
@@ -203,7 +289,7 @@ export function BoardView(props: {
   const boardSlug = createBoardSlugs(props.client.rpc, () => {
     view.board();
     const b = store.board();
-    return b;
+    return b === null ? null : { id: b.id, slug: b.slug };
   });
   let stream: EventStream | null = null;
 
@@ -1245,7 +1331,6 @@ export function BoardView(props: {
             readOnly={member() === false}
             join={selfJoinAllowed() ? async () => { await joinBoard(); } : undefined}
             drop={drop()}
-            notify={notify}
             cancel={() => setPendingDrop(null)}
             confirm={(message) => {
               const d = drop();

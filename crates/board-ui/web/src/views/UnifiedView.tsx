@@ -51,8 +51,7 @@ import { allBoards, boardResource } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { priorityName } from "../ui/Glyph";
 import { StatusGlyph } from "../ui/StatusGlyph";
-import { DropMessage } from "./dropMessageLazy";
-import type { PendingDrop } from "./DropMessage";
+import { DropMessage, type PendingDrop } from "./BoardView";
 import { readPreference, askForDropMessage, writePreference } from "../settings";
 import { bridge, type View } from "./bridge";
 import { Entries } from "./entries";
@@ -1656,7 +1655,6 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         {(pending) => (
           <DropMessage
             drop={pending().drop}
-            notify={notify}
             readOnly={(pending().entry.view.board(), pending().entry.store.member === false)}
             join={selfJoinAllowed ? async () => {
               try {

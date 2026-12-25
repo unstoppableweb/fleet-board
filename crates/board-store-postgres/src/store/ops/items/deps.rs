@@ -448,7 +448,7 @@ pub(super) fn read(
         let mut refs = Vec::new();
         if id.kind() == ItemKind::Task {
             let sql = format!(
-                "SELECT i.card,s.category,b.slug,b.name FROM @.task_deps d JOIN @.items i ON i.id={other} \
+                "SELECT i.card,s.category,b.slug FROM @.task_deps d JOIN @.items i ON i.id={other} \
                  JOIN @.statuses s ON s.id=i.status_id JOIN @.boards b ON b.id=i.board_id \
                  WHERE {by}=$1 AND ($2::text IS NULL OR EXISTS(SELECT 1 FROM @.board_members m \
                  WHERE m.board_id=i.board_id AND m.agent_id=$2)) ORDER BY b.slug,i.number,i.id"
@@ -461,7 +461,6 @@ pub(super) fn read(
                         Ok(ItemBoard {
                             id: card.board_id,
                             slug,
-                            name: Some(col(&row, 3)?),
                         })
                     })
                     .transpose()?;

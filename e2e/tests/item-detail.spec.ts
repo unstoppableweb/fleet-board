@@ -2700,6 +2700,7 @@ test("cross-board dependencies: depend on another board's task, complete it ther
   const entry = section.locator('[data-testid="dep-entry"]');
   await expect(entry).toHaveAttribute("data-ref", `${ops}#1`);
   await expect(entry).toHaveAttribute("data-done", "false");
+  await expect(entry.getByTestId("dep-link")).toHaveText("E2E xdeps-ops · Provision the cluster");
   const badge = page.locator(`article.card[data-ref="${board}#1"] [data-testid="blocked-badge"]`);
   await expect(badge).toBeVisible();
 

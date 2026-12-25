@@ -1498,7 +1498,6 @@ fn event_envelopes() -> Vec<EventEnvelope> {
         board: Some(board_core::ItemBoard {
             id: board_id(),
             slug: BoardSlug::parse("ops").unwrap(),
-            name: None,
         }),
     };
     let bodies = vec![

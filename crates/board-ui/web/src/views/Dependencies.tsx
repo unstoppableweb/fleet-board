@@ -22,9 +22,9 @@ import type { BoardSummary, DependencyRef, Rpc } from "../api/types";
 import { itemHash } from "../route";
 import { cycleDependency, dependencyRef, errorCode, type ItemController } from "../store/itemController";
 import { pickedTaskRef } from "../relations";
-import { allBoards } from "./BoardPicker";
+import { allBoards, knownBoardName } from "./BoardPicker";
 import { redactText } from "../safeLinks";
-import { ItemPicker, looksLikeRef } from "./DuplicateEditor";
+import { ItemPicker, looksLikeRef } from "./relationPicker";
 import { capped } from "./capped";
 import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
 import "./panelStyles";
@@ -54,6 +54,7 @@ export function DependenciesSection(p: {
   slug: () => string;
   addressBoard?: string;
   boardId: string;
+  boardName: (id: string) => string | undefined;
   number: number;
   /** The daemon has `task.cross_board_dependencies`: other boards' tasks in the picker, and "Blocks". */
   crossBoard?: boolean;
@@ -147,9 +148,11 @@ export function DependenciesSection(p: {
     setInvalid(null);
     void p.write("remove the dependency", setBusy, () => p.controller.removeDependency(dep.id)).then(() => restoreItemFocus(addButton));
   };
+  const otherBoard = (board: NonNullable<DependencyRef["board"]>): string =>
+    knownBoardName(p.rpc, board.id) ?? p.boardName(board.id) ?? boards()?.find((item) => item.id === board.id)?.name ?? board.slug;
   const row = (dep: DependencyRef, testid: string): JSX.Element => (
     <TaskReference href={href(dep)} reference={dep.board ? refName(dep) : p.slug() + refName(dep)}
-      title={dep.title} board={dep.board && (dep.board.name ?? "Another board")} category={status(dep)?.category ?? (dep.done ? "done" : "unknown")}
+      title={dep.title} board={dep.board && otherBoard(dep.board)} category={status(dep)?.category ?? (dep.done ? "done" : "unknown")}
       status={status(dep)?.name ?? (dep.done ? "Done" : "Open")} testid={testid} />
   );
   const visible = (): boolean => deps().length > 0 || dependents().length > 0 || adder.open();

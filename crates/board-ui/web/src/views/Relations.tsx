@@ -23,6 +23,8 @@ import { capped } from "./capped";
 import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
 import { dismissPending, onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
 import { TaskReference } from "./TaskReference";
+import { knownBoardName } from "./BoardPicker";
+import { DuplicateEditor } from "./DuplicateEditor";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -61,12 +63,12 @@ function details(error: unknown): Record<string, unknown> {
  * starts the load, and a form opens once the picker is there. One load serves
  * every panel; a failed load is forgotten, so the next try imports again.
  */
-type PickerModule = typeof import("./DuplicateEditor");
+type PickerModule = typeof import("./relationPicker");
 let pickerModule: PickerModule | undefined;
 let pickerPending: Promise<PickerModule> | undefined;
 
 function loadPicker(): Promise<PickerModule> {
-  pickerPending ??= import("./DuplicateEditor").then(
+  pickerPending ??= import("./relationPicker").then(
     (module) => (pickerModule = module),
     (error: unknown) => {
       pickerPending = undefined;
@@ -275,7 +277,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const Row = (q: { item: Omit<RelatedItem, "title"> & { title?: string }; kind: string; remove?: () => void }): JSX.Element => (
     <li class="column-row" data-testid="rel-entry" data-kind={q.kind} data-ref={name(q.item)} data-done={q.item.status_category === "done" ? "true" : "false"}>
       <TaskReference href={href(q.item)} reference={q.item.board_id === p.boardId ? p.slug() + name(q.item) : name(q.item)}
-        title={q.item.title} board={q.item.board_id === p.boardId ? undefined : p.boardSlug(q.item.board_id, "name") ?? "Another board"}
+        title={q.item.title} board={q.item.board_id === p.boardId ? undefined : knownBoardName(p.rpc, q.item.board_id) ?? p.boardSlug(q.item.board_id, "name") ?? slugOf(q.item.board_id) ?? "Another board"}
         category={q.item.status_category} status={q.item.status_category === "unknown" ? undefined : q.item.status_category} testid="rel-link" />
       <Show when={q.remove}>
         {(remove) => <SectionRemove label={redactText(`Unrelate ${name(q.item)}`)} testid="rel-remove"
@@ -329,11 +331,9 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
         </div>
       </Show>
       <Show when={picker()}>
-        {(module) => {
-          const DuplicateEditor = module().DuplicateEditor;
-          return <DuplicateEditor panel={p} duplicate={duplicate} busy={busy} setBusy={setBusy}
-            Picker={Picker} card={card} name={name} otherBoard={otherBoard} typedName={typedName} picked={picked} notSelf={notSelf} />;
-        }}
+        {(module) => <DuplicateEditor panel={p} duplicate={duplicate} busy={busy} setBusy={setBusy}
+          feedback={module().duplicateFeedback} Picker={Picker} card={card} name={name} otherBoard={otherBoard}
+          typedName={typedName} picked={picked} notSelf={notSelf} />}
       </Show>
       <Show when={adder.open()}>
         <form class="link-form rel-form" hidden={p.readOnly()} data-testid="relate-form" data-draft ref={adder.form} onSubmit={relate} onKeyDown={(e) => adder.onKeyDown(e)}>

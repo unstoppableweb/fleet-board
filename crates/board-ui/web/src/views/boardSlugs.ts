@@ -10,7 +10,7 @@ import type { Rpc } from "../api/types";
 
 export type BoardSlugs = (board: string, field?: "slug" | "name") => string | undefined;
 
-export function createBoardSlugs(rpc: Rpc, own: () => { id: string; slug: string; name: string } | null): BoardSlugs {
+export function createBoardSlugs(rpc: Rpc, own: () => { id: string; slug: string; name?: string } | null): BoardSlugs {
   const [tick, setTick] = createSignal(0);
   const slugs = new Map<string, { slug: string; name: string }>();
   const asked = new Set<string>();
@@ -19,7 +19,7 @@ export function createBoardSlugs(rpc: Rpc, own: () => { id: string; slug: string
     if (current?.id === board) return current[field];
     tick();
     const slug = slugs.get(board)?.[field];
-    if (slug === undefined && !asked.has(board)) {
+    if (field === "slug" && slug === undefined && !asked.has(board)) {
       asked.add(board);
       rpc("get_board", { board }).then(
         (info) => {

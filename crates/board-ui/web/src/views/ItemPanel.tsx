@@ -46,6 +46,7 @@ import { capped } from "./capped";
 import { panelItemRefs } from "../relations";
 import { Navigation } from "./Navigation";
 import { ItemActionsTrigger, PageHeader, pageSiblings } from "./TaskPage";
+import { TaskReference } from "./TaskReference";
 import { createToast } from "./Topbar";
 import type { PageWalk } from "./itemOpener";
 import { loadPropertyMenu, setPanelSurface } from "./properties";
@@ -840,6 +841,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   <Dependencies
                     action={action} controller={controller} track={track} write={write} frozen={writeFrozen}
                     slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} number={props.number}
+                    boardName={(id) => boardSlug(id, "name")}
                     crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc}
                     readOnly={readOnly}
                   />
@@ -1049,7 +1051,6 @@ const SubTasksSection = lazyPanel(() => import("./SubTasks").then((m) => m.defau
 // With its popover: the menu kit's chunk loads with it, not with the task. Pointing at or
 // focusing the due button preloads it, so the picker opens at once.
 const LazyDuePopover = lazyPanel(() => import("./DuePicker").then((m) => m.DuePopover), "the date picker");
-const TaskReference = lazyPanel(() => import("./TaskReference").then((m) => m.TaskReference), "the parent reference", undefined, () => null);
 const DUE_KEY = "Shift+d";
 /** The inline title editor, loaded the first time Rename is used. */
 const LazyTitleEditor = lazyPanel(() => Promise.all([import("./TitleEditor"), tokenTableSettled()]).then(([m]) => m.default), "the title editor");

@@ -1301,9 +1301,6 @@ pub struct ItemBoard {
     pub id: BoardId,
     /// Current normalized board slug.
     pub slug: BoardSlug,
-    /// Display name when included in an item detail read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
 }
 
 /// The source identity returned after a task changes boards.
