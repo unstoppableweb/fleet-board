@@ -1486,6 +1486,36 @@ test("panel properties wait for earlier card choices", async ({ page }) => {
   await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.priority).toBe("low");
 });
 
+test("Set parent waits for a card property pick", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "parent-wait");
+  const { item } = await createTask(state, board, "Wait for a card pick");
+  await openBoard(page, state, board);
+  const card = page.locator(`article.card[data-ref="${board}#${item.number}"]`);
+  const { holdNext, requested } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "update_item" && params.priority === "high");
+  const menu = page.getByTestId("item-actions-menu");
+  const parent = menu.getByTestId("action-parent");
+  try {
+    await card.focus();
+    await page.keyboard.press("p");
+    await page.getByTestId("priority-high").click();
+    await expect.poll(() => requested("update_item")).toBe(1);
+    await card.click();
+    await itemPanel(page).getByTestId("item-actions").click();
+    await expect(parent).toBeVisible();
+    await expect(parent).toBeDisabled();
+    await expect(parent).toContainText("Saving…");
+    await parent.dispatchEvent("click");
+    await expect(page.getByTestId("parent-menu")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(parent).toBeEnabled();
+  await parent.click();
+  await expect(page.getByTestId("parent-menu")).toBeVisible();
+});
+
 test("an owner question survives a refresh and closes when the owner changes", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "owner-refresh");

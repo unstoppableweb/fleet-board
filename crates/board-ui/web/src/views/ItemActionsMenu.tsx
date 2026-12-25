@@ -21,6 +21,7 @@ const actions: (MenuItem & { id: ItemAction | CopyAction })[] = [
 export default function ItemActionsMenu(p: {
   anchor: () => HTMLElement;
   close: () => void;
+  parentWaiting: () => boolean;
   available: (id: ItemAction) => boolean;
   act: (id: ItemAction) => void;
   copy?: (id: CopyAction) => void;
@@ -28,7 +29,8 @@ export default function ItemActionsMenu(p: {
   return <Menu open anchor={p.anchor} returnFocus={p.anchor} label="More actions" testid="item-actions-menu"
     autoFocus="first" filter="none" items={actions.filter((row) => row.group === "copy" ? p.copy : p.available(row.id as ItemAction)).map((row) => ({
       ...row, testid: `${row.group === "copy" ? "page" : "action"}-${row.id}`,
-      count: row.group === "relations" || row.id === "parent" ? <ChevronRightIcon /> : undefined,
+      disabled: row.id === "parent" && p.parentWaiting(),
+      count: row.id === "parent" && p.parentWaiting() ? "Saving…" : row.group === "relations" || row.id === "parent" ? <ChevronRightIcon /> : undefined,
     }))} onOpenChange={p.close} onSelect={(row) => {
       if (row.group === "copy") p.copy?.(row.id as CopyAction);
       else queueMicrotask(() => p.act(row.id as ItemAction));

@@ -654,7 +654,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   let moveOpener: HTMLElement | undefined;
   const moveEnabled = () => props.features?.includes(MOVE_BOARD_FEATURE) === true;
   const [pickerReset, resetPicker] = createSignal(0, { equals: false });
+  const queued = (): boolean => {
+    const id = card()?.id;
+    return id !== undefined && Array.from(queues().get(id)?.picks().values() ?? []).some((pick) => pick.version === undefined);
+  };
   const actions = {
+    parentWaiting: queued,
     disabled: () => !readOnly() && writing() > 0,
     beforeOpen: () => { resetPicker(0); },
     available(id: ItemAction): boolean {
@@ -668,7 +673,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       return id === "parent" || props.relations === true;
     },
     act(id: ItemAction, trigger: HTMLElement): void {
-      if (!trigger.isConnected || !actions.available(id)) return;
+      if (!trigger.isConnected || !actions.available(id) || (id === "parent" && queued())) return;
       if (id !== "move") return void setAction({ id, trigger });
       action.clear();
       moveOpener = trigger;
@@ -787,7 +792,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const title = <Title card={c()} controller={controller} track={track} write={write} frozen={writeFrozen} directory={directory} namer={namer} />;
               /** A project's page: its own chunk adds tabs and gutter sections around this body. */
               const projectPage = (): boolean => page() && c().kind === "project";
-              const fields = <Fields action={action} pickerReset={pickerReset} project={projectItem} projectFallback={projectFallback} parent={parentItem} canMove={() => !readOnly() && moveEnabled()}
+              const fields = <Fields action={action} queued={queued} pickerReset={pickerReset} project={projectItem} projectFallback={projectFallback} parent={parentItem} canMove={() => !readOnly() && moveEnabled()}
                 move={(trigger) => actions.act("move", trigger)} card={c()} props={props} controller={controller} track={track} blocked={blocked} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
               const waiting = (
                 <Show when={props.waiting}>
@@ -1144,8 +1149,8 @@ const PropertyValue = (p: { icon: () => JSX.Element; text: string }): JSX.Elemen
 
 type Related = Awaited<ReturnType<ItemController["relatedItem"]>>;
 
-function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; pickerReset: Accessor<number>; project: Accessor<Related | undefined>; projectFallback: () => string; parent: Accessor<Related | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
-  const { props, controller } = p;
+function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; queued: () => boolean; pickerReset: Accessor<number>; project: Accessor<Related | undefined>; projectFallback: () => string; parent: Accessor<Related | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
+  const { props, controller, queued } = p;
   const boardItem = p.card.id;
   const navigation = useContext(Navigation);
   const [busy, setBusy] = createSignal(false);
@@ -1160,7 +1165,6 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     return controller.store.card ?? p.card;
   };
   type WriteRow = PropertyKind | "estimate" | "due" | "subscribers";
-  const queued = (): boolean => Array.from(queues().get(card().id)?.picks().values() ?? []).some((pick) => pick.version === undefined);
   const disabled = (): boolean => busy() || queued() || frozen();
   const [failure, setFailure] = createSignal<{ row: WriteRow; text: string }>();
   const save = (row: WriteRow, what: string, send: (version: number) => Promise<unknown>): Promise<boolean> => {
