@@ -2967,6 +2967,48 @@ async fn a_disable_after_the_fleet_start_stops_the_send() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::DisableAfterTheFleetStart).await
 }
 
+/// Removing an exec channel after its pre-start check stops payload bytes from
+/// reaching the old command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_removal_after_the_exec_check_stops_the_send() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::RemoveExecAfterTheCheck).await
+}
+
+/// Replacing an exec channel after its pre-start check stops payload bytes
+/// from reaching the old command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_replacement_after_the_exec_check_stops_the_send() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::ReplaceExecAfterTheCheck).await
+}
+
+/// Removing a webhook channel while it connects stops the body from reaching
+/// the old endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_removal_during_the_webhook_connect_stops_the_body() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::RemoveWebhookAtTheBody).await
+}
+
+/// Replacing a webhook channel while it connects stops the body from reaching
+/// the old endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_replacement_during_the_webhook_connect_stops_the_body() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::ReplaceWebhookAtTheBody).await
+}
+
+/// Removing a fleet channel while its `send` starts stops the payload from
+/// reaching the old session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_removal_after_the_fleet_start_stops_the_send() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::RemoveFleetAfterTheCheck).await
+}
+
+/// Replacing a fleet channel while its `send` starts stops the payload from
+/// reaching the old session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_replacement_after_the_fleet_start_stops_the_send() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::ReplaceFleetAfterTheCheck).await
+}
+
 /// A disable that the store refuses makes one attempt stale and nothing
 /// more: no byte goes before the retry, and the retry delivers the batch
 /// once.
@@ -3483,6 +3525,17 @@ fn disable_receiver() -> TestResult<board_protocol::Request> {
     }))?)
 }
 
+/// The daemon's `update_agent` channel request for the claimed batch's receiver.
+fn update_channels(channels: &[serde_json::Value]) -> TestResult<board_protocol::Request> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "method": "update_agent",
+        "params": {
+            "agent": "claimed-receiver",
+            "delivery_channels": channels,
+        }
+    }))?)
+}
+
 /// Where the delete (or the receiver's disable or expiry) commits in a
 /// claimed batch's delivery.
 #[derive(Clone, Copy)]
@@ -3547,6 +3600,18 @@ enum DeleteAt {
     BeforeTheExecStart,
     /// Before the check that permits the exec command to start.
     BeforeTheExecCheck,
+    /// Channel removed after the exec pre-start check.
+    RemoveExecAfterTheCheck,
+    /// Channel replaced after the exec pre-start check.
+    ReplaceExecAfterTheCheck,
+    /// Channel removed in the webhook body's first poll, after the connect.
+    RemoveWebhookAtTheBody,
+    /// Channel replaced in the webhook body's first poll, after the connect.
+    ReplaceWebhookAtTheBody,
+    /// Channel removed while the fleet `send` starts.
+    RemoveFleetAfterTheCheck,
+    /// Channel replaced while the fleet `send` starts.
+    ReplaceFleetAfterTheCheck,
 }
 
 /// Runs the production input check without starting a process.
@@ -3625,10 +3690,12 @@ impl DeleteAt {
                     | Self::RefusedDisableAfterTheFleetStart
                     | Self::DisableHeldAfterItsCommit
                     | Self::RefusedDisable
+                    | Self::RemoveFleetAfterTheCheck
+                    | Self::ReplaceFleetAfterTheCheck
             )
     }
 
-    /// Whether the receiver must get nothing (a disable or an expiry).
+    /// Whether the receiver must get nothing (disable, expiry or channel change).
     const fn stops(self) -> bool {
         matches!(
             self,
@@ -3637,11 +3704,23 @@ impl DeleteAt {
                 | Self::ExpiryAfterTheCheck
                 | Self::DisableHeldAfterItsCommit
                 | Self::SweepThenClockStepBack
+                | Self::RemoveExecAfterTheCheck
+                | Self::ReplaceExecAfterTheCheck
+                | Self::RemoveWebhookAtTheBody
+                | Self::ReplaceWebhookAtTheBody
+                | Self::RemoveFleetAfterTheCheck
+                | Self::ReplaceFleetAfterTheCheck
         )
     }
 
     const fn exec(self) -> bool {
-        matches!(self, Self::BeforeTheExecStart | Self::BeforeTheExecCheck)
+        matches!(
+            self,
+            Self::BeforeTheExecStart
+                | Self::BeforeTheExecCheck
+                | Self::RemoveExecAfterTheCheck
+                | Self::ReplaceExecAfterTheCheck
+        )
     }
 
     const fn mid_stdin(self) -> bool {
@@ -4107,7 +4186,10 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         );
     }
     let (pause, due, resume) = match at {
-        DeleteAt::AtTheWebhookBody | DeleteAt::DisableAtTheWebhookBody => SendPause::at_the_body(),
+        DeleteAt::AtTheWebhookBody
+        | DeleteAt::DisableAtTheWebhookBody
+        | DeleteAt::RemoveWebhookAtTheBody
+        | DeleteAt::ReplaceWebhookAtTheBody => SendPause::at_the_body(),
         DeleteAt::AfterTheFleetStart
         | DeleteAt::PurgeAfterTheFleetStart
         | DeleteAt::MentionDeleteAfterLaunch
@@ -4123,7 +4205,11 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         | DeleteAt::DisableHeldAfterItsCommit
         | DeleteAt::RefusedDisable
         | DeleteAt::SweepThenClockStepBack
-        | DeleteAt::ExpiryAfterTheCheck => SendPause::after_the_check(),
+        | DeleteAt::ExpiryAfterTheCheck
+        | DeleteAt::RemoveExecAfterTheCheck
+        | DeleteAt::ReplaceExecAfterTheCheck
+        | DeleteAt::RemoveFleetAfterTheCheck
+        | DeleteAt::ReplaceFleetAfterTheCheck => SendPause::after_the_check(),
         _ => SendPause::new(),
     };
     let paused = matches!(
@@ -4148,6 +4234,12 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::RefusedDisable
             | DeleteAt::SweepThenClockStepBack
             | DeleteAt::ExpiryAfterTheCheck
+            | DeleteAt::RemoveExecAfterTheCheck
+            | DeleteAt::ReplaceExecAfterTheCheck
+            | DeleteAt::RemoveWebhookAtTheBody
+            | DeleteAt::ReplaceWebhookAtTheBody
+            | DeleteAt::RemoveFleetAfterTheCheck
+            | DeleteAt::ReplaceFleetAfterTheCheck
     );
     let retry_hold = matches!(
         at,
@@ -4325,6 +4417,47 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             DeleteAt::DisableAtTheWebhookBody | DeleteAt::DisableAfterTheFleetStart => {
                 daemon
                     .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
+                    .await?;
+            }
+            DeleteAt::RemoveExecAfterTheCheck
+            | DeleteAt::RemoveWebhookAtTheBody
+            | DeleteAt::RemoveFleetAfterTheCheck => {
+                daemon
+                    .dispatch(update_channels(&[])?, &ActorRef::LocalAdmin)
+                    .await?;
+            }
+            DeleteAt::ReplaceExecAfterTheCheck => {
+                let replacement = serde_json::json!({
+                    "kind": "exec",
+                    "argv": ["/nonexistent/board-exec-replaced"],
+                    "timeout_secs": 20,
+                    "content": "summary"
+                });
+                daemon
+                    .dispatch(update_channels(&[replacement])?, &ActorRef::LocalAdmin)
+                    .await?;
+            }
+            DeleteAt::ReplaceWebhookAtTheBody => {
+                let replacement = serde_json::json!({
+                    "kind": "webhook",
+                    "url": url,
+                    "timeout_secs": 20,
+                    "content": "summary"
+                });
+                daemon
+                    .dispatch(update_channels(&[replacement])?, &ActorRef::LocalAdmin)
+                    .await?;
+            }
+            DeleteAt::ReplaceFleetAfterTheCheck => {
+                let replacement = serde_json::json!({
+                    "kind": "fleet",
+                    "session": "ses_replaced",
+                    "fleet_home": dir.path(),
+                    "wake": ["idle"],
+                    "content": "summary"
+                });
+                daemon
+                    .dispatch(update_channels(&[replacement])?, &ActorRef::LocalAdmin)
                     .await?;
             }
             DeleteAt::RefusedDisableAfterTheFleetStart => {
@@ -4564,6 +4697,14 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             inputs.iter().all(|input| !input.contains(SECRET)),
             "the exec input held removed text"
         );
+        if at.stops() {
+            assert_eq!(starts, 1, "no retry starts after the channel change");
+            assert!(
+                inputs.iter().all(String::is_empty),
+                "zero payload bytes go out after the channel change"
+            );
+            return Ok(());
+        }
         if matches!(at, DeleteAt::BeforeTheExecCheck) {
             // The check stops the stale attempt before it starts the command.
             assert_eq!(

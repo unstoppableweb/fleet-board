@@ -7531,9 +7531,10 @@ pending | retrying → cancelled
 - **Cancellation.** A batch is `cancelled` when all its messages were read
   or removed (an overflow digest superseded by a newer one),
   before it went out, when its channel is removed or replaced, or when the
-  agent is disabled. A disable that commits during an attempt stops it at
-  its next check, and an expired agent's deliveries stop at the next check
-  after its expiry time (§5 "Buffered copies").
+  agent is disabled. A disable or a channel removal or replacement
+  (`update_agent` with `delivery_channels`) that commits during an attempt
+  stops it at its next check, and an expired agent's deliveries stop at the
+  next check after its expiry time (§5 "Buffered copies").
 - **Recovery.** Only one daemon runs per data root (§1), so at start-up every
   row still `in_flight` belongs to a previous process. Until the first
   maintenance pass no attempt of such a row can renew or finish. That pass
