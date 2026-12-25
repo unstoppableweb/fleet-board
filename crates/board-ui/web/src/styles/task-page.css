@@ -58,6 +58,7 @@
 }
 
 .page-crumbs > a:first-child > span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -66,9 +67,7 @@
   flex: none;
 }
 
-.page-crumb-title {
-  color: var(--fg-primary);
-}
+.page-crumb-title { color: var(--fg-primary); }
 
 .page-crumb-sep {
   color: var(--fg-tertiary);

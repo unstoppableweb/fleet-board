@@ -165,7 +165,7 @@
 .chip-x:focus-visible {
   color: var(--fg-primary);
   background: var(--line-primary);
-  outline: 2px solid var(--line-focus);
+  outline: none;
 }
 
 .item-activity {
