@@ -24876,6 +24876,39 @@ async fn first_run_reply_after_an_unread_count_failure_is_sent() -> TestResult {
     h.finish().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotation_reply_marks_unknown_outcome() -> TestResult {
+    let mut answers = Vec::new();
+    for hosted in [false, true] {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, hosted).await?;
+        board_daemon::test_support::fail_next_revocation_read(&h.board);
+        let (status, reply) = h
+            .rpc_as(
+                true,
+                Some(&h.token),
+                json!({"method":"rotate_agent_token","params":{}}),
+            )
+            .await?;
+        let (old, _) = h
+            .rpc_as(true, Some(&h.token), json!({"method":"whoami","params":{}}))
+            .await?;
+        assert_eq!(old, StatusCode::UNAUTHORIZED, "the rotation must commit");
+        answers.push((
+            status,
+            reply["error"]["code"] == "unavailable",
+            reply["error"]["details"]["outcome"] == "unknown",
+            reply["error"]["retryable"] == false,
+            reply.get("result").is_none(),
+        ));
+        h.finish().await?;
+    }
+    assert_eq!(
+        answers,
+        [(StatusCode::SERVICE_UNAVAILABLE, true, true, true, true); 2]
+    );
+    Ok(())
+}
+
 /// A token rotation and an agent update answer HTTP 200, and the rotation's new token works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotation_and_update_reply_shape() -> TestResult {

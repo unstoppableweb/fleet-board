@@ -7958,6 +7958,10 @@ default is a later step.
     retryable `unavailable` above). An executed write needs no second check: it
     verified the credential inside its own transaction (and a self-rotation's
     answer must carry the new token). Over TCP, every API call needs an agent token.
+  - The daemon reports an unknown outcome if the revocation read fails after
+    a token rotation commits. Rotation rejects idempotency keys, so the error
+    has `retryable: false`. The hosted release check gives priority to a
+    confirmed revocation or expiry.
   The CLI keeps each token in `$BOARD_HOME/agents/<name>.token` (0600).
 - **What this protects.** It is identity between cooperating local agents,
   not a sandbox: any process running as the same OS user can read the token
