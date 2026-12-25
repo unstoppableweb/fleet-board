@@ -45,7 +45,7 @@ cases! {
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     first_read_waits_for_the_workspace_lock,
     recovery_readers_share_the_barrier_result, recovery_reuses_readers_after_rollback,
-    commit_deadline_requests_replay,
+    commit_deadline_requests_replay, commit_reply_deadline_keeps_one_write,
     recovery_reads_events_after_commit, recovery_reads_no_events_after_rollback,
     commit_cancel_reports_unknown_outcome, fatal_commit_conflict_has_no_retry_hint, localized_fatal_commit_conflict_has_no_retry_hint,
     recovery_publishes_only_durable_rows, recovery_snapshot_follows_the_workspace_lock,
