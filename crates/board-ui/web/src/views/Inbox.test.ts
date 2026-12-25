@@ -6,6 +6,7 @@ import { EventStream, type StreamOptions } from "../api/sse";
 import type { InboxEventEnvelope } from "../api/types";
 import { moveBoards } from "../moveBoard";
 import { createInbox } from "./Inbox";
+import { searchItems } from "./itemSearch";
 
 vi.mock("solid-js/web", async (importOriginal) => ({
   ...await importOriginal<typeof import("solid-js/web")>(),
@@ -143,7 +144,7 @@ it("ends a stalled first inbox read at five seconds and retries to start the pri
   expect(EventStream).toHaveBeenCalledWith(expect.objectContaining({ after: cursor(1) }));
 });
 
-it.each(["error", "timeout"])("suspends private views after a board check %s and resumes after a valid check", async (mode) => {
+it.each(["error", "slow", "timeout"])("protects views and recovers after a board check %s", async (mode) => {
   const board = { id: crypto.randomUUID() };
   let seq = 1;
   let reads = 0;
@@ -152,6 +153,7 @@ it.each(["error", "timeout"])("suspends private views after a board check %s and
     if (method !== "list_boards") return { unread: 0 };
     if (++reads > 1) return { items: [board] };
     if (mode === "error") throw new Error("Unavailable");
+    if (mode === "slow") return new Promise((resolve) => setTimeout(() => resolve({ items: [board] }), 6_000));
     return pendingRead(signal);
   });
   const inbox = mount(rpc as ApiClient["rpc"]);
@@ -160,17 +162,82 @@ it.each(["error", "timeout"])("suspends private views after a board check %s and
   seq = 3;
   overflow(2);
   await flush();
-  if (mode === "timeout") {
+  expect(inbox.ready()).toBe(true);
+  if (mode !== "error") {
     await vi.advanceTimersByTimeAsync(4_999);
     expect(inbox.ready()).toBe(true);
     await vi.advanceTimersByTimeAsync(1);
+    expect(inbox.ready()).toBe(false);
+    if (mode === "timeout") await vi.advanceTimersByTimeAsync(55_000);
   }
-  expect(inbox.ready()).toBe(false);
   expect(EventStream).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(1_000);
   expect(inbox.ready()).toBe(true);
+  expect(reads).toBe(mode === "slow" ? 1 : 2);
   expect(EventStream).toHaveBeenLastCalledWith(expect.objectContaining({ after: cursor(3) }));
   expect(closePage).not.toHaveBeenCalled();
+});
+
+it("keeps the first privacy deadline across overflow digests", async () => {
+  let seq = 1;
+  const rpc = vi.fn(async (method, _params, signal) => {
+    if (method === "list_inbox") return pageAt(seq);
+    if (method === "list_boards") return pendingRead(signal);
+    return { unread: 0 };
+  });
+  const inbox = mount(rpc as ApiClient["rpc"]);
+  await flush();
+  inbox.observeBoard?.(crypto.randomUUID());
+  seq = 3;
+  overflow(2);
+  await flush();
+  await vi.advanceTimersByTimeAsync(4_999);
+  expect(inbox.ready()).toBe(true);
+  seq = 5;
+  overflow(4);
+  await flush();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(inbox.ready()).toBe(false);
+});
+
+it("starts the first private stream after a six-second board check", async () => {
+  const board = { id: crypto.randomUUID() };
+  let reads = 0;
+  const rpc = vi.fn(async (method) => {
+    if (method === "list_inbox") return pageAt(1);
+    if (method !== "list_boards") return { unread: 0 };
+    reads += 1;
+    return new Promise((resolve) => setTimeout(() => resolve({ items: [board] }), 6_000));
+  });
+  const inbox = mount(rpc as ApiClient["rpc"], false);
+  inbox.observeBoard?.(board.id);
+  await flush();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(inbox.ready()).toBe(false);
+  expect(EventStream).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(reads).toBe(1);
+  expect(inbox.ready()).toBe(true);
+  expect(EventStream).toHaveBeenCalledWith(expect.objectContaining({ after: cursor(1) }));
+});
+
+it("checks the board of a task selector result during an inbox re-list", async () => {
+  const card = { id: "task", board_id: crypto.randomUUID() };
+  let seq = 1;
+  const rpc = vi.fn(async (method) => {
+    if (method === "list_inbox") return pageAt(seq);
+    if (method === "find_items") return { items: [card] };
+    if (method === "list_boards") return { items: [] };
+    if (method === "get_board") throw missing();
+    return { unread: 0 };
+  }) as unknown as ApiClient["rpc"];
+  mount(rpc);
+  await flush();
+  expect((await searchItems(rpc, "task", { preferBoard: "board", want: 1, maxPages: 1, slugOf: () => "tasks" })).items).toEqual([card]);
+  seq = 3;
+  overflow(2);
+  await flush();
+  expect(closePage).toHaveBeenCalledTimes(1);
 });
 
 it("checks a destination from the move selector during an inbox re-list", async () => {

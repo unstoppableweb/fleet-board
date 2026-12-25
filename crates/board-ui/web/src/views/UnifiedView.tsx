@@ -44,6 +44,7 @@ import { itemOpener, type Openable } from "./itemOpener";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { FavoriteQuery } from "../store/favoriteQuery";
+import { observeItems } from "../store/observeBoards";
 import type { Favorites } from "../store/favorites";
 import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, unifiedItemHash, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
@@ -464,7 +465,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const pages = new FavoriteQuery(props.client.rpc, (cards, cursor, signal) => {
       const accepted = new Set<string>();
       const batches = new Map<Entry, ItemCard[]>();
-      for (const card of cards) {
+      for (const card of observeItems(props.client.rpc, cards)) {
         const entry = boards().get(card.board_id);
         if (!entry) {
           if (!chosen().length && !byId.get(card.board_id)) {

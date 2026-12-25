@@ -41,10 +41,10 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   const ready = () => gate() === true;
   const controller = new InboxController(client.rpc, {
     sent: () => client.sent,
-    compareBoards: shown && ((signal, active) => shown.size ? import("./BoardPicker").then(
-      ({ compareBoardAccess }) => compareBoardAccess(client, shown, signal, active),
-    ) : undefined),
-    onListFailure: (checkingAccess) => setGate((open) => !checkingAccess && open !== false),
+    compareBoards: shown && (async (signal) => {
+      if (shown.size) await (await import("./BoardPicker")).compareBoardAccess(client, shown, signal);
+    }),
+    onGateChange: (open) => setGate((current) => open && current !== false),
   });
   const [tick, setTick] = createSignal(0, { equals: false });
   const [open, setOpen] = createSignal(false);

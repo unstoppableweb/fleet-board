@@ -32,17 +32,17 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
   return boards;
 }
 
-export async function compareBoardAccess(client: ApiClient, shown: ReadonlySet<BoardId>, signal: AbortSignal, active: () => boolean): Promise<void> {
+export async function compareBoardAccess(client: ApiClient, shown: ReadonlySet<BoardId>, signal: AbortSignal): Promise<void> {
   const readable = new Set((await allBoards(client, signal, Infinity)).map((board) => board.id));
   // A rename can move a board across the page boundary. Check omitted IDs directly.
   for (const id of shown) {
-    if (!active()) return;
+    if (signal.aborted) return;
     if (readable.has(id)) continue;
     try {
       await client.rpc("get_board", { board: id }, signal);
     } catch (error) {
       if (errorCode(error) !== "not_found") throw error;
-      if (active()) reloadOnAccessEnd(client.rpc);
+      if (!signal.aborted) reloadOnAccessEnd(client.rpc);
       return;
     }
   }

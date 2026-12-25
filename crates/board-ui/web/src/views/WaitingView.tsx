@@ -34,6 +34,7 @@ import { parseUnifiedRoute } from "../route";
 import { redactText } from "../safeLinks";
 import type { Identity } from "../session";
 import { listAgents } from "../store/agents";
+import { observeItems } from "../store/observeBoards";
 import { BoardController } from "../store/controller";
 import { askedBy, countText, WAITING_PAGE } from "../store/waiting";
 import { questionCount } from "../store/selectedWait";
@@ -309,7 +310,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   });
   const rows = createMemo((last: TriageRow[]): TriageRow[] => {
     const order = new Map(last.map(({ card }, index) => [card.id, index]));
-    return rowsOf([...waitingState().rows.values()].map(({ card }) => card), null, order);
+    const cards = observeItems(feed.rpc, [...waitingState().rows.values()].map(({ card }) => card));
+    return rowsOf(cards, null, order);
   }, []);
   const endedOf = (card: ItemCard) => {
     const row = waitingState().rows.get(card.id);
@@ -637,6 +639,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   /** The board's entry, made (and loaded) the first time one of its items opens here. */
   const entryFor = (id: string): BoardEntry =>
     entries.open(id, () => {
+      props.inbox?.observeBoard?.(id);
       const controller = new BoardController(props.client.rpc, id, {
         kind: "task", self: props.client.agent?.id ?? null, roles,
         onUnavailable: selfJoinAllowed ? undefined : () => {
