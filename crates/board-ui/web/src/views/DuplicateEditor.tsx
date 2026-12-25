@@ -5,7 +5,7 @@ import type { ItemPickerProps } from "./ItemPicker";
 import type { AddForm } from "./addForm";
 import type { ItemCard, MarkDuplicateResult } from "../api/types";
 import { parseTask, pickedTaskRef, repointRefusal, type TypedTask } from "../relations";
-import type { duplicateFeedback, MarkError } from "./relationPicker";
+import { duplicateFeedback, type MarkError } from "./relationPicker";
 import type { RelationsProps } from "./Relations";
 
 function details(error: unknown): Record<string, unknown> {
@@ -20,7 +20,6 @@ export function DuplicateEditor(q: {
   duplicate: AddForm;
   busy: () => boolean;
   setBusy: (value: boolean) => void;
-  feedback: typeof duplicateFeedback;
   Picker: Component<Pick<ItemPickerProps, "label" | "exclude" | "value" | "onValue" | "onPick" | "invalid" | "testid">>;
   card: () => ItemCard | null;
   name: (item: { board_id: string; number: number }) => string;
@@ -50,7 +49,7 @@ export function DuplicateEditor(q: {
     setMarkDone(null);
     const owner = card()?.owner;
     const target = override === undefined && markPicked !== undefined ? markInput() : typedName(typed);
-    const { markRefusal, summary } = q.feedback(p, { name, details, otherBoard, markError, setMarkError });
+    const { markRefusal, summary } = duplicateFeedback(p, { name, details, otherBoard, markError, setMarkError });
     let done: MarkDuplicateResult | null = null;
     let refused: ReturnType<typeof markError> = null;
     void p

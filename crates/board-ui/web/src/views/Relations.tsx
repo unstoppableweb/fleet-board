@@ -24,7 +24,6 @@ import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
 import { dismissPending, onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
 import { TaskReference } from "./TaskReference";
 import { knownBoardName } from "./BoardPicker";
-import { DuplicateEditor } from "./DuplicateEditor";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -64,8 +63,10 @@ function details(error: unknown): Record<string, unknown> {
  * every panel; a failed load is forgotten, so the next try imports again.
  */
 type PickerModule = typeof import("./relationPicker");
+type DuplicateModule = typeof import("./DuplicateEditor");
 let pickerModule: PickerModule | undefined;
 let pickerPending: Promise<PickerModule> | undefined;
+let duplicatePending: Promise<DuplicateModule> | undefined;
 
 function loadPicker(): Promise<PickerModule> {
   pickerPending ??= import("./relationPicker").then(
@@ -78,6 +79,14 @@ function loadPicker(): Promise<PickerModule> {
   return pickerPending;
 }
 
+function loadDuplicate(): Promise<DuplicateModule> {
+  duplicatePending ??= import("./DuplicateEditor").catch((error: unknown) => {
+    duplicatePending = undefined;
+    throw error;
+  });
+  return duplicatePending;
+}
+
 export default function RelationsSection(p: RelationsProps): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [relateInput, setRelateInput] = createSignal("");
@@ -86,6 +95,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const duplicate = addForm();
   /** The picker's module once loaded; a form shows only with it. */
   const [picker, setPicker] = createSignal<PickerModule | undefined>(pickerModule);
+  const [editor, setEditor] = createSignal<DuplicateModule["DuplicateEditor"]>();
   const [pickerFailed, setPickerFailed] = createSignal(false);
   let alive = true;
   /** The section, for the outside press and the focus that leaves it while an open waits for the picker. */
@@ -107,9 +117,9 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
    * viewer asked, so a form opened late does not take the focus from where the
    * viewer moved on to (as `addForm.openPolitely`).
    */
-  const withPicker = (open: (focused: boolean) => void, opener: HTMLElement | undefined): void => {
+  const withPicker = (open: (focused: boolean) => void, opener: HTMLElement | undefined, marking = false): void => {
     setPickerFailed(false);
-    if (picker() !== undefined) return open(true);
+    if (picker() && (!marking || editor())) return open(true);
     const asked = document.activeElement;
     // Until the picker is there, Escape, a press outside the section or focus leaving it cancels the open
     // (as the due date's does), and a cancelled open never shows its form when the picker arrives.
@@ -123,10 +133,11 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
       if (stopWaiting === done) stopWaiting = undefined;
     };
     stopWaiting = done;
-    loadPicker().then(
-      (module) => {
+    Promise.all([loadPicker(), marking ? loadDuplicate() : undefined]).then(
+      ([module, duplicateModule]) => {
         if (!alive) return;
         setPicker(() => module);
+        if (duplicateModule) setEditor(() => duplicateModule.DuplicateEditor);
         if (waiting && !p.frozen()) open(document.activeElement === asked);
         done();
       },
@@ -146,7 +157,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     withPicker(() => adder.openPolitely(trigger), trigger);
   });
   onItemAction(p.action, "duplicate", p.frozen, (trigger) => {
-    withPicker(() => duplicate.openPolitely(trigger), trigger);
+    withPicker(() => duplicate.openPolitely(trigger), trigger, true);
   });
   const preloadOn = (el: HTMLElement): void => {
     el.addEventListener("pointerenter", preload);
@@ -330,10 +341,13 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
           {relatedRows.more()}
         </div>
       </Show>
-      <Show when={picker()}>
-        {(module) => <DuplicateEditor panel={p} duplicate={duplicate} busy={busy} setBusy={setBusy}
-          feedback={module().duplicateFeedback} Picker={Picker} card={card} name={name} otherBoard={otherBoard}
-          typedName={typedName} picked={picked} notSelf={notSelf} />}
+      <Show when={editor()}>
+        {(loaded) => {
+          const Editor = loaded();
+          return <Editor panel={p} duplicate={duplicate} busy={busy} setBusy={setBusy}
+            Picker={Picker} card={card} name={name} otherBoard={otherBoard}
+            typedName={typedName} picked={picked} notSelf={notSelf} />;
+        }}
       </Show>
       <Show when={adder.open()}>
         <form class="link-form rel-form" hidden={p.readOnly()} data-testid="relate-form" data-draft ref={adder.form} onSubmit={relate} onKeyDown={(e) => adder.onKeyDown(e)}>

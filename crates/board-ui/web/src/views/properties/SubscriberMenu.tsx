@@ -1,23 +1,36 @@
 import type { Accessor, JSX } from "solid-js";
-import { SUBSCRIPTION_LEVELS, type Agent, type SubscriptionLevel } from "../../api/types";
+import { SUBSCRIPTION_LEVELS, type Agent, type ItemCard, type SubscriptionLevel } from "../../api/types";
 import { agentLabel } from "../../store/agents";
+import type { ItemController } from "../../store/itemController";
 import { Menu, type MenuItem } from "../../ui/Menu";
+import { restoreItemFocus } from "../itemActions";
+import { PresenceDot, type PresenceUi } from "../Presence";
 
 export function SubscriberMenu(p: {
-  agents?: Accessor<Agent[]>;
+  agents?: Accessor<Agent[] | undefined>;
+  card: Accessor<ItemCard>;
+  controller: ItemController;
+  subscriber?: string;
   level: Accessor<SubscriptionLevel | undefined>;
+  levels: Accessor<boolean>;
   levelLabels: Record<SubscriptionLevel, string>;
   anchor: Accessor<HTMLElement>;
+  addButton: Accessor<HTMLElement | undefined>;
   closed: () => void;
-  presence: (agent: Agent) => JSX.Element;
-  add: (id: string) => void;
-  pick: (level: SubscriptionLevel) => void;
+  presence: PresenceUi | null;
+  save: (row: "subscribers", what: string, send: (version: number) => Promise<unknown>) => Promise<boolean>;
+  joinLevel: (level: SubscriptionLevel) => void;
 }): JSX.Element {
+  const available = (): Agent[] => {
+    const card = p.card();
+    return (p.agents?.() ?? []).filter((agent) =>
+      agent.state === "active" && agent.id !== card.owner?.id && !card.subscriber_ids?.includes(agent.id));
+  };
   const items = (): MenuItem[] => p.agents
-    ? p.agents().map((agent) => ({
+    ? available().map((agent) => ({
         id: agent.id,
         label: agentLabel(agent),
-        icon: () => p.presence(agent),
+        icon: () => <PresenceDot ui={p.presence} agent={agent} />,
         testid: "subscriber-option",
         data: { agent: agent.id },
       }))
@@ -27,12 +40,29 @@ export function SubscriberMenu(p: {
         kind: "radio",
         checked: p.level() === level,
       }));
+  const pick = (value: string): void => {
+    if (p.agents) {
+      void p.save("subscribers", "add a subscriber", (version) =>
+        p.controller.addSubscribers([value], p.levels() ? "status" : undefined, version))
+        .then(() => restoreItemFocus(p.addButton()));
+      return;
+    }
+    const id = p.subscriber;
+    const level = value as SubscriptionLevel;
+    if (id === undefined) {
+      p.joinLevel(level);
+      return;
+    }
+    void p.save("subscribers", "change the subscription level", (version) =>
+      p.controller.setSubscriptionLevel(id, level, version))
+      .then(() => restoreItemFocus(p.anchor()));
+  };
   return <Menu open items={items()} anchor={p.anchor} returnFocus={p.anchor}
     label={p.agents ? "Add subscriber" : "Subscription level"}
     searchLabel={p.agents ? "Search agents" : undefined}
     autoFocus={p.agents ? "first" : "checked"}
     emptyText="No agents to add."
     onOpenChange={(open) => { if (!open) p.closed(); }}
-    onSelect={(item) => p.agents ? p.add(item.id) : p.pick(item.id as SubscriptionLevel)}
+    onSelect={(item) => pick(item.id)}
     testid={p.agents ? "subscriber-menu" : "subscription-level-menu"} />;
 }

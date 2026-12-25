@@ -1648,16 +1648,19 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
             const id = was.subscriber;
             return (
               <SubscriberMenu
+                agents={was.kind === "subscriber" ? props.agents : undefined}
+                card={card}
+                controller={controller}
+                subscriber={id}
                 levelLabels={LEVEL_LABEL}
-                agents={was.kind === "subscriber" ? () => (props.agents() ?? []).filter((agent) => agent.state === "active" && agent.id !== card().owner?.id && !subscribers().includes(agent.id)) : undefined}
                 level={() => id === undefined ? joinLevel() : levelOf(id)}
+                levels={levels}
                 anchor={() => was.anchor}
+                addButton={() => buttons.subscriber}
                 closed={() => setMenu(null)}
-                presence={(agent) => <PresenceDot ui={props.presence ?? null} agent={agent} />}
-                add={(agent) => void save("subscribers", "add a subscriber", (version) => controller.addSubscribers([agent], levels() ? "status" : undefined, version))
-                  .then(() => restoreItemFocus(buttons.subscriber))}
-                pick={(level) => id === undefined ? setJoinLevel(level) : void save("subscribers", "change the subscription level", (version) => controller.setSubscriptionLevel(id, level, version))
-                  .then(() => restoreItemFocus(was.anchor))}
+                presence={props.presence ?? null}
+                save={save}
+                joinLevel={setJoinLevel}
               />
             );
           }
