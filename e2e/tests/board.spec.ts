@@ -1860,10 +1860,12 @@ test("lazy panels load their code and stylesheet on demand, styled, with Retry o
   await expect(page.getByTestId("inbox-panel")).toBeVisible();
   // `.inbox-list { list-style: none }` lives only in inbox-panel.css.
   await expect(page.getByTestId("inbox-panel").locator(".inbox-list, [data-testid=inbox-empty]").first()).toBeVisible();
+  await expect(page.locator('link[rel="modulepreload"][href*="/InboxPanel-"]')).toHaveCount(0);
   expect(await page.evaluate(() => document.querySelector(".inbox-body")?.getBoundingClientRect().width ?? 0)).toBeGreaterThan(0);
   expect(await page.evaluate(() => getComputedStyle(document.querySelector(".inbox-body")!).paddingTop)).toBe("0px");
-  await page.locator('[data-testid="inbox-toggle"]').click();
+  await page.keyboard.press("Escape");
   await expect(page.getByTestId("inbox-panel")).toHaveCount(0);
+  await expect(page.getByTestId("inbox-toggle")).toBeFocused();
 
   // Find PR: Esc closes the menu while its chunk
   // loads; the menu then loads on open and keeps its text while closed.
