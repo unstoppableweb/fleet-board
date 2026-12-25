@@ -58,9 +58,22 @@ async fn inject(app: &App, harness: Harness, event: &str) -> Result<()> {
     let Some(session) = session(harness, event, &input) else {
         return Ok(());
     };
+    let in_session = identity::in_agent_session();
+    if in_session && !crate::identity_supplied(app) {
+        return Ok(());
+    }
     let credential = identity::resolve(&app.home, app.agent.as_ref()).await?;
     let client = Client::connect(hook_options(app.options(false, credential))).await?;
     identity::verify_selected_identity(&client, app.agent.as_ref())?;
+    if in_session
+        && client
+            .welcome()
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.kind == board_core::AgentKind::Human)
+    {
+        return Ok(());
+    }
     let result = client
         .inbox_hook(InboxHookParams {
             session: session.to_owned(),

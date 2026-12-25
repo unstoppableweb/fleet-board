@@ -79,6 +79,7 @@ impl Board {
             surface,
             client_session,
         } = meta;
+        crate::board::reject_human_session(auth.agent.kind, client_session.as_deref())?;
         let method = match target {
             WikiWriteTarget::Create(_) => "wiki.create",
             WikiWriteTarget::Replace(_, _) => "wiki.update",

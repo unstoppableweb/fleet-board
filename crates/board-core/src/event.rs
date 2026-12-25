@@ -402,8 +402,8 @@ pub const MAX_CLIENT_SESSION_BYTES: usize = 256;
 /// Returns whether `raw` is a valid caller session identifier for storage.
 ///
 /// Accepts 1 to 256 ASCII bytes from `[A-Za-z0-9_.-]` and rejects any value
-/// that matches the agent token detector. Descriptive only: no access check
-/// reads it.
+/// that matches the agent token detector. Not an access-control boundary;
+/// the daemon also checks it for the agent-session write rule.
 #[must_use]
 pub fn is_valid_client_session(raw: &str) -> bool {
     let bytes = raw.as_bytes();

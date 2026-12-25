@@ -72,6 +72,7 @@ fn daemon_command(home: &Path) -> Command {
         .env("BOARD_HTTP_ADDR", "127.0.0.1:0")
         .env("BOARD_STORE", "sqlite")
         .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -428,6 +429,7 @@ async fn unsupported_bind_address_never_publishes_ready() -> TestResult {
             .args(["--http-addr", address])
             .env("BOARD_HOME", temp.path())
             .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+            .env_remove("FLEET_SESSION_ID")
             .output()
             .await?;
         assert!(!output.status.success(), "{address}");
@@ -473,6 +475,7 @@ async fn a_refused_fleet_bin_prints_no_part_of_the_value() -> TestResult {
                 .args(["--http-addr", "127.0.0.1:0"])
                 .env("BOARD_HOME", temp.path())
                 .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+                .env_remove("FLEET_SESSION_ID")
                 .env_remove("BOARD_FLEET_BIN");
             if by_flag {
                 command.arg("--fleet-bin").arg(&value);
@@ -725,6 +728,7 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
         .args(["--http-addr", "127.0.0.1:0"])
         .env("BOARD_HOME", &home)
         .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID")
         .env("FLEET_SESSION_CREDENTIAL", SECRET)
         .env("BOARD_AGENT_TOKEN", "relay-check")
         .env("FLEET_SESSION_ID", "ses_00000000000000000000000000")
@@ -849,6 +853,7 @@ async fn a_forged_scrub_marker_never_reaches_the_log() -> TestResult {
         .args(["--http-addr", "127.0.0.1:0"])
         .env("BOARD_HOME", &home)
         .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID")
         .env("BOARDD_SCRUBBED_ENV", FORGED)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1435,6 +1440,7 @@ async fn a_sqlite_start_ignores_the_postgres_variables() -> TestResult {
         .env("BOARD_DATABASE_SSLMODE", "bogus")
         .env("BOARD_DATABASE_STORE_ID", sentinel_url(closed_port()?))
         .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID")
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(&log)?);
     let mut child = command.spawn()?;
@@ -2079,7 +2085,8 @@ fn postgres_command(home: &Path, schema: &str, url_file: &Path) -> Command {
         .args(["--http-addr", "127.0.0.1:0", "--store", "postgres"])
         .args(["--database-schema", schema, "--database-sslmode", "disable"])
         .env("BOARD_DATABASE_URL_FILE", url_file)
-        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string());
+        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID");
     command
 }
 
@@ -3053,7 +3060,8 @@ fn blob_command(home: &Path) -> Command {
     }
     command
         .args(["--http-addr", "127.0.0.1:0"])
-        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string());
+        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID");
     command
 }
 

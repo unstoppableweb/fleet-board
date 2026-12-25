@@ -597,3 +597,7 @@ or if the server returns one of these errors:
 - `forbidden/urgent_sender_required`: Only `delivery.urgent_senders`
   can use `inbox send --urgent`. Omit `--urgent` or ask a local
   administrator to add the sender.
+- `forbidden/session_write_refused`: The write was refused by the
+  agent-session identity rule (select a non-human identity, pass
+  `--admin` for `agent register`, `update`, `disable`, or
+  `test-delivery`, or run the command outside an agent session).

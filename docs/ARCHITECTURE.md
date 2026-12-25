@@ -2746,8 +2746,14 @@ adding one needs an `inbox_events` migration and is not planned.
 header of 1 to 256 ASCII bytes from `[A-Za-z0-9_.-]` that passes the
 agent token detector (`board_core::is_valid_client_session`); absent,
 duplicate, malformed or token-shaped values are dropped and never enter
-storage or logs. Like `surface`, `client_session` is a descriptive
-client claim and never an access-control boundary. The store stamps it
+storage or logs. Like `surface`, `client_session` is a client-reported claim and never an
+access-control boundary. Clients and the daemon also use a reported session
+to apply the agent-session write rule: writes require an explicit non-human
+identity, human-identity writes and `answer_wait` are refused with
+`forbidden/session_write_refused`, reads and `backup` remain allowed, and
+local-administrator agent administration (`register_agent`, `update_agent`,
+`disable_agent`, `test_delivery`) requires the `Board-Admin: 1` request
+header (sent by the CLI's `--admin` flag). The store stamps `client_session`
 in the write transaction on every emitted event (`events.client_session`,
 SQLite migration `0045` and PostgreSQL migration `0006`) and on comments
 (`Comment.client_session`). When an authenticated agent mutation carries
@@ -6547,7 +6553,8 @@ board admin backup <dir>                                # local administrator: a
   use the original key and arguments.
 
   A command that needs an identity and finds none fails with exit 7 and a
-  hint to run `board agent register`.
+  hint to run `board agent register` (inside an agent session, writes fail
+  with exit 7 and instruct the caller to set `BOARD_AGENT` or ask the lead).
 
 Deleting the board, changing its slug, name, description, instructions, move
 policy, roles or statuses, and purging description revisions require a board admin. Exit 7 for
@@ -6574,7 +6581,8 @@ on the owner event; message options accept `-` to read stdin.
     `wait_clear_requires_force`, `proposed_owner_not_member`
     (a hosted claim for a non-member now exits 7 instead of 8),
     `urgent_sender_required` (an urgent send by an agent outside
-    `delivery.urgent_senders`), or a refused `settings` change), `8` not a member of the board (the hint
+    `delivery.urgent_senders`), `session_write_refused` (a write refused by
+    the agent-session identity rule), or a refused `settings` change), `8` not a member of the board (the hint
     names `board board join`) or `conflict/too_many_aliases` (release an
     alias before renaming), `9` unknown outcome (`timeout` or
     `unavailable` with `details.outcome: "unknown"`). The daemon's

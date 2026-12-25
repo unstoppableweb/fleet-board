@@ -131,6 +131,16 @@ impl ApiError {
         Self::new(ErrorCode::Forbidden, message)
     }
 
+    /// Refuses a write attempted from an agent session.
+    pub fn session_write_refused(message: impl Into<String>) -> Self {
+        Self::with_details(
+            ErrorCode::Forbidden,
+            message,
+            Some(serde_json::json!({"reason":"session_write_refused"})),
+            false,
+        )
+    }
+
     /// Builds a not-found error.
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::NotFound, message)
