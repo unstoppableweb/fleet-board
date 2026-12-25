@@ -3367,6 +3367,8 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   mode. In local mode the inbox re-lists and
   restarts from the new list's cursor. Replaying events after a reconnect
   does not itself reload the page. An overflow digest keeps the page open.
+  In hosted mode, an inbox stream reset or a manual reload discards a comment
+  or reply draft that is not posted.
 - **Board access**: the server refuses board reads and writes after a hosted
   grant ends. For daemons that list `board_access_ended`, the tab reads its
   inbox cursor before it mounts scoped views. The page says “Connecting…”
