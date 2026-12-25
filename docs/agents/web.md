@@ -2546,13 +2546,17 @@ left and one section at a time, each with its own address.
   the daemon announces `board.appearance` and `board.appearance_guard`.
   The board icon in the header opens the picker in place from General, or
   links to General from another view. The picker and its CSS load when it
-  opens. Apply adds the choice to the General draft. Save checks the daemon's
-  manifest before sending the changed fields with `if_appearance` through
+  opens. A valid pick updates the General draft and previews the icon in the
+  header. Escape and outside presses close the picker and keep the draft.
+  General's Save and leave check handle saving and discarding. Save checks
+  the daemon's manifest before sending the changed fields with `if_appearance` through
   `update_board`. If an older daemon takes over between the check and write,
   it ignores the guard and the last authorized write wins, as on main. A failed
   save keeps the draft. A conflict offers Use current and Save mine. Save mine
   uses the current appearance as its next precondition. The hosted access-end
-  reload clears the draft. The picker follows Linear's grouped choices and
+  reload clears the draft. A same-store reload keeps the picker input and
+  pauses writes while the board and role are being confirmed. The picker
+  follows Linear's grouped choices and
   keeps the existing General Save action.
 - **Unsaved changes.** Each section registers what it holds unsaved
   (`trackDirty`, which puts it in the tab's draft registry under the

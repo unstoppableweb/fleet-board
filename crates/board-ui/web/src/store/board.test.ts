@@ -2852,6 +2852,33 @@ describe("BoardController membership and instructions", () => {
     expect(controller.store.admin).toBe(false);
   });
 
+  it("keeps a carried role unconfirmed through an ordinary same-timeline reload", async () => {
+    const fake = deferredRpc();
+    const initial = snapshot(boardA, 5, [{ status: status(todo, 0), total: 0 }]);
+    const controller = await loadedController(fake, { ...initial, viewer_role: "admin" }, { self, roles: true });
+    const { store } = controller;
+    const timeline = store.timeline;
+    expect(store.membershipConfirmed).toBe(true);
+
+    controller.applyEvent(event(boardA, 6, "status_created", { status: status(doing, 1) }));
+    fake.resolve("get_board_view", snapshot(boardA, 6, [{ status: status(todo, 0), total: 0 }, { status: status(doing, 1), total: 0 }]));
+    await flush();
+    expect(store.timeline).toBe(timeline);
+    expect(store.membershipMark).toBe(5);
+    expect(store.admin).toBe(true);
+    expect(store.membershipConfirmed).toBe(false);
+
+    fake.reject("list_members", { code: "unavailable", message: "busy", retryable: true });
+    await flush();
+    expect(store.membershipFailed).toBe(true);
+    controller.retryMembership();
+    expect(store.membershipConfirmed).toBe(false);
+    fake.resolve("list_members", { items: [{ ...member(self), role: "admin" }], cursor: cursor(boardA, 6) });
+    await flush();
+    expect(store.membershipConfirmed).toBe(true);
+    controller.dispose();
+  });
+
   it("a later member_role_changed event beats a snapshot viewer_role at an earlier seq", async () => {
     const fake = deferredRpc();
     const controller = new BoardController(fake.rpc, "demo", { self, roles: true });

@@ -39,6 +39,7 @@ import { rowHeight, type BoardCtx } from "./context";
 import type { BoardFilterController } from "../store/boardFilter";
 import { redactText } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
+import type { AppearanceEditor } from "./BoardSettings";
 
 const BoardPalette = lazyPanel(() => import("../search/Palette").then((m) => m.BoardPalette), "quick open");
 const ListView = lazyPanel(() => import("./ListView").then((m) => m.default), "the list");
@@ -907,22 +908,23 @@ export function BoardView(props: {
     if (item.id === "instructions" || item.id === "activity" || item.id === "members") toggleDrawer(item.id);
   };
   const appearance = props.client.manifest?.features.includes("board.appearance_guard");
-  const [openAppearance, setOpenAppearance] = createSignal<(opener: HTMLElement) => void>();
+  const [appearanceEditor, setOpenAppearance] = createSignal<AppearanceEditor>();
   const heading = (
     <span class="entity-label">
-      <Show when={board()}>{(current) => (
-        <a class="entity-label"
-          href={appearance && admin() ? settingsHash(current().slug, (openAppearance() && section()) ?? "appearance") : undefined}
+      <Show when={board()}>{(current) => {
+        const shown = () => appearanceEditor()?.preview() ?? current();
+        return <a class="entity-label"
+          href={appearance && admin() ? settingsHash(current().slug, (appearanceEditor() && section()) ?? "appearance") : undefined}
           aria-label={appearance && admin() ? "Change board icon and color" : undefined}
           onClick={(event) => {
-            const open = openAppearance();
-            if (!open || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            const editor = appearanceEditor();
+            if (!editor || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
             event.preventDefault();
-            open(event.currentTarget);
+            editor.open(event.currentTarget);
           }}>
-          <EntityIcon icon={current().icon} color={current().color} size={20} fallback={current().id} />
-        </a>
-      )}</Show>
+          <EntityIcon icon={shown().icon} color={shown().color} size={20} fallback={current().id} />
+        </a>;
+      }}</Show>
       <span>{boardName()}</span>
     </span>
   );

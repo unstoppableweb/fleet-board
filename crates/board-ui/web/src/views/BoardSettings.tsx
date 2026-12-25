@@ -39,12 +39,17 @@ import { busyState, Confirm, onReadOnly, READ_ONLY, ROLE_UNKNOWN, type SettingsC
 import "./panelStyles";
 import "../styles/board-settings-page.css";
 
+export interface AppearanceEditor {
+  open(opener: HTMLElement): void;
+  preview: Accessor<Appearance | undefined>;
+}
+
 export interface BoardSettingsProps {
   refs: TaskRefScope;
   /** The route's settings section, or null outside settings. An unknown section shows General. */
   section: Accessor<string | null>;
   /** Registers the header shortcut while General is mounted. */
-  setOpenAppearance: Setter<((opener: HTMLElement) => void) | undefined>;
+  setOpenAppearance: Setter<AppearanceEditor | undefined>;
   hidden?: boolean;
   client: ApiClient;
   controller: BoardController;
@@ -191,8 +196,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   const { store } = ctx;
   const readyToSave = () => {
     ctx.view.board();
-    // A reset can carry the old role with no membership sequence until it is confirmed.
-    return ctx.editable() && store.membershipMark >= 0 && !store.outOfSync && !store.reloading;
+    return ctx.editable() && store.membershipConfirmed && !store.outOfSync && !store.reloading;
   };
   const mayEdit = () => offered && readyToSave() && store.admin === true;
   const canOpen = () => !busy() && mayEdit();
@@ -204,14 +208,17 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     discardAppearance();
   });
   onCleanup(discardAppearance);
-  props.setOpenAppearance(() => (opener: HTMLElement) => {
-    if (!anchor() && canOpen()) setAnchor(opener);
-  });
+  const openPicker = (opener: HTMLElement) => {
+    if (!anchor() && canOpen()) {
+      opener.focus({ preventScroll: true });
+      setAnchor(opener);
+    }
+  };
+  props.setOpenAppearance({ open: openPicker, preview: () => draft()?.value });
   onCleanup(() => props.setOpenAppearance(undefined));
   createEffect(() => {
     if (props.openAppearance && canOpen()) {
-      appearanceTrigger.focus();
-      setAnchor(appearanceTrigger);
+      openPicker(appearanceTrigger);
       relocate(settingsHash(props.board().slug, "general"));
     }
   });
@@ -219,10 +226,12 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     const edit = draft();
     return edit !== undefined && !sameAppearance(edit.base, props.board());
   });
-  const applyAppearance = (initial: Appearance, value: Appearance) => {
+  const pickAppearance = (patch: Appearance) => {
     if (!canOpen()) return;
-    const base = draft()?.base ?? initial;
-    closePicker();
+    const edit = draft();
+    const base = edit?.base ?? props.board();
+    const { icon, color } = edit?.value ?? base;
+    const value = { icon, color, ...patch };
     setSaved(false);
     setDraft(sameAppearance(base, value) ? undefined : { base, value });
   };
@@ -377,35 +386,44 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
         <Show when={anchor() || mayEdit()}>
           <div class="settings-form">
             <Button ref={(element) => { appearanceTrigger = element; }} size="sm" aria-haspopup="dialog" aria-expanded={!!anchor()} disabled={!canOpen()}
-              onClick={(event) => setAnchor(anchor() ? undefined : event.currentTarget as HTMLButtonElement)}>
+              onClick={() => anchor() ? closePicker() : openPicker(appearanceTrigger)}>
               Icon and color
             </Button>
+            <Show when={anchor()} keyed>
+              {(opener) => {
+                let loader!: HTMLDivElement;
+                const onFocus = ({ target }: FocusEvent): void => {
+                  if (target instanceof Element && target !== opener && !loader.contains(target) && !target.closest(".appearance-picker")) closePicker();
+                };
+                const onBlur = (event: FocusEvent): void => { if (event.relatedTarget === null) closePicker(); };
+                const onKey = (event: KeyboardEvent): void => {
+                  if (event.defaultPrevented || event.key !== "Escape") return;
+                  event.preventDefault();
+                  closePicker();
+                  opener.focus({ preventScroll: true });
+                };
+                document.addEventListener("focusin", onFocus);
+                opener.addEventListener("blur", onBlur);
+                document.addEventListener("keydown", onKey);
+                onCleanup(() => {
+                  document.removeEventListener("focusin", onFocus);
+                  opener.removeEventListener("blur", onBlur);
+                  document.removeEventListener("keydown", onKey);
+                });
+                return <div ref={loader}><Picker value={draft()?.value ?? props.board()} anchor={opener}
+                  fallback={props.board().id} busy={!canOpen()} onPick={pickAppearance} onClose={closePicker} /></div>;
+              }}
+            </Show>
           </div>
-        </Show>
-        <Show when={anchor()} keyed>
-          {(element) => {
-            const onKey = (event: KeyboardEvent): void => {
-              if (event.defaultPrevented) return;
-              if (event.key === "Escape") {
-                event.preventDefault();
-                closePicker();
-              } else if (event.key === "Tab" && !document.querySelector("#settings-panel .lazy-error")) closePicker();
-            };
-            document.addEventListener("keydown", onKey);
-            const ready = () => document.removeEventListener("keydown", onKey);
-            onCleanup(ready);
-            return <Picker value={draft()?.value ?? props.board()} anchor={element} fallback={props.board().id}
-              busy={!canOpen()} trackDraft={ctx.trackDirty} onReady={ready} onApply={applyAppearance} onCancel={closePicker} />;
-          }}
         </Show>
         <Show when={conflict()}>
           <p class="settings-form" role="alert">The board icon or color changed.</p>
         </Show>
         <Show when={ctx.editable()}>
           <div class="settings-form editor-actions">
-            <Show when={saved()}>
-              <span class="muted" role="status" data-testid="general-saved">
-                Saved.
+            <Show when={saved() || draft()}>
+              <span class="muted" role="status" data-testid={saved() ? "general-saved" : "general-unsaved"}>
+                {saved() ? "Saved." : "Not saved"}
               </span>
             </Show>
             <span class="spacer" />

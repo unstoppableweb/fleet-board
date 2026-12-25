@@ -1,6 +1,4 @@
 .appearance-picker.ui-popover {
-  /* The discard dialog can open while the picker is dirty. */
-  z-index: var(--z-index-drawer);
   display: flex;
   flex-direction: column;
   width: 360px;

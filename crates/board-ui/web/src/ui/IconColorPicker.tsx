@@ -15,10 +15,8 @@ interface Props {
   anchor: HTMLElement;
   fallback: string;
   busy: boolean;
-  trackDraft(place: string, dirty: () => boolean): void;
-  onReady(): void;
-  onApply(initial: Appearance, value: Appearance): void;
-  onCancel(): void;
+  onPick(patch: Appearance): void;
+  onClose(): void;
 }
 
 const { presets } = EntityIcon.choices;
@@ -62,35 +60,27 @@ const arrows: Record<string, [number, number]> = {
 };
 
 export default function IconColorPicker(props: Props): JSX.Element {
-  props.onReady();
-  const initial = props.value;
-  const [icon, setIcon] = createSignal(initial.icon);
   const [search, setSearch] = createSignal("");
   const [custom, setCustom] = createSignal(false);
-  const [submitted, setSubmitted] = createSignal(false);
-  const [hex, setHex] = createSignal(initial.color);
-  const color = createMemo(() => parseHex(hex() ?? ""));
-  const badHex = () => hex() !== undefined && color() === undefined;
-  const invalid = () => submitted() && badHex();
-  const [hsv, setHSV] = createSignal(toHSV(color() ?? fallbackColor));
-  let customToggle: HTMLButtonElement | undefined;
+  const [hex, setHex] = createSignal<string>();
+  const [plane, setPlane] = createSignal<HSV>();
+  const color = () => props.value.color;
+  const invalid = createMemo(() => hex() !== undefined && !parseHex(hex()!));
+  const hsv = () => plane() ?? toHSV(color() ?? fallbackColor);
 
-  const selectColor = (text?: string) => {
+  const selectColor = (text: string) => {
     setHex(text);
-    const value = text === undefined ? fallbackColor : color();
-    if (value) setHSV(toHSV(value));
+    const value = parseHex(text);
+    if (value) {
+      setPlane(undefined);
+      props.onPick({ color: value });
+    }
   };
   const selectHSV = (value: HSV) => {
-    setHSV(value);
-    setHex(toHex(value));
-  };
-  const apply = () => {
-    if (badHex()) {
-      setCustom(true);
-      setSubmitted(true);
-      return;
-    }
-    props.onApply(initial, { icon: icon(), color: color() });
+    if (props.busy) return;
+    setPlane(value);
+    setHex(undefined);
+    props.onPick({ color: toHex(value) });
   };
   const matches = createMemo(() => {
     const query = words(search().trim().toLowerCase());
@@ -101,7 +91,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
   });
 
   const choices = (group: string, values: readonly string[], swatches = false) => {
-    const selected = swatches ? color : () => icon() ?? "kanban";
+    const selected = swatches ? color : () => props.value.icon ?? "kanban";
     return <div class="appearance-choices" classList={{ "appearance-colors": swatches }} role="group" aria-label={group} onFocusIn={(event) => {
       const previous = event.currentTarget.querySelector<HTMLElement>('[tabindex="0"]');
       if (previous) previous.tabIndex = -1;
@@ -118,33 +108,23 @@ export default function IconColorPicker(props: Props): JSX.Element {
       <For each={values}>{(value, index) => {
         const name = swatches ? colorNames[index()] : words(value[0]!.toUpperCase() + value.slice(1));
         return <button type="button" class="ui-button ui-icon-button" data-variant="ghost"
-          aria-label={name} title={name} aria-pressed={selected() === value}
+          aria-label={name} title={name} aria-pressed={selected() === value} disabled={props.busy}
           tabIndex={index() === 0 ? 0 : -1}
           style={swatches ? { "--swatch-color": value } : undefined}
-          onClick={() => swatches ? selectColor(value) : setIcon(value)}
+          onClick={() => swatches ? selectColor(value) : props.onPick({ icon: value })}
         >
           {!swatches && <EntityIcon icon={value} color={color()} size={20} fallback={props.fallback} />}
         </button>;
       }}</For>
       {swatches && <button type="button" class="ui-button ui-icon-button" data-variant="ghost"
-        ref={customToggle} title="Custom color" aria-label="Custom color" aria-expanded={custom()}
+        title="Custom color" aria-label="Custom color" aria-expanded={custom()}
         tabIndex={-1} onClick={() => setCustom(!custom())}>+</button>}
     </div>;
   };
 
-  const dirty = () => icon() !== initial.icon || color() !== initial.color || badHex();
-  props.trackDraft("Board icon and color", dirty);
-
   return <Popover
     open anchor={() => props.anchor} opener={props.anchor} role="dialog" label="Board icon and color"
-    class="appearance-picker"
-    onClose={(reason) => {
-      if (reason === "outside" && dirty()) return;
-      if (reason === "escape" && custom()) {
-        setCustom(false);
-        customToggle?.focus();
-      } else props.onCancel();
-    }}
+    class="appearance-picker" onClose={props.onClose}
   >
     <div class="appearance-scroll">
       <label><span class="sr-only">Search icons</span>
@@ -155,7 +135,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
         <div class="appearance-custom">
           <button
             type="button" class="appearance-plane" aria-label="Saturation and brightness"
-            aria-description="Use arrow keys to adjust."
+            aria-description="Use arrow keys to adjust." disabled={props.busy}
             style={{
               "--picker-plane": `linear-gradient(transparent,#000),linear-gradient(90deg,#fff,transparent),hsl(${hsv()[0]} 100% 50%)`,
             }}
@@ -169,10 +149,10 @@ export default function IconColorPicker(props: Props): JSX.Element {
               selectHSV([h, clamp(s + delta[0] / 100), clamp(v - delta[1] / 100)]);
             }}
           />
-          <label>Hue <input type="range" min="0" max="359" value={hsv()[0]}
+          <label>Hue <input type="range" min="0" max="359" value={hsv()[0]} disabled={props.busy}
             onInput={(event) => selectHSV([event.currentTarget.valueAsNumber, hsv()[1], hsv()[2]])} /></label>
           <label>Hex
-            <input class="editor" value={hex() ?? fallbackColor} aria-invalid={invalid()} aria-describedby={invalid() ? "appearance-invalid" : undefined}
+            <input class="editor" value={hex() ?? color() ?? fallbackColor} readOnly={props.busy} aria-invalid={invalid()} aria-describedby={invalid() ? "appearance-invalid" : undefined}
               onInput={(event) => selectColor(event.currentTarget.value)} />
           </label>
           <Show when={invalid()}><p id="appearance-invalid" class="notice error" role="alert">Enter a color like #3976cb.</p></Show>
@@ -184,10 +164,13 @@ export default function IconColorPicker(props: Props): JSX.Element {
       </>}</For>
     </div>
     <div class="editor-actions">
-      <Button size="sm" variant="ghost" onClick={() => { setIcon(undefined); selectColor(); }}>Reset</Button>
+      <Button size="sm" variant="ghost" disabled={props.busy} onClick={() => {
+        setHex(undefined);
+        setPlane(undefined);
+        props.onPick({ icon: undefined, color: undefined });
+      }}>Reset</Button>
       <span class="spacer" />
-      <Button size="sm" onClick={props.onCancel}>Cancel</Button>
-      <Button size="sm" variant="primary" disabled={props.busy} onClick={apply}>Apply</Button>
+      <Button size="sm" onClick={props.onClose}>Close</Button>
     </div>
   </Popover>;
 
