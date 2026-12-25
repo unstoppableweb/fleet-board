@@ -319,7 +319,7 @@ impl StdioBackend {
         // a refreshed token cannot apply a change twice.
         if is_unauthorized(&error) {
             let failed = Some(client.credential());
-            self.refresh_locked(&mut self.state.lock().await, true, failed)
+            self.refresh_locked(&mut *self.state.lock().await, true, failed)
                 .await?;
             return match call(self.client().await?).await {
                 Ok(value) => Ok(value),
@@ -371,7 +371,7 @@ impl Backend for StdioBackend {
         // key retention, `args::parse_request_timeout`), or a change that was
         // not sent.
         let retry = if matches!(error, ClientError::Unauthorized) {
-            self.refresh_locked(&mut self.state.lock().await, true, None)
+            self.refresh_locked(&mut *self.state.lock().await, true, None)
                 .await?;
             true
         } else if is_transport(&error) {
@@ -445,7 +445,7 @@ impl Backend for StdioBackend {
             // A rotated token: re-read it once, as a call does, but never
             // start a daemon that stopped in the meantime.
             Err(ClientError::Unauthorized) => {
-                self.refresh_locked(&mut self.state.lock().await, false, None)
+                self.refresh_locked(&mut *self.state.lock().await, false, None)
                     .await?;
                 let client = self.state.lock().await.client.clone();
                 client
