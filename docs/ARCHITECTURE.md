@@ -3229,9 +3229,10 @@ generation right before they send:
 - **Hosted release decision.** The request guard holds every hosted reply
   of an API route (not an SSE stream) to one decision within 5 s.
   RPC, HTTP MCP and wiki reads share that deadline across attempts and release.
-  A reply without a hosted check fails closed
-  with `internal`. It waits for a pending end of the reply's watch, a
-  delete that began after its noted generation and the caller's
+  If a reply has no hosted check, the guard gives `internal` or applies
+  the rule for an unknown write outcome below.
+  The decision waits for a pending end of the reply's watch,
+  a delete that began after its noted generation and the caller's
   credential lock, then checks again with no await before the hand-off; a
   rollback runs it again, and nothing leaves past the deadline. After a
   confirmed revocation or expiry (401) the answer follows the reply's
@@ -3249,7 +3250,10 @@ generation right before they send:
   a first-run `read_messages` gets `details.reread_ids`. A scoping read of
   a first-run `read_messages` that fails after the messages are marked read
   gets the same answer; the failure of a keyed replay is a plain retryable
-  `unavailable`. A client follows
+  `unavailable`. The guard replaces an unknown-outcome reply only with HTTP
+  401 for a confirmed revocation or expiry. For all other failed checks, the
+  reply contains only the unknown-outcome error. The error is retryable only
+  if the request used an idempotency key. A client follows
   `retryable` and the recovery details, not the status code. A wiki write
   reply holds no stored text. The hand-off
   is in process: the credential decision covers the return of the

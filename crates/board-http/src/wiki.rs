@@ -102,8 +102,8 @@ pub(super) async fn write(
         Ok(result) => result,
         // A revision conflict names the stored revision: a scoped error.
         Err(error) => {
+            let scoped = check(ReplyKind::scoped_error(&error), LastCheck::global());
             let mut response = api_error(error);
-            let scoped = check(ReplyKind::ScopedError, LastCheck::global());
             response.extensions_mut().insert(scoped);
             return response;
         }

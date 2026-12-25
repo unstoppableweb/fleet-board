@@ -1,5 +1,9 @@
-use super::{Harness, StatusCode, TestResult, Value, create_item, json, within};
+use super::{
+    BodyExt, Bytes, Full, Harness, StatusCode, TestResult, Value, at_guard, create_item,
+    download_request, fixture_id, json, reader_grant, start_hosted_guard, upload_request, within,
+};
 use board_core::{EventBody, ItemId, Seq, Timestamp};
+use board_protocol::ErrorCode;
 use board_store::{
     DrainStatus, EventFeed, EventFilter, FeedError, InboxFeed, ItemVisibility, Store, StoreError,
     VisibilityScope,
@@ -306,4 +310,234 @@ async fn sqlite_commit_reports_full_as_unknown() -> TestResult {
 #[tokio::test]
 async fn sqlite_commit_keeps_watches_open_after_a_confirmed_rollback() -> TestResult {
     within(check_delete(None, false)).await
+}
+
+fn hosted_unknown_write_key(request: &mut Value, keyed: bool) {
+    if keyed {
+        request["meta"] = json!({"idempotency_key":"hosted-write"});
+    }
+}
+
+fn assert_hosted_unknown_writes(replies: &[(StatusCode, Value)]) {
+    let fields: Vec<_> = replies
+        .iter()
+        .map(|reply| {
+            let (status, code, outcome, retryable) = error_fields(reply);
+            let data_free = reply.1["error"]["details"] == json!({"outcome":"unknown"})
+                && reply.1.get("result").is_none();
+            (status, code, outcome, retryable, data_free)
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        [false, true].map(|keyed| (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("unavailable"),
+            Some("unknown"),
+            Some(keyed),
+            true,
+        ))
+    );
+}
+
+fn report_hosted_unknown_commit(h: &Harness) {
+    test_support::set_commit_fault(&h.sqlite, CommitFault::IoAfterCommit);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unknown_comment_delete_reports_outcome_after_redaction() -> TestResult {
+    let (h, _, token) = start_hosted_guard().await?;
+    let mut replies = Vec::new();
+    for keyed in [false, true] {
+        let add = json!({"method":"add_comment","params":{"item":"granted#1","body":"Note"}});
+        let comment = fixture_id(&h.fixture_ok(Some(&token), add).await?, "comment")?;
+        let mut delete = json!({"method":"delete_comment","params":{"comment":comment}});
+        hosted_unknown_write_key(&mut delete, keyed);
+        let before = h.sqlite.redaction_generation().finished;
+        report_hosted_unknown_commit(&h);
+        replies.push(h.rpc_as(true, Some(&token), delete).await?);
+        assert!(h.sqlite.redaction_generation().committed_since(before));
+    }
+    h.finish().await?;
+    assert_hosted_unknown_writes(&replies);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unknown_write_reports_outcome_without_release_check() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.board.authenticate(&token).await?;
+    let mut replies = Vec::new();
+    for keyed in [false, true] {
+        let mut create = json!({"method":"create_item","params":{"kind":"task","board":"granted","title":"Task"}});
+        hosted_unknown_write_key(&mut create, keyed);
+        gate.drop_next_check();
+        report_hosted_unknown_commit(&h);
+        replies.push(h.rpc_as(true, Some(&token), create).await?);
+    }
+    h.finish().await?;
+    assert_hosted_unknown_writes(&replies);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unknown_write_reports_outcome_at_release_deadline() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let auth = h.board.authenticate(&token).await?;
+    let wait = Duration::from_secs(10);
+    let mut replies = Vec::new();
+    for keyed in [false, true] {
+        let title = if keyed {
+            "Second update"
+        } else {
+            "First update"
+        };
+        let mut update =
+            json!({"method":"update_item","params":{"item":"granted#1","title":title}});
+        hosted_unknown_write_key(&mut update, keyed);
+        let (checking, release) = gate.hold_next_credential_read();
+        report_hosted_unknown_commit(&h);
+        let call = h.rpc_as(true, Some(&token), update);
+        tokio::pin!(call);
+        tokio::select! {
+            reached = tokio::time::timeout(wait, checking) => reached??,
+            _ = &mut call => return Err("expected a release check".into()),
+        }
+        let lock = auth.credential.try_decide().ok_or("credential lock")?;
+        release.send(()).map_err(|()| "release check")?;
+        replies.push(tokio::time::timeout(wait, call).await??);
+        drop(lock);
+    }
+    h.finish().await?;
+    assert_hosted_unknown_writes(&replies);
+    Ok(())
+}
+
+async fn hosted_unknown_write_during_rotation(
+    keyed: bool,
+    confirmed: bool,
+) -> TestResult<(StatusCode, Value)> {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let auth = h.board.authenticate(&token).await?;
+    let wait = Duration::from_secs(10);
+    let mut update = json!({"method":"update_item","params":{"item":"granted#1","title":"Saved"}});
+    hosted_unknown_write_key(&mut update, keyed);
+    let (at_check, release_check) = gate.hold_next_credential_read();
+    report_hosted_unknown_commit(&h);
+    let mut call = Box::pin(h.rpc_as(true, Some(&token), update));
+    tokio::select! {
+        reached = tokio::time::timeout(wait, at_check) => reached??,
+        _ = &mut call => return Err("expected a release check".into()),
+    }
+    if !confirmed {
+        board_daemon::test_support::fail_next_revocation_read(&h.board);
+    }
+    let (pending, release_change) =
+        board_daemon::test_support::hold_next_credential_change(&h.board);
+    let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+    let mut rotation = Box::pin(h.rpc_as(false, None, rotate));
+    tokio::select! {
+        reached = tokio::time::timeout(wait, pending) => reached??,
+        _ = &mut rotation => return Err("expected a pending credential change".into()),
+    }
+    assert_eq!(
+        auth.refusal().map(|error| error.code),
+        Some(ErrorCode::Unavailable)
+    );
+    let before = board_daemon::test_support::refusal_reads(&auth);
+    release_check.send(()).map_err(|()| "release check")?;
+    assert!(futures::poll!(&mut call).is_pending());
+    release_change.send(()).map_err(|()| "credential change")?;
+    let (rotated, reply) =
+        tokio::time::timeout(wait, async { tokio::join!(rotation, call) }).await?;
+    assert!(board_daemon::test_support::refusal_reads(&auth) > before);
+    let expected = if confirmed {
+        StatusCode::OK
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    assert_eq!(rotated?.0, expected);
+    h.finish().await?;
+    reply
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unknown_write_reports_outcome_during_credential_change() -> TestResult {
+    let replies = [
+        hosted_unknown_write_during_rotation(false, false).await?,
+        hosted_unknown_write_during_rotation(true, false).await?,
+    ];
+    assert_hosted_unknown_writes(&replies);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unknown_write_reports_confirmed_revocation() -> TestResult {
+    for keyed in [false, true] {
+        let (status, reply) = hosted_unknown_write_during_rotation(keyed, true).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(reply["error"]["code"] == "unauthorized", "error code");
+        assert!(
+            reply["error"]["message"] == "credential revoked",
+            "confirmed revocation reply"
+        );
+        assert!(reply.get("result").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unknown_upload_reports_outcome_and_keeps_the_stored_file() -> TestResult {
+    let mut replies = Vec::new();
+    for keyed in [false, true] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let body = Bytes::from_static(b"upload");
+        let mut upload = upload_request(
+            "granted#1",
+            "note.txt",
+            "text/plain",
+            Some(6),
+            Full::new(body.clone()),
+        )?;
+        upload
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse()?);
+        if keyed {
+            upload
+                .headers_mut()
+                .insert("X-Board-Idempotency-Key", "hosted-upload".parse()?);
+        }
+        h.board.authenticate(&token).await?;
+        report_hosted_unknown_commit(&h);
+        let remove = reader_grant("remove_member");
+        let (response, changed) = at_guard(&h, &gate, h.uds(upload), remove).await?;
+        assert_eq!(changed, StatusCode::OK);
+        let status = response.status();
+        assert!(!response.headers().contains_key("x-board-unread"));
+        let reply: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+
+        h.fixture_admin(reader_grant("add_member")).await?;
+        let list = json!({"method":"list_attachments","params":{"item":"granted#1"}});
+        let attachments = h.fixture_ok(Some(&token), list).await?;
+        let rows = attachments["result"]["items"]
+            .as_array()
+            .ok_or("attachment list")?;
+        assert_eq!(rows.len(), 1);
+        let id = rows[0]["id"].as_str().ok_or("attachment id")?;
+        let mut download = download_request(id)?;
+        download
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse()?);
+        let response = h.uds(download).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.into_body().collect().await?.to_bytes() == body,
+            "download bytes"
+        );
+        replies.push((status, reply));
+        h.finish().await?;
+    }
+    assert_hosted_unknown_writes(&replies);
+    Ok(())
 }
