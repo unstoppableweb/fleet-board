@@ -235,7 +235,6 @@ impl StdioBackend {
         Ok((client, whoami.agent.expires_at))
     }
 
-    /// After `unauthorized`, runs bounded local re-reads and reconnects once.
     async fn refresh_locked(
         &self,
         state: &mut Connection,
@@ -243,12 +242,15 @@ impl StdioBackend {
         reuse_from: Option<&Credential>,
     ) -> Result<(), ApiError> {
         if reuse_from.is_some_and(|f| state.credential != *f) {
-            check_pinned(&self.agent, self.agent_id, state.client.welcome().agent.as_ref())?;
+            let agent = state.client.welcome().agent.as_ref();
+            check_pinned(&self.agent, self.agent_id, agent)?;
             return Ok(());
         }
         let credential = reread_with(&state.credential, &REREAD_DELAYS_MS, || async {
             let from_file = std::env::var_os("BOARD_AGENT_TOKEN").is_none();
-            let cred = identity::resolve(&self.home, Some(&self.agent)).await.ok()?;
+            let cred = identity::resolve(&self.home, Some(&self.agent))
+                .await
+                .ok()?;
             (cred != Credential::LocalAdmin).then_some((cred, from_file))
         })
         .await?;
@@ -316,7 +318,8 @@ impl StdioBackend {
         // An unauthorized request was refused before it ran, so a retry with
         // a refreshed token cannot apply a change twice.
         if is_unauthorized(&error) {
-            self.refresh_locked(&mut self.state.lock().await, true, Some(client.credential()))
+            let failed = Some(client.credential());
+            self.refresh_locked(&mut self.state.lock().await, true, failed)
                 .await?;
             return match call(self.client().await?).await {
                 Ok(value) => Ok(value),
@@ -368,7 +371,8 @@ impl Backend for StdioBackend {
         // key retention, `args::parse_request_timeout`), or a change that was
         // not sent.
         let retry = if matches!(error, ClientError::Unauthorized) {
-            self.refresh_locked(&mut self.state.lock().await, true, None).await?;
+            self.refresh_locked(&mut self.state.lock().await, true, None)
+                .await?;
             true
         } else if is_transport(&error) {
             self.mark_stale(&error).await;
@@ -441,7 +445,8 @@ impl Backend for StdioBackend {
             // A rotated token: re-read it once, as a call does, but never
             // start a daemon that stopped in the meantime.
             Err(ClientError::Unauthorized) => {
-                self.refresh_locked(&mut self.state.lock().await, false, None).await?;
+                self.refresh_locked(&mut self.state.lock().await, false, None)
+                    .await?;
                 let client = self.state.lock().await.client.clone();
                 client
                     .call_body(body, None)
@@ -1179,8 +1184,6 @@ fn feature_supported(manifest: &Manifest, feature: &str, argument: &str) -> Resu
     }
 }
 
-const REREAD_DELAYS_MS: [u64; 3] = [10, 20, 50];
-
 fn check_pinned(name: &AgentName, id: AgentId, agent: Option<&Agent>) -> Result<(), ApiError> {
     agent
         .is_some_and(|a| a.id == id && a.name == *name)
@@ -1188,6 +1191,7 @@ fn check_pinned(name: &AgentName, id: AgentId, agent: Option<&Agent>) -> Result<
         .ok_or_else(|| identity_changed(name))
 }
 
+const REREAD_DELAYS_MS: [u64; 3] = [10, 20, 50];
 async fn reread_with<F: Future<Output = Option<(Credential, bool)>>>(
     current: &Credential,
     delays_ms: &[u64],
@@ -1204,7 +1208,7 @@ async fn reread_with<F: Future<Output = Option<(Credential, bool)>>>(
         }
     }
     let mut err = api_error(&ClientError::Unauthorized);
-    err.message.push_str(". Run the command again when the token was just changed.");
+    err.message += ". Run the command again when the token was just changed.";
     Err(err)
 }
 
