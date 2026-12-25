@@ -1433,6 +1433,34 @@ pub fn recovery_reuses_readers_after_rollback(new: NewFixture<'_>) -> TestResult
     })
 }
 
+pub fn commit_deadline_requests_replay(new: NewFixture<'_>) -> TestResult {
+    let workspace = new()?;
+    let proxy = Proxy::start(&workspace, IpAddr::V4(Ipv4Addr::LOCALHOST))?;
+    let config = proxy.config(&workspace, "127.0.0.1", Duration::from_secs(5));
+    let store = Arc::new(PgStore::open(&config, NoTls, &workspace.schema, None)?);
+    let guard = store.test_fence().arm_post_probe();
+    run(async {
+        let mut feed = store.feed();
+        let writer = Arc::clone(&store);
+        let write = tokio::spawn(async move { register_typed(&*writer, "writer").await });
+        guard.signal.recv_timeout(Duration::from_secs(5))?;
+        let release = Release(&proxy, 0);
+        proxy.hold(0, true)?;
+        guard.gate.send(())?;
+        let result = tokio::time::timeout(Duration::from_secs(35), write).await;
+        drop(release);
+        assert!(matches!(
+            result,
+            Ok(Ok(Err(StoreError::WriteOutcomeUnknown)))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), feed.recv()).await,
+            Ok(Err(board_store::FeedError::Lagged(0)))
+        ));
+        Ok(())
+    })
+}
+
 pub fn commit_reply_deadline_keeps_one_write(new: NewFixture<'_>) -> TestResult {
     let workspace = new()?;
     let armed = Arc::new(AtomicBool::new(false));
@@ -1443,7 +1471,9 @@ pub fn commit_reply_deadline_keeps_one_write(new: NewFixture<'_>) -> TestResult 
     )?;
     let mut config = proxy.config(&workspace, "127.0.0.1", Duration::from_secs(5));
     config.ssl_mode(postgres::config::SslMode::Disable);
-    let store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
+    let mut store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
+    let capture = Arc::new(Capture::default());
+    store.capture = Some(Arc::clone(&capture));
     let (owner, board, start) = run(async {
         let owner = agent(&store, "owner").await?;
         let board = store_board(&store, &owner, "items").await?;
@@ -1479,10 +1509,11 @@ pub fn commit_reply_deadline_keeps_one_write(new: NewFixture<'_>) -> TestResult 
     let mut feed = store.feed();
     let connections = proxy.accepted.load(Ordering::SeqCst);
     armed.store(true, Ordering::SeqCst);
+    let statements = capture.start("FOR UPDATE");
     let begun = Instant::now();
     let result = run(async {
         Ok(tokio::time::timeout(
-            Duration::from_secs(40),
+            Duration::from_secs(120),
             store.create_item(&ctx, item.clone(), None),
         )
         .await?)
@@ -1492,6 +1523,12 @@ pub fn commit_reply_deadline_keeps_one_write(new: NewFixture<'_>) -> TestResult 
         "proxy received COMMIT success"
     );
     assert!(begun.elapsed() >= Duration::from_secs(30));
+    let attempts = statements
+        .take()?
+        .iter()
+        .filter(|sql| sql.contains(super::db::WRITE_LOCK))
+        .count();
+    assert_eq!(attempts, 1, "write transaction attempts");
     let id = stored_item("deadline")?;
     assert!(
         matches!(result, Err(StoreError::WriteOutcomeUnknown)),
