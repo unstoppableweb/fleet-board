@@ -71,8 +71,14 @@ export function ItemFieldsSection(p: {
   const entries = (): Array<[string, string]> => fieldEntries(fields());
   // Rows are keyed by field key (a string, compared by value), so an
   // unrelated card update does not rebuild them and interrupt an edit.
-  const keys = (): string[] => entries().map(([key]) => key);
-  const rows = capped(keys);
+  const editKey = () => editing()?.key;
+  const keys = (): string[] => {
+    const list = entries().map(([key]) => key);
+    const held = editKey();
+    if (held !== undefined && !list.includes(held)) list.push(held);
+    return list;
+  };
+  const rows = capped(keys, editKey);
   let addButton: HTMLButtonElement | undefined;
   const valueOf = (key: string): string => fields()?.[key] ?? "";
 
@@ -153,7 +159,7 @@ export function ItemFieldsSection(p: {
   };
 
   return (
-    <section class="item-section" aria-labelledby="item-fields-head" data-testid="fields-section" hidden={entries().length === 0 && !adding()}>
+    <section class="item-section" aria-labelledby="item-fields-head" data-testid="fields-section" hidden={!keys().length && !adding()}>
       <SectionHeading id="item-fields-head" action={
         <Show when={!frozen() && entries().length > 0}>
           <SectionAdd label="Add field" testid="field-add" adder={adder} button={(el) => (addButton = el)} click={() => { prepareAdd(); adder.toggle(); }} />
@@ -161,7 +167,7 @@ export function ItemFieldsSection(p: {
       }>
         Fields <span class="muted" classList={{ "sr-only": entries().length <= GUTTER_LIST_CAP }} data-testid="fields-count">{entries().length}</span>
       </SectionHeading>
-      <Show when={entries().length > 0}>
+      <Show when={keys().length > 0}>
         <ul class="column-list item-field-list" data-testid="item-fields">
           <For each={rows.shown()}>
             {(key) => {
@@ -208,7 +214,7 @@ export function ItemFieldsSection(p: {
                   <Show when={!p.readOnly() && editing()?.key !== key}>
                     <IconButton ref={(el) => (editButton = el)} size="sm" class="row-action" icon={EditIcon}
                       label={redactText(`Edit field ${key}`)} testid="field-edit" disabled={busy() || frozen()} onClick={() => {
-                        restoreEdit = () => restoreItemFocus(editButton);
+                        restoreEdit = () => restoreItemFocus(editButton?.isConnected ? editButton : addButton);
                         startEdit(key, valueOf(key));
                         queueMicrotask(() => editInput?.focus());
                       }} />

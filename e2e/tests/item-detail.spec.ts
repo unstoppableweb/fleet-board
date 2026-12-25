@@ -971,7 +971,7 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   await expect(panel.getByTestId("subscribe-toggle")).toHaveText("Subscribe");
 
   await row.hover();
-  await row.getByRole("button", { name: `Remove subscriber ${subscriber.agent.name}` }).click();
+  await row.getByRole("button", { name: `Remove subscriber @${subscriber.agent.name}` }).click();
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([]);
   // Clearing another agent's ownership is a release: it asks first (phase 02's owner guard).
   const confirm = page.locator('[data-testid="steal-confirm"]');

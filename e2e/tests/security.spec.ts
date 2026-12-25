@@ -2226,6 +2226,10 @@ test("item copy feedback follows the panel's access state", async ({ page, conte
   const state = readState();
   const board = await createBoard(state, "copy-access");
   const { item } = await createTask(state, board, "Draft release notes");
+  const peer = await createTask(state, board, "Prepare the announcement");
+  const secondPeer = await createTask(state, board, "Publish the changelog");
+  await rpc(state, "relate_items", { a: item.id, b: peer.item.id });
+  await rpc(state, "relate_items", { a: item.id, b: secondPeer.item.id });
   await page.route("**/api/v1/hello", async (route) => {
     const response = await route.fetch();
     const json = await response.json();
@@ -2240,6 +2244,12 @@ test("item copy feedback follows the panel's access state", async ({ page, conte
   await expect(panel.getByTestId("item-title")).toHaveText(item.title);
   await pickItemAction(page, "page-copy-branch");
   await expect(toast).toContainText("Copied branch");
+  const preview = page.getByTestId("task-reference-preview");
+  const links = panel.getByTestId("rel-link");
+  await links.first().hover();
+  await expect(preview).toBeVisible();
+  await preview.hover();
+  await links.nth(1).dispatchEvent("pointerenter");
   let denied = true;
   await page.route("**/api/v1/rpc", (route) => denied && route.request().postDataJSON()?.method === "get_item"
     ? route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Item unavailable", retryable: false } } })
@@ -2247,10 +2257,14 @@ test("item copy feedback follows the panel's access state", async ({ page, conte
   gap.end();
   await expect(panel.getByTestId("item-missing")).toContainText("This item is unavailable");
   await expect(toast).toHaveCount(0, { timeout: 1_000 });
+  await expect(preview).toHaveCount(0);
+  await page.waitForTimeout(600);
+  await expect(preview).toHaveCount(0);
   denied = false;
   await panel.getByTestId("item-retry").click();
   await expect(panel.getByTestId("item-title")).toHaveText(item.title);
   await expect(toast).toHaveCount(0);
+  await expect(preview).toHaveCount(0);
 });
 
 // PR #106 gate: every surface the gate named, visited with board-format fakes: board names (the

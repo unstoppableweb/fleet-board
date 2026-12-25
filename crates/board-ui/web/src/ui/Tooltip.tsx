@@ -7,11 +7,11 @@
 // hidden copy that always exists) only by what its name doesn't already say:
 // an IconButton named "Close" is described by its shortcut alone, or not at
 // all. It is never re-labelled.
-import { children as resolve, createEffect, createSignal, onCleanup, Show, type JSX } from "solid-js";
+import { children as resolve, createEffect, createSignal, onCleanup, Show, useContext, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { uid } from "./ids";
 import { place } from "./place";
-import { useLayer } from "./layers";
+import { HiddenDialog, useLayer } from "./layers";
 import { keyLabel, shortcutKey } from "./shortcuts";
 import "./tooltip.css";
 
@@ -21,6 +21,7 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
   // A child of the layer the control sits in: the pointer can rest on the tooltip, and a
   // press there must not count as outside the popover under it.
   const layer = useLayer();
+  const hidden = useContext(HiddenDialog);
   const [shown, setShown] = createSignal(false);
   const [pos, setPos] = createSignal<{ top: number; left: number } | null>(null);
   let timer = 0;
@@ -29,10 +30,12 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
   const resolved = resolve(() => props.children);
   const show = (delay: number): void => {
     clearTimeout(timer);
+    if (hidden?.()) return;
     timer = window.setTimeout(() => {
+      if (hidden?.()) return;
       setShown(true);
       queueMicrotask(() => {
-        if (target === undefined || tip === undefined) return;
+        if (!shown() || target === undefined || tip === undefined) return;
         const r = target.getBoundingClientRect();
         const box = tip.getBoundingClientRect();
         setPos(place({ top: r.top, left: r.left, width: r.width, height: r.height }, { width: box.width, height: box.height }, { width: window.innerWidth, height: window.innerHeight }, "bottom-center"));
@@ -44,6 +47,7 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
     setShown(false);
     setPos(null);
   };
+  if (hidden) createEffect(() => { if (hidden()) hide(); });
   // Leaving the control hides it after a moment, so the pointer can cross onto the tooltip.
   const hideSoon = (): void => {
     clearTimeout(timer);
@@ -87,7 +91,7 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
       <span id={descId} hidden>
         {description()}
       </span>
-      <Show when={shown()}>
+      <Show when={shown() && !hidden?.()}>
         <Portal>
           <div
             ref={tip}

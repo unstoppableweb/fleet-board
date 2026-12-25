@@ -6,7 +6,7 @@
 // comment editors; mentions render with the agent's current name.
 // Live from the board view's stream. Every agent-written string is text or
 // markdown built as DOM (`Markdown`), never HTML.
-import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { Button, IconButton } from "../ui/Button";
 import { Notice } from "../ui/Notice";
 import { BoardsIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, navIcon, PlusIcon } from "../ui/icons";
@@ -23,7 +23,7 @@ import { recipientIds, type Attachment, type WaitQuestion } from "../api/types";
 import { MoreRows, RevisionDiff, Row, type PartContext } from "./Activity";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { agentLabel, listAgents } from "../store/agents";
-import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, ItemController, type AttachmentTransport, type EditBase, type StealAsk, type TitleBase } from "../store/itemController";
+import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, ItemController, type AttachmentTransport, type EditBase, type Related, type StealAsk, type TitleBase } from "../store/itemController";
 import { DraftKey } from "../draftKey";
 import { hasOutcomeNotes, mentionLabel } from "../mentionOutcome";
 import { MentionField, type MentionDirectory } from "./MentionField";
@@ -412,9 +412,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const copyToast = createToast("status");
   onCleanup(copyToast.dispose);
   createEffect(() => { if (blocked()) copyToast.dispose(); });
-  const related = (id: () => string | undefined): Accessor<Related | undefined> => {
-    const [found] = createResource(() => id() ?? false, async (key) => ({ key, item: await controller.relatedItem(key) }));
-    return () => found()?.key === id() ? found()?.item : undefined;
+  const related = (id: () => string | undefined): Accessor<Related | null | undefined> => () => {
+    track();
+    const key = id();
+    return key ? controller.relatedItem(key) : undefined;
   };
   const parentItem = related(() => card()?.parent_id);
   const projectItem = related(() => card()?.project_id);
@@ -1148,9 +1149,7 @@ const TagIcon = (): JSX.Element => navIcon("M2.5 2.5h5l6 6-5 5-6-6ZM5 5h.1");
 const ProjectIcon = (): JSX.Element => navIcon("m8 2 5.5 3v6L8 14l-5.5-3V5ZM2.5 5 8 8l5.5-3M8 8v6");
 const PropertyValue = (p: { icon: () => JSX.Element; text: string }): JSX.Element => <>{p.icon()}<span title={p.text}>{p.text}</span></>;
 
-type Related = Awaited<ReturnType<ItemController["relatedItem"]>>;
-
-function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; queued: () => boolean; pickerReset: Accessor<number>; project: Accessor<Related | undefined>; projectFallback: () => string; parent: Accessor<Related | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
+function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; queued: () => boolean; pickerReset: Accessor<number>; project: Accessor<Related | null | undefined>; projectFallback: () => string; parent: Accessor<Related | null | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
   const { props, controller, queued } = p;
   const boardItem = p.card.id;
   const navigation = useContext(Navigation);
@@ -1199,8 +1198,10 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const agentsById = createMemo(() => new Map((props.agents() ?? []).map((agent) => [agent.id, agent])));
   const agentOf = (id: string): AgentRef => agentsById().get(id) ?? { id, name: id };
   const nameOf = (id: string): string => agentLabel(agentOf(id));
+  const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule; subscriber?: string } | null>(null);
+  const [subscriberButton, setSubscriberButton] = createSignal<HTMLElement>();
   const subscribers = (): string[] => card().subscriber_ids ?? [];
-  const subscriberRows = capped(subscribers);
+  const subscriberRows = capped(subscribers, () => menu()?.subscriber);
   const subscribed = (): boolean => props.self !== null && subscribers().includes(props.self);
   const owning = (): boolean => props.self !== null && card().owner?.id === props.self;
 
@@ -1308,7 +1309,6 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
 
   // The property pickers: the same menus as a card's, writing through this panel's paths.
   type MenuModule = Awaited<ReturnType<typeof loadPropertyMenu>>;
-  const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule; subscriber?: string } | null>(null);
   let fields: HTMLElement | undefined;
   type PropertyRow = PropertyKind | "estimate" | "subscriber";
   type RowKind = PropertyRow | "subscription-level";
@@ -1390,7 +1390,12 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       parent: (ref, version) => update({ parent: ref }, version),
     },
   };
-  const overlayBlocked = (): boolean => writeBlocked() || (menu()?.kind === "estimate" && !estimatesOn(scale()));
+  const levelGone = (): boolean => {
+    const open = menu();
+    if (open?.kind !== "subscription-level") return false;
+    return open.subscriber === undefined ? props.self === null || subscribed() || owning() : !subscribers().includes(open.subscriber);
+  };
+  const overlayBlocked = (): boolean => writeBlocked() || (menu()?.kind === "estimate" && !estimatesOn(scale())) || levelGone();
   keepFocusOnChange(overlayBlocked, (element) => {
     const kind = menu()?.kind;
     return (kind !== undefined && layerContains(`[data-testid="${kind}-menu"]`, element))
@@ -1447,7 +1452,10 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       </Show>
     }>
       <button type="button" class="prop-row prop-btn" data-unset={b.unset || undefined}
-        ref={(el) => (buttons[b.kind] = el)} data-testid={b.testid} aria-haspopup="menu"
+        ref={(el) => {
+          buttons[b.kind] = el;
+          if (b.kind === "subscriber") setSubscriberButton(el);
+        }} data-testid={b.testid} aria-haspopup="menu"
         aria-expanded={menu()?.kind === b.kind} aria-label={b.label}
         disabled={disabled() || b.disabled}
         onClick={() => openMenu(b.kind)}>
@@ -1530,7 +1538,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         </Show>
       </section>
       <section class="item-section">
-        <h3>Labels</h3>
+        <h3>Labels <Show when={labels().length > 0}><span class="muted">{labels().length}</span></Show></h3>
         <div class="labels property-labels" data-testid="item-labels">
           <For each={labelRows.shown()}>{(label) => <span class="column-label" onPointerOver={(e) => {
             const text = e.currentTarget.querySelector<HTMLElement>(".label-text");
@@ -1581,7 +1589,10 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       <section class="item-section">
         <SectionHeading action={
           <Show when={!writeBlocked() && subscribers().length}>
-            <IconButton ref={(el) => (buttons.subscriber = el)} size="sm" label="Add subscriber" icon={PlusIcon}
+            <IconButton ref={(el) => {
+              buttons.subscriber = el;
+              setSubscriberButton(el);
+            }} size="sm" label="Add subscriber" icon={PlusIcon}
               testid="subscriber-picker" aria-haspopup="menu" aria-expanded={menu()?.kind === "subscriber"}
               disabled={disabled() || subscriberUnavailable()} onClick={(e) => openMenu("subscriber", e.currentTarget as HTMLElement)} />
           </Show>
@@ -1590,13 +1601,13 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           <For each={subscriberRows.shown()}>
             {(id) => {
               const personal = id === props.self;
-              const name = () => redactText(agentsById().get(id)?.display_name || agentOf(id).name);
+              const name = () => nameOf(id);
               const selfLabel = () => personal ? name() + " (you)" : name();
               const levelLabel = () => personal ? "Your subscription level" : "Subscription level of " + name();
               return (
                 <li class="column-row" data-testid="subscriber-chip" data-agent={id} data-level={levels() ? levelOf(id) ?? "" : undefined}>
                   <PresenceDot ui={props.presence ?? null} agent={agentOf(id)} />
-                  <span class="column-text" title={nameOf(id)}>{selfLabel()}</span>
+                  <span class="column-text" title={selfLabel()}>{selfLabel()}</span>
                   <Show when={!writeBlocked()} fallback={<Show when={levels()}><span class="muted">{LEVEL_LABEL[levelOf(id) ?? "unknown"]}</span></Show>}>
                     <Show when={levels()}>
                       <LevelButton id={id} label={levelLabel()} />
@@ -1640,6 +1651,10 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           if (was.kind === "subscriber" || was.kind === "subscription-level") {
             const { SubscriberMenu } = was.mod;
             const id = was.subscriber;
+            const anchor = () => {
+              const live = was.kind === "subscriber" ? subscriberButton() : undefined;
+              return live?.isConnected ? live : was.anchor.isConnected ? was.anchor : undefined;
+            };
             return (
               <SubscriberMenu
                 agents={was.kind === "subscriber" ? props.agents : undefined}
@@ -1649,7 +1664,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
                 levelLabels={LEVEL_LABEL}
                 level={() => id === undefined ? joinLevel() : levelOf(id)}
                 levels={levels}
-                anchor={() => was.anchor}
+                waiting={disabled}
+                anchor={anchor}
                 addButton={() => buttons.subscriber}
                 closed={() => setMenu(null)}
                 presence={props.presence ?? null}

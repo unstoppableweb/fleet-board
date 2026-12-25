@@ -101,6 +101,7 @@ function Layer(props: PopoverProps): JSX.Element {
     frame = requestAnimationFrame(update);
   };
   createEffect(() => {
+    props.anchor();
     // Placed once it has a size, then kept in place as the page scrolls or resizes.
     queueMicrotask(update);
     window.addEventListener("resize", schedule);

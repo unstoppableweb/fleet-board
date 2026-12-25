@@ -13,8 +13,9 @@ export function SubscriberMenu(p: {
   subscriber?: string;
   level: Accessor<SubscriptionLevel | undefined>;
   levels: Accessor<boolean>;
+  waiting: Accessor<boolean>;
   levelLabels: Record<SubscriptionLevel, string>;
-  anchor: Accessor<HTMLElement>;
+  anchor: Accessor<HTMLElement | undefined>;
   addButton: Accessor<HTMLElement | undefined>;
   closed: () => void;
   presence: PresenceUi | null;
@@ -57,7 +58,7 @@ export function SubscriberMenu(p: {
       p.controller.setSubscriptionLevel(id, level, version))
       .then(() => restoreItemFocus(p.anchor()));
   };
-  return <Menu open items={items()} anchor={p.anchor} returnFocus={p.anchor}
+  return <Menu open waiting={p.waiting()} items={items()} anchor={p.anchor} returnFocus={p.anchor}
     label={p.agents ? "Add subscriber" : "Subscription level"}
     searchLabel={p.agents ? "Search agents" : undefined}
     autoFocus={p.agents ? "first" : "checked"}

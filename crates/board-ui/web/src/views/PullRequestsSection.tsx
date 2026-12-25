@@ -63,7 +63,7 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
     void p.write("remove the pull request", setBusy, () => p.controller.removePullRequest(ref)).then(() => restoreItemFocus(addButton));
   };
   return (
-    <section class="item-section pr-section" data-single={refs().length === 1 && !adder.open() || undefined} aria-labelledby="item-prs-head" data-testid="pr-section" hidden={refs().length === 0 && !adder.open() && input().trim() === ""}>
+    <section class="item-section" aria-labelledby="item-prs-head" data-testid="pr-section" hidden={refs().length === 0 && !adder.open() && input().trim() === ""}>
       <SectionHeading id="item-prs-head" action={
         <Show when={!frozen() && (refs().length || adder.open())}>
           <SectionAdd label="Add pull request" testid="pr-open" adder={adder} button={(el) => (addButton = el)} />

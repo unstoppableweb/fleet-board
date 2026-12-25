@@ -22,35 +22,6 @@
   outline: 2px solid var(--line-focus);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .pr-section[data-single] {
-    position: relative;
-  }
-
-  .pr-section[data-single] .section-head {
-    position: absolute;
-    inset-inline-end: 0;
-    inset-block-start: 0;
-  }
-
-  .pr-section[data-single]:not(:hover, :focus-within) .section-head {
-    opacity: 0;
-  }
-
-  .pr-section[data-single] .section-head h3 {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-
-  .pr-section[data-single] .pr-entry {
-    padding-inline-end: var(--space-page);
-  }
-}
-
 .pr-form input[data-testid="pr-input"] {
   flex: 1 1 240px;
 }

@@ -350,7 +350,8 @@ export class ItemController {
   private readonly abort = new AbortController();
   private statusNames = new Map<string, { name: string; category: StatusCategory; role?: string }>();
   private statusRows: readonly Status[] = [];
-  private related = new Map<string, Promise<Related | null>>();
+  private related = new Map<string, { item: Related | null; version: number; seq: number }>();
+  private relatedReads = new Map<string, number>();
   /** The epoch of the comment or history page request in flight (-1: none). */
   private commentsEpoch = -1;
   private historyEpoch = -1;
@@ -538,6 +539,8 @@ export class ItemController {
         // under the old one neither applies nor blocks the fresh first pages.
         this.epoch += 1;
         this.store.adoptReload(result.item, result.cursor);
+        this.related.clear();
+        this.relatedReads.clear();
         // A new timeline: the held events replay onto the rows it lists.
         this.expectedDeps.clear();
         // An overflow keeps the reload pending: the recovery read follows at once.
@@ -674,6 +677,7 @@ export class ItemController {
       this.dispose();
       return;
     }
+    if (this.sameStore(event.cursor)) this.noteRelatedEvent(event);
     // Before any read this event starts, so that read counts as after it.
     this.noteDependencyEvent(event);
     if (effect.repull) void this.repull();
@@ -1514,17 +1518,58 @@ export class ItemController {
     }
   }
 
-  /** The board, number and title of another item (the project or parent), cached. */
-  relatedItem(id: string): Promise<Related | null> {
-    let found = this.related.get(id);
-    if (!found) {
-      found = this.call("get_item", { item: id }).then(
-        ({ item: { board_id, number, title, status_id, status_category } }) => ({ board_id, number, title, status_id, status_category }),
-        () => null,
-      );
-      this.related.set(id, found);
+  private applyRelated(id: string, item: Pick<ItemCard, "board_id" | "number" | "title" | "status_id" | "status_category" | "version">, seq: number): void {
+    const held = this.related.get(id);
+    if (held && (item.version < held.version || (item.version === held.version && seq <= held.seq))) return;
+    this.related.set(id, {
+      item: {
+        board_id: item.board_id,
+        number: item.number,
+        title: item.title,
+        status_id: item.status_id,
+        status_category: item.status_category ?? (item.status_id === held?.item?.status_id ? held.item.status_category : undefined),
+      },
+      version: item.version,
+      seq,
+    });
+    this.store.touch();
+  }
+
+  private noteRelatedEvent(event: EventEnvelope): void {
+    const id = event.item ?? (isRecord(event.data) && typeof event.data.item_id === "string" ? event.data.item_id : undefined);
+    if (!id || (!this.related.has(id) && !this.relatedReads.has(id))) return;
+    if (event.kind === "item_deleted") {
+      this.related.set(id, { item: null, version: Infinity, seq: event.seq });
+      this.store.touch();
+      return;
     }
-    return found;
+    const card = isRecord(event.data) && isRecord(event.data.item) ? event.data.item : undefined;
+    if (card && card.id === id && typeof card.version === "number" && typeof card.status_id === "string") {
+      this.applyRelated(id, card as unknown as ItemCard, event.seq);
+    }
+  }
+
+  /** Another item on this board (the project or parent), kept current by stream events. */
+  relatedItem(id: string): Related | null | undefined {
+    const held = this.related.get(id);
+    if (held !== undefined) return held.item;
+    if (!this.unavailable && !this.relatedReads.has(id)) {
+      const epoch = this.epoch;
+      this.relatedReads.set(id, epoch);
+      void this.call("get_item", { item: id }).then(
+        ({ item, cursor }) => {
+          if (epoch === this.epoch && this.sameStore(cursor)) this.applyRelated(id, item, cursorSeq(cursor));
+        },
+        () => {
+          if (epoch !== this.epoch || this.related.has(id)) return;
+          this.related.set(id, { item: null, version: -1, seq: -1 });
+          this.store.touch();
+        },
+      ).finally(() => {
+        if (this.relatedReads.get(id) === epoch) this.relatedReads.delete(id);
+      });
+    }
+    return undefined;
   }
 
   retryQuestions(retryLoad: () => void): void {
