@@ -1404,12 +1404,25 @@ test("board roles: a member sees no instructions editor, and a drag the owner po
 test("create: a task from the board view lands in its column and opens; a project from the projects view", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "create-ui");
+  let releaseForm!: () => void;
+  const held = new Promise<void>((resolve) => { releaseForm = resolve; });
+  await page.route(/\/assets\/CreateItemForm-[^/]+\.js$/, async (route) => {
+    await held;
+    await route.continue();
+  });
   await openBoard(page, state, board);
   const dialog = page.locator('[data-testid="create-item"]');
   const panel = page.locator('[data-testid="item-panel"]');
 
-  // "New task": the first queued column by default; the new card opens in the panel.
-  await page.locator('[data-testid="new-item"]').click();
+  // The first shortcut opens the form even while its code is pending.
+  await page.locator("main.board").click({ position: { x: 5, y: 5 } });
+  try {
+    await page.keyboard.press("c");
+    await expect(page.getByTestId("lazy-loading")).toContainText("the form");
+    await page.getByTestId("new-item").click();
+  } finally {
+    releaseForm();
+  }
   await expect(dialog).toBeVisible();
   await expect(dialog.locator('[data-testid="create-title"]')).toBeFocused();
   await dialog.locator('[data-testid="create-title"]').fill("Write the brief");
@@ -1438,6 +1451,7 @@ test("create: a task from the board view lands in its column and opens; a projec
   await expect(dialog).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
+  await expect(page.getByTestId("board-search")).toBeFocused();
   const created = await rpc(state, "list_items", { board, kind: "task" });
   expect(created.items.map((item: { title: string }) => item.title).sort()).toEqual(["Start the work", "Write the brief"]);
 

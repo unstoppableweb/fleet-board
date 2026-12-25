@@ -13,7 +13,6 @@ import {
   type MethodName,
   type ParamsOf,
   type Position,
-  type Priority,
   type ResultOf,
   type Rpc,
   type StatusId,
@@ -88,11 +87,11 @@ function hasCode(error: unknown, code: string): boolean {
   return isRecord(error) && typeof error.code === "string" && error.code === code;
 }
 
-function isNotMember(error: unknown): boolean {
+export function isNotMember(error: unknown): boolean {
   return hasCode(error, "conflict") && isRecord(error) && isRecord(error.details) && error.details.reason === "not_a_member";
 }
 
-function conflictReason(error: unknown): unknown {
+export function conflictReason(error: unknown): unknown {
   return hasCode(error, "conflict") && isRecord(error) && isRecord(error.details) ? error.details.reason : undefined;
 }
 
@@ -115,7 +114,7 @@ export type CreateResult =
   | { ok: true; item: ItemCard; written: ItemWritten }
   | { ok: false; notMember: boolean; error: unknown };
 
-function failed(error: unknown): MoveResult {
+export function failed(error: unknown): MoveResult {
   const owner = ownerOnlyOwner(error);
   return {
     ok: false,
@@ -381,32 +380,6 @@ export class BoardController {
   }
 
   /**
-   * Sets a card's priority (the quick picker) optimistically, under the
-   * caller's idempotency key: the card shows it at once; the answer and the
-   * item's events then apply by version, and a refusal puts back the newest
-   * priority the board knows (`not_a_member` also shows the join prompt).
-   * The write carries `ifVersion` (the pickers' write queue passes the
-   * item's version), so a change by another client meanwhile is a conflict.
-   */
-  async setPriority(task: ItemId, priority: Priority, key: string, ifVersion: number): Promise<MoveResult> {
-    const token = this.disposed ? undefined : this.store.beginPriority(task, priority);
-    if (token === undefined) return failed(ignoredMoveError("item is unavailable"));
-    const epoch = this.epoch;
-    const membership = this.store.membershipMark;
-    try {
-      const result = await this.call("update_item", { item: task, priority, if_version: ifVersion }, undefined, { idempotency_key: key });
-      // After a reload the snapshot (and the write's own event) decide.
-      const current = this.acceptCursor(result.cursor, epoch);
-      this.store.settlePriority(task, token, current ? { card: result.item, seq: cursorSeq(result.cursor) } : undefined);
-      return { ok: true };
-    } catch (error) {
-      this.store.settlePriority(task, token);
-      if (isNotMember(error) && !this.disposed) this.store.markNotMember(membership);
-      return failed(error);
-    }
-  }
-
-  /**
    * Joins the board as the signed-in agent. The result carries the board with
    * its current instructions and the cursor of the join, so the membership
    * shown is never older than what the stream says afterwards.
@@ -418,66 +391,6 @@ export class BoardController {
     if (!this.acceptCursor(result.cursor, epoch)) return;
     this.store.applyBoard(result.board);
     this.store.applyMembership(true, cursorSeq(result.cursor));
-  }
-
-  /**
-   * Creates an item of the view's kind on this board (`create_item`) under
-   * the caller's idempotency key, so a retry of the same draft (a double
-   * submit, a lost answer) creates one item. The answer's card is merged by
-   * version, like a fetched item, and the `item_created` event, whichever
-   * arrives first, places it once and counts it once: only the event moves
-   * the column's total. A refusal for want of membership shows the join
-   * prompt.
-   */
-  async createItem(params: CreateDraft, key: string): Promise<CreateResult> {
-    if (this.disposed) return { ok: false, notMember: false, error: new Error("the board view is closed") };
-    const epoch = this.epoch;
-    const membership = this.store.membershipMark;
-    try {
-      const result = await this.call("create_item", { ...params, board: this.board, kind: this.kind }, undefined, { idempotency_key: key });
-      if (this.acceptCursor(result.cursor, epoch)) this.store.applyFetchedItem(result.item, result.cursor);
-      return { ok: true, item: result.item, written: result };
-    } catch (error) {
-      const notMember = isNotMember(error);
-      if (notMember && !this.disposed) this.store.markNotMember(membership);
-      return { ok: false, notMember, error };
-    }
-  }
-
-  /**
-   * Saves the board's instructions, edited from `baseVersion`. With
-   * `guarded` (the daemon announces `board.instructions_edit`) it is one
-   * write, `update_board { instructions, if_instructions_version }`: a change
-   * since the editor's base (another save, an agent's append) is refused
-   * with `conflict/instructions_version_mismatch`, and the board is then read
-   * for the newer text (the caller keeps the draft). An older daemon has no
-   * precondition, so the board is read first and a newer version is a
-   * conflict; that check and the write are two requests, so a change landing
-   * between them is not caught.
-   */
-  async saveInstructions(text: string, baseVersion: number, guarded = false): Promise<InstructionsSave> {
-    if (this.disposed) throw new Error("the board view is closed");
-    const epoch = this.epoch;
-    const membership = this.store.membershipMark;
-    const newer = async (): Promise<InstructionsSave> => {
-      const current = await this.call("get_board", { board: this.board });
-      if (this.acceptCursor(current.cursor, epoch)) this.store.applyBoard(current.board);
-      return { ok: false, version: current.board.instructions_version, text: current.board.instructions };
-    };
-    if (!guarded) {
-      const pre = await newer();
-      if (pre.version !== baseVersion) return pre;
-    }
-    let result;
-    try {
-      result = await this.call("update_board", { board: this.board, instructions: text, ...(guarded ? { if_instructions_version: baseVersion } : {}) });
-    } catch (error) {
-      if (isAdminRequired(error) && !this.disposed) this.store.markNotAdmin(membership);
-      if (guarded && conflictReason(error) === "instructions_version_mismatch") return newer();
-      throw error;
-    }
-    if (this.acceptCursor(result.cursor, epoch)) this.store.applyBoard(result.board);
-    return { ok: true, version: result.board.instructions_version };
   }
 
   /**
@@ -537,8 +450,14 @@ export class BoardController {
     }
   }
 
+  /** During a write, accept only answers that still belong to this board snapshot. */
+  captureWrite(): (cursor: Cursor) => boolean {
+    const epoch = this.epoch;
+    return (cursor) => this.acceptCursor(cursor, epoch);
+  }
+
   /** Sends an RPC that `dispose` aborts. */
-  private call: Rpc = (method, params, _signal, meta) => {
+  readonly call: Rpc = (method, params, _signal, meta) => {
     if (this.disposed) return Promise.reject(new Error("the board view is closed"));
     return this.rpc(method, params, this.abort.signal, meta);
   };

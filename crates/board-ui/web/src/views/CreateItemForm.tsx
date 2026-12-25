@@ -24,7 +24,8 @@ import type { Agent, ItemCard, ItemKind, Label, Status, StatusId } from "../api/
 import type { ProjectOption } from "../store/board";
 import { agentLabel } from "../store/agents";
 import { redactText } from "../safeLinks";
-import type { CreateDraft, CreateResult } from "../store/controller";
+import type { BoardController, CreateDraft } from "../store/controller";
+import { createItem } from "../store/boardWrites";
 import { MentionField, type MentionDirectory } from "./MentionField";
 import { countEdits, registerDraft } from "../navGuard";
 import { labelColor } from "./properties/model";
@@ -48,7 +49,7 @@ export interface CreateItemFormProps {
   agents: Accessor<Agent[] | undefined>;
   /** The `@` autocomplete for the description, when the daemon parses mentions. */
   directory: MentionDirectory | undefined;
-  create: (draft: CreateDraft, key: string) => Promise<CreateResult>;
+  controller: BoardController;
   selfJoinAllowed: boolean;
   /** Joins the board (the view's join), so a non-member can create without leaving the form. */
   join: () => Promise<boolean>;
@@ -180,7 +181,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     keyFor = fingerprint;
     setBusy(true);
     setError(null);
-    void props.create(next, key).then((result) => {
+    void createItem(props.controller, next, key).then((result) => {
       if (!alive) return;
       setBusy(false);
       if (result.ok) {
