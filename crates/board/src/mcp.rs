@@ -1552,7 +1552,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(reads.load(Ordering::Relaxed), 2);
-        assert!(found == new);
+        let matched = found == new;
+        assert!(matched, "unexpected replacement credential");
 
         // Four unchanged file reads exhaust the schedule with the retry hint.
         let reads = AtomicUsize::new(0);
