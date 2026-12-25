@@ -35,9 +35,10 @@ export interface InboxUi {
 /** Starts the session's inbox: first page and count, then the private stream. Disposed with its owner. */
 export function createInbox(client: ApiClient, onUnauthorized: () => void, presence: PresenceUi | null = null): InboxUi {
   const shown = hostedRpc === client.rpc ? new Set<BoardId>() : undefined;
+  let checkBoardList = false;
   const controller = new InboxController(client.rpc, {
     sent: () => client.sent,
-    compareBoards: shown && ((signal, active) => shown.size ? import("./BoardPicker").then(
+    compareBoards: shown && ((signal, active) => checkBoardList && shown.size ? import("./BoardPicker").then(
       ({ compareBoardAccess }) => compareBoardAccess(client, shown, signal, active),
     ) : undefined),
   });
@@ -50,7 +51,10 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   }, 5_000);
   const unsubscribe = controller.store.subscribe(() => {
     setTick(0);
-    if (shown && controller.pageFailed) setReady(true);
+    if (shown && controller.pageFailed && !ready()) {
+      checkBoardList = true;
+      setReady(true);
+    }
   });
   client.onUnread = (count, request) => controller.unreadFromHeader(count, request);
   const fail = (error: unknown): void => {
@@ -67,6 +71,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   };
   let events: EventStream<InboxEventEnvelope> | null = null;
   const offReloaded = controller.onReloaded((cursor) => {
+    checkBoardList = true;
     clearTimeout(startup);
     events?.close();
     events = new EventStream<InboxEventEnvelope>({

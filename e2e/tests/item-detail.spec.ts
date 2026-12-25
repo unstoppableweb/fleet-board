@@ -2840,7 +2840,7 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (167,125 B cap)").toBeLessThanOrEqual(167_125);
+  expect(content, "task content, gzipped (167,153 B cap)").toBeLessThanOrEqual(167_153);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
   expect(drawingRequests, "drawing chunk requests").toBe(icon ? 1 : 0);
   if (icon) expect(drawing, "drawing chunk must be measured").toBeGreaterThan(0);

@@ -20,9 +20,9 @@ const flush = async () => {
   await vi.dynamicImportSettled();
 };
 
-function mount(rpc: ApiClient["rpc"]) {
-  const client = { rpc, manifest: { events: ["board_access_ended"] } } as ApiClient;
-  setHostedRpc(rpc, true);
+function mount(rpc: ApiClient["rpc"], accessSignals = true) {
+  const client = { rpc, manifest: { events: accessSignals ? ["board_access_ended"] : [] } } as ApiClient;
+  setHostedRpc(rpc, accessSignals);
   return createRoot((dispose) => {
     disposers.push(dispose);
     return createInbox(client, vi.fn());
@@ -41,6 +41,20 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("an on-time first inbox cursor does not compare the board list", async () => {
+  let answer!: (page: unknown) => void;
+  const pending = new Promise((resolve) => { answer = resolve; });
+  const rpc = vi.fn(async (method) => method === "list_inbox" ? pending : { items: [], unread: 0 });
+  const inbox = mount(rpc as ApiClient["rpc"], false);
+  expect(inbox.ready()).toBe(true);
+  inbox.observeBoard?.(crypto.randomUUID());
+  answer({ items: [], cursor: cursor(1), next: "next" });
+  await flush();
+  expect(rpc.mock.calls.map(([method]) => method)).not.toContain("list_boards");
+  expect(EventStream).toHaveBeenCalledWith(expect.objectContaining({ after: cursor(1) }));
+  expect(closePage).not.toHaveBeenCalled();
 });
 
 it("compares the board list after an overflow re-list and clears a page with a removed board", async () => {

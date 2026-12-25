@@ -2840,9 +2840,10 @@ activity and is never reused:
   this event, the tab waits
   a random delay of up to three seconds before an automatic reload. The tab
   opens scoped views when its first inbox read succeeds, fails, or reaches
-  five seconds. A delayed first cursor or a new inbox snapshot prompts a
-  board list check. A board that disappears from the list takes the same
-  access-end path if the tab displayed that board.
+  five seconds. A new inbox snapshot prompts a board list check. The first
+  cursor prompts that check when an error or timeout opened the views.
+  If the list omits a board the tab displayed, the tab uses the same
+  access-end path.
 
 Each agent reads only its own rows: `GET /api/v1/inbox/events` (SSE,
 authenticated as that agent; subscribe-before-replay exactly like the board
@@ -6851,17 +6852,17 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 167,125 B together
-  (167,025 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 167,153 B together
+  (167,053 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 380,655 B (about 371.7 KB)
+  and the total JS and CSS stays at or below 380,560 B (about 371.6 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The hosted inbox recovery build measures 380,555 B, with 100 B of room in the
+  The hosted inbox recovery build measures 380,460 B, with 100 B of room in the
   cap. The board identity build measured 376,698 B and used a cap of
   376,798 B. Before board identity, main measured 371,832 B.
   Earlier caps used 371,867 B with multiple waits and 370,395 B with
