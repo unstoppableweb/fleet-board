@@ -26,7 +26,7 @@ import { allBoards, knownBoardName } from "./BoardPicker";
 import { redactText } from "../safeLinks";
 import { ItemPicker, looksLikeRef } from "./relationPicker";
 import { capped } from "./capped";
-import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
+import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import "./panelStyles";
 import { TaskReference } from "./TaskReference";
 
@@ -150,12 +150,19 @@ export function DependenciesSection(p: {
   };
   const otherBoard = (board: NonNullable<DependencyRef["board"]>): string =>
     knownBoardName(p.rpc, board.id) ?? p.boardName(board.id) ?? boards()?.find((item) => item.id === board.id)?.name ?? board.slug;
-  const row = (dep: DependencyRef, testid: string): JSX.Element => (
-    <TaskReference href={href(dep)} reference={dep.board ? refName(dep) : p.slug() + refName(dep)}
-      title={dep.title} board={dep.board && otherBoard(dep.board)} category={status(dep)?.category ?? (dep.done ? "done" : "unknown")}
-      status={status(dep)?.name ?? (dep.done ? "Done" : "Open")} testid={testid} />
+  const row = (dep: DependencyRef, blocker: boolean): JSX.Element => (
+    <ColumnRow testid={blocker ? "dep-entry" : "blocks-entry"} data={{
+      "data-dep": dep.number,
+      "data-ref": refName(dep),
+      "data-done": String(dep.done),
+    }} disabled={busy() || frozen()} readOnly={p.readOnly()} remove={blocker ? {
+      label: redactText(`Remove dependency ${refName(dep)}`), testid: "dep-remove", click: () => remove(dep),
+    } : undefined}>
+      <TaskReference href={href(dep)} reference={dep.board ? refName(dep) : p.slug() + refName(dep)}
+        title={dep.title} board={dep.board && otherBoard(dep.board)} category={status(dep)?.category ?? (dep.done ? "done" : "unknown")}
+        status={status(dep)?.name ?? (dep.done ? "Done" : "Open")} testid={blocker ? "dep-link" : "blocks-link"} />
+    </ColumnRow>
   );
-  const visible = (): boolean => deps().length > 0 || dependents().length > 0 || adder.open();
   return (
     <section class="item-section" aria-label="Task dependencies" data-testid="deps-section" hidden={deps().length === 0 && dependents().length === 0 && !adder.open()}>
       <Show when={deps().length || adder.open()}>
@@ -172,15 +179,7 @@ export function DependenciesSection(p: {
       </Show>
       <Show when={deps().length > 0}>
         <ul class="column-list" data-testid="item-deps">
-          <For each={depRows.shown()}>
-            {(dep) => (
-              <li class="column-row" data-testid="dep-entry" data-dep={dep.number} data-ref={refName(dep)} data-done={dep.done ? "true" : "false"}>
-                {row(dep, "dep-link")}
-                <SectionRemove label={redactText(`Remove dependency ${refName(dep)}`)} testid="dep-remove" readOnly={p.readOnly()}
-                  disabled={busy() || frozen()} onClick={() => remove(dep)} />
-              </li>
-            )}
-          </For>
+          <For each={depRows.shown()}>{(dep) => row(dep, true)}</For>
         </ul>
         {depRows.more()}
       </Show>
@@ -235,13 +234,7 @@ export function DependenciesSection(p: {
           <h3 id="item-blocks-head">Blocks</h3>
         </div>
         <ul class="column-list" data-testid="item-blocks" aria-labelledby="item-blocks-head">
-          <For each={blockRows.shown()}>
-            {(dep) => (
-              <li class="column-row" data-testid="blocks-entry" data-dep={dep.number} data-ref={refName(dep)} data-done={dep.done ? "true" : "false"}>
-                {row(dep, "blocks-link")}
-              </li>
-            )}
-          </For>
+          <For each={blockRows.shown()}>{(dep) => row(dep, false)}</For>
         </ul>
         {blockRows.more()}
       </Show>

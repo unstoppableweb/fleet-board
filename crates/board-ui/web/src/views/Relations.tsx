@@ -20,7 +20,7 @@ import type { ItemPickerProps } from "./ItemPicker";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { capped } from "./capped";
-import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
+import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import { dismissPending, onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
 import { TaskReference } from "./TaskReference";
 import { knownBoardName } from "./BoardPicker";
@@ -286,15 +286,17 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   };
 
   const Row = (q: { item: Omit<RelatedItem, "title"> & { title?: string }; kind: string; remove?: () => void }): JSX.Element => (
-    <li class="column-row" data-testid="rel-entry" data-kind={q.kind} data-ref={name(q.item)} data-done={q.item.status_category === "done" ? "true" : "false"}>
+    <ColumnRow testid="rel-entry" data={{
+      "data-kind": q.kind,
+      "data-ref": name(q.item),
+      "data-done": String(q.item.status_category === "done"),
+    }} disabled={busy() || frozen()} readOnly={p.readOnly()} remove={q.remove ? {
+      label: redactText(`Unrelate ${name(q.item)}`), testid: "rel-remove", click: q.remove,
+    } : undefined}>
       <TaskReference href={href(q.item)} reference={q.item.board_id === p.boardId ? p.slug() + name(q.item) : name(q.item)}
         title={q.item.title} board={q.item.board_id === p.boardId ? undefined : knownBoardName(p.rpc, q.item.board_id) ?? p.boardSlug(q.item.board_id, "name") ?? slugOf(q.item.board_id) ?? "Another board"}
         category={q.item.status_category} status={q.item.status_category === "unknown" ? undefined : q.item.status_category} testid="rel-link" />
-      <Show when={q.remove}>
-        {(remove) => <SectionRemove label={redactText(`Unrelate ${name(q.item)}`)} testid="rel-remove"
-          readOnly={p.readOnly()} disabled={busy() || frozen()} onClick={() => remove()()} />}
-      </Show>
-    </li>
+    </ColumnRow>
   );
 
   return (

@@ -4,7 +4,7 @@ import { countEdits, registerDraft } from "../navGuard";
 import type { ItemController } from "../store/itemController";
 import { redactText } from "../safeLinks";
 import { PrChip } from "./PullRequests";
-import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
+import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import { Button } from "../ui/Button";
 import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
 import { navIcon } from "../ui/icons";
@@ -75,12 +75,12 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
         <ul class="column-list" data-testid="item-prs">
           <For each={rows.shown()}>
             {(ref) => (
-              <li class="column-row pr-entry" data-testid="pr-entry" data-pr={redactText(ref)}>
+              <ColumnRow class="pr-entry" testid="pr-entry" data={{ "data-pr": redactText(ref) }}
+                disabled={busy() || frozen()} readOnly={p.readOnly()}
+                remove={{ label: redactText(`Remove pull request ${ref}`), testid: "pr-remove", click: () => remove(ref) }}>
                 <PullRequestIcon />
                 <PrChip value={ref} />
-                <SectionRemove label={redactText(`Remove pull request ${ref}`)} testid="pr-remove" readOnly={p.readOnly()}
-                  disabled={busy() || frozen()} onClick={() => remove(ref)} />
-              </li>
+              </ColumnRow>
             )}
           </For>
         </ul>

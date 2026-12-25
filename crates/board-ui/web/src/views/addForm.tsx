@@ -94,3 +94,21 @@ export function SectionRemove(p: {
       disabled={p.disabled} onClick={() => p.onClick()} />
   </Show>;
 }
+
+export function ColumnRow(p: {
+  class?: string;
+  testid: string;
+  data: Record<`data-${string}`, string | number | undefined>;
+  children: JSX.Element;
+  remove?: { label: string; testid: string; click: () => void };
+  disabled?: boolean;
+  readOnly?: boolean;
+}): JSX.Element {
+  return <li class={p.class ? `column-row ${p.class}` : "column-row"} data-testid={p.testid} {...p.data}>
+    {p.children}
+    <Show when={p.remove}>
+      {(remove) => <SectionRemove label={remove().label} testid={remove().testid} onClick={remove().click}
+        disabled={p.disabled ?? false} readOnly={p.readOnly} />}
+    </Show>
+  </li>;
+}

@@ -5,7 +5,7 @@ import { accessLink, redactText, safeHref, shownTarget, UNLINKED_TITLE } from ".
 import type { ItemController } from "../store/itemController";
 import { Button } from "../ui/Button";
 import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
-import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
+import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import { LinkIcon } from "../ui/icons";
 
 import { capped } from "./capped";
@@ -65,7 +65,8 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
               const unlinked = () => accessLink(link.target) || shownTarget(link.target) !== link.target.trim();
               const text = () => link.title ? redactText(link.title) : shownTarget(link.target);
               return (
-                <li class="column-row" data-testid="item-link" data-kind={link.kind}>
+                <ColumnRow testid="item-link" data={{ "data-kind": link.kind }} disabled={busy() || frozen()}
+                  readOnly={p.readOnly()} remove={{ label: `Remove link ${text()}`, testid: "link-remove", click: () => remove(link) }}>
                   <LinkIcon />
                   <Show when={unlinked() ? null : safeHref(link.target)} fallback={
                     <span class="column-text link-text" classList={{ unlinked: unlinked() }} title={unlinked() ? UNLINKED_TITLE : undefined} data-testid="link-text">
@@ -74,9 +75,7 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
                   }>
                     {(url) => <a href={url()} rel="noopener noreferrer nofollow" target="_blank" class="column-text" title={`${text()} (${link.kind})`} data-testid="link-anchor">{text()}</a>}
                   </Show>
-                  <SectionRemove label={`Remove link ${text()}`} testid="link-remove" readOnly={p.readOnly()}
-                    disabled={busy() || frozen()} onClick={() => remove(link)} />
-                </li>
+                </ColumnRow>
               );
             }}
           </For>

@@ -12,7 +12,7 @@
 import { createSignal, For, Show, type JSX } from "solid-js";
 import { Button, IconButton } from "../ui/Button";
 import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
-import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
+import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import { uid } from "../ui/ids";
 import { fieldEntries, fieldKeyError, fieldSetError, fieldValueError, MAX_FIELD_KEY_LEN, MAX_FIELD_VALUE_CHARS } from "../itemFields";
 import { errorCode, FieldChangedError, type ItemController } from "../store/itemController";
@@ -168,7 +168,10 @@ export function ItemFieldsSection(p: {
               let editInput: HTMLInputElement | undefined;
               let editButton: HTMLButtonElement | undefined;
               return (
-                <li class="column-row field-entry" data-testid="field-entry" data-key={redactText(key)}>
+                <ColumnRow class="field-entry" testid="field-entry" data={{ "data-key": redactText(key) }}
+                  disabled={busy() || frozen()} readOnly={p.readOnly()} remove={editing()?.key !== key ? {
+                    label: redactText(`Remove field ${key}`), testid: "field-remove", click: () => remove(key, valueOf(key)),
+                  } : undefined}>
                   <div class="field-content">
                     <div class="field-key" data-testid="field-key">{redactText(key)}</div>
                     <Show when={!p.readOnly() && editing()?.key === key} fallback={
@@ -209,10 +212,8 @@ export function ItemFieldsSection(p: {
                         startEdit(key, valueOf(key));
                         queueMicrotask(() => editInput?.focus());
                       }} />
-                    <SectionRemove label={redactText(`Remove field ${key}`)} testid="field-remove"
-                      disabled={busy() || frozen()} onClick={() => remove(key, valueOf(key))} />
                   </Show>
-                </li>
+                </ColumnRow>
               );
             }}
           </For>
