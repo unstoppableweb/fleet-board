@@ -1,7 +1,6 @@
 // The board activity panel (loaded lazily with its feed, `lazy.tsx`): the
 // board's recent activity, newest first, with a kind filter and paging.
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
-import { observeBoards } from "../store/observeBoards";
 import { errorCode } from "../api/client";
 import type { ActivityKind, Agent, BoardSummary, EventEnvelope, ItemKind, Rpc, StatusCategory } from "../api/types";
 import { describeEvent, withoutSubscriberPairs, type Described, type Part } from "../history";
@@ -179,7 +178,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
     try {
       const list = await allBoards(props, signal);
       if (signal.aborted) return;
-      const next = new Map(observeBoards(props.rpc, list).map((board) => [board.id, board]));
+      const next = new Map(list.map((board) => [board.id, board]));
       const lost = new Set([...boards().keys()].filter((id) => !next.has(id)));
       setBoards(next);
       setBoardsError(false);

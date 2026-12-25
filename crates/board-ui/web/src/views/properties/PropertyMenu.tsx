@@ -299,9 +299,11 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
     return rows;
   };
 
+  let searchAbort: AbortController | undefined; onCleanup(() => searchAbort?.abort());
   const itemRows =
     (which: "project" | "parent"): MenuSource =>
     async (query) => {
+      searchAbort?.abort(); const { signal } = (searchAbort = new AbortController());
       const text = query.trim();
       if (text === "") return [{ id: NONE, label: which === "project" ? "No project" : "No parent", kind: "radio", get checked() { return selected(which) === null; }, testid: `${which}-none` }];
       if (!p.titleSearch) return [];
@@ -313,7 +315,9 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
         want: 20,
         maxPages: 5,
         slugOf: (id) => p.target.slugOf(id),
-      });
+        signal,
+      }).catch((error) => (signal.aborted ? null : Promise.reject(error)));
+      if (!found) return [];
       // The daemon takes a project or a parent on the item's own board only.
       return found.items.filter((item) => item.board_id === p.target.boardId).map((item): MenuItem => ({
         id: item.id,

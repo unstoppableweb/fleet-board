@@ -6,7 +6,7 @@
 // kit's "Create" row ("Add #12"), and a form's own submit (an Add button)
 // sends the text as typed. Built for reuse: the same Combobox
 // core, the icon, count and shortcut slots, and a create row.
-import { createSignal, type JSX } from "solid-js";
+import { createSignal, onCleanup, type JSX } from "solid-js";
 import type { ItemCard, ItemKind, Rpc, StatusCategory } from "../api/types";
 import { Combobox } from "../ui/Combobox";
 import { StatusGlyph } from "../ui/StatusGlyph";
@@ -69,13 +69,16 @@ export function ItemPicker(p: ItemPickerProps): JSX.Element {
   // The last search stopped at its bound with pages unread: its empty state is not final.
   const [more, setMore] = createSignal(false);
   // Each search's number: only the latest sets `more` (a late, superseded one never does).
-  let latest = 0;
+  let latest = 0, pending: AbortController | undefined;
+  onCleanup(() => pending?.abort());
   const source = async (query: string): Promise<readonly MenuItem[]> => {
+    pending?.abort(); const { signal } = (pending = new AbortController());
     const text = query.trim();
     const search = (latest += 1);
     setMore(false);
     if (!p.titleSearch || text === "" || text.length > TITLE_MAX || looksLikeRef(text)) return [];
-    const found = await searchItems(p.rpc, text, { preferBoard: p.preferBoard(), kind: p.kind, exclude: p.exclude, want: PICKER_LIMIT, maxPages: PICKER_PAGES, slugOf: (id) => p.slugOf(id) ?? slugs.get(id), stale: () => search !== latest });
+    const found = await searchItems(p.rpc, text, { preferBoard: p.preferBoard(), kind: p.kind, exclude: p.exclude, want: PICKER_LIMIT, maxPages: PICKER_PAGES, slugOf: (id) => p.slugOf(id) ?? slugs.get(id), stale: () => search !== latest, signal }).catch((e) => (signal.aborted ? null : Promise.reject(e)));
+    if (!found) return [];
     for (const [id, slug] of found.slugs) slugs.set(id, slug);
     if (search === latest) setMore(found.more);
     return found.items.map((card): MenuItem => {

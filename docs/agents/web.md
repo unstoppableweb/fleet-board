@@ -3382,6 +3382,8 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   five seconds without a valid check, the connection screen replaces scoped
   views. Retries and overflow digests share that deadline. The tab gives
   each re-list or board check up to 60 seconds before it aborts the read.
+  A new overflow waits for the running check, then runs one follow-up check.
+  `ApiClient.rpc` records boards from display replies in hosted mode.
   Every hosted access-end path clears the
   page and shows the notice. For an automatic reload, the tab records its
   reload time and a pending notice in session storage. The next session

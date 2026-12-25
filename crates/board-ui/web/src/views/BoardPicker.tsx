@@ -33,13 +33,14 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
 }
 
 export async function compareBoardAccess(client: ApiClient, shown: ReadonlySet<BoardId>, signal: AbortSignal): Promise<void> {
-  const readable = new Set((await allBoards(client, signal, Infinity)).map((board) => board.id));
+  const raw = client.rawRpc ?? client.rpc;
+  const readable = new Set((await allBoards({ rpc: raw }, signal, Infinity)).map((board) => board.id));
   // A rename can move a board across the page boundary. Check omitted IDs directly.
   for (const id of shown) {
     if (signal.aborted) return;
     if (readable.has(id)) continue;
     try {
-      await client.rpc("get_board", { board: id }, signal);
+      await raw("get_board", { board: id }, signal);
     } catch (error) {
       if (errorCode(error) !== "not_found") throw error;
       if (!signal.aborted) reloadOnAccessEnd(client.rpc);
@@ -60,10 +61,7 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
       active = controller;
       try {
         const list = await allBoards(client, controller.signal);
-        if (!controller.signal.aborted) {
-          if (inbox?.observeBoard) for (const board of list) inbox.observeBoard(board.id);
-          return list;
-        }
+        if (!controller.signal.aborted) return list;
       } catch (error) {
         if (!controller.signal.aborted) throw error;
       } finally {

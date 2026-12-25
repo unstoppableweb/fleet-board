@@ -2853,6 +2853,7 @@ activity and is never reused:
   failed check and removes scoped views after five seconds without a valid
   check. A new overflow keeps the same deadline. The read can continue after
   the views close. A pending re-list or board check gets up to 60 seconds.
+  A new overflow queues one follow-up check after the running check ends.
 
 Each agent reads only its own rows: `GET /api/v1/inbox/events` (SSE,
 authenticated as that agent; subscribe-before-replay exactly like the board

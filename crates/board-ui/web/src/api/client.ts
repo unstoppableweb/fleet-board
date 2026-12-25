@@ -277,6 +277,7 @@ export class ApiClient {
    * older than what it learned since.
    */
   onUnread: ((count: number, request: number) => void) | null = null;
+  shownBoards: Set<string> | null = null;
   private sentCount = 0;
 
   constructor(token: string) {
@@ -305,7 +306,7 @@ export class ApiClient {
    * its query budget is sent again after a jittered wait
    * (`queryStopRetryDelay`); the caller sees only the last answer.
    */
-  readonly rpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
+  readonly rawRpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
     const body = JSON.stringify(meta === undefined ? { method, params } : { method, params, meta });
     const readUnread = method !== "inbox_after" && method !== "events_after";
     const once = (): Promise<ResultOf<M>> =>
@@ -320,6 +321,11 @@ export class ApiClient {
         await wait(delay, signal);
       }
     }
+  };
+  readonly rpc: Rpc = async <M extends MethodName>(...args: [M, ParamsOf<M>, AbortSignal?, RequestMeta?]): Promise<ResultOf<M>> => {
+    const result = await this.rawRpc(...args);
+    if (this.shownBoards && !args[2]?.aborted) observeReply(this.shownBoards, args[0], result);
+    return result;
   };
 
   /**
@@ -412,4 +418,18 @@ async function readJson(response: Response): Promise<unknown> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+function observeReply(shown: Set<string>, method: MethodName, result: unknown): void {
+  if (!isRecord(result)) return;
+  const add = (row: unknown, key: "id" | "board_id") => isRecord(row) && typeof row[key] === "string" && shown.add(row[key]);
+  const addAll = (rows: unknown, key: "id" | "board_id") => Array.isArray(rows) && rows.forEach((row) => add(row, key));
+  if (method === "get_board" || method === "get_board_view") add(result.board, "id");
+  else if (method === "get_item") add(result.item, "board_id");
+  else if (method === "list_boards") addAll(result.items, "id");
+  else if (method === "find_items" || method === "query_items" || method === "get_unified_column") {
+    addAll(result.items, "board_id");
+    if (Array.isArray(result.groups)) result.groups.forEach((group) => isRecord(group) && addAll(group.items, "board_id"));
+  } else if (method === "resolve_items" && Array.isArray(result.items)) {
+    result.items.forEach((row) => isRecord(row) && add(row.item, "board_id"));
+  }
 }
