@@ -441,15 +441,14 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
     {
         eprintln!("warning: {omitted} more unresolved mentions; they stay plain text");
     }
-    // A mention whose notice an hourly limit dropped: the agent is mentioned
-    // (and subscribed) but was not told.
+    // A mention whose addressed notice an hourly limit stopped.
     if let Some(notices) = value.get("mention_notices").and_then(Value::as_array) {
         for notice in notices
             .iter()
             .filter(|notice| notice["notice"] == "rate_limited")
         {
             eprintln!(
-                "warning: mention notice to @{} not sent (rate limited)",
+                "warning: @{} got only the plain notice, not a mention notice (rate limited)",
                 text(&notice["agent"], "name")
             );
         }

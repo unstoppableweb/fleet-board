@@ -3,7 +3,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use board_core::{
     AgentId, BoardId, Cursor, EventTag, InboxEvent, InboxEventBody, ItemId, Message, MessageId,
-    MessageKind, Seq, Settings, TaskId, Timestamp, Topic, inbox::clip_notification_subject,
+    MessageKind, Seq, Settings, TaskId, Timestamp, Topic,
+    inbox::{clip_notification_subject, comment_notification},
 };
 use board_store::{InboxCounts, InboxFilter, InboxPage, MessageSent, SendMessage, StoreError};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
@@ -1160,6 +1161,7 @@ pub(crate) fn notify_event(
         })
     });
     let mut without_counterpart = None;
+    let mut plain_notified = std::collections::BTreeSet::new();
     for mut notification in notifications {
         let mut quoted_board = match notification.topic {
             Topic::Duplicate if notification.reference.board != Some(board_id) => Some(board_id),
@@ -1189,6 +1191,7 @@ pub(crate) fn notify_event(
             notification = own.clone();
             quoted_board = None;
         }
+        plain_notified.insert(notification.recipient);
         admit_notification(m, notification_message(m, notification), quoted_board)?;
     }
     if let Some(item) = mention_item {
@@ -1252,6 +1255,12 @@ pub(crate) fn notify_event(
                     None,
                 )?;
                 notice_agents.push(recipient.to_string());
+            } else if notice == board_core::MentionNoticeStatus::RateLimited
+                && let Some(comment) = mention_comment
+                && !plain_notified.contains(&recipient)
+            {
+                let msg = comment_notification(recipient, (&board, &item, comment), event.seq);
+                admit_notification(m, notification_message(m, msg), None)?;
             }
             m.mention_notices
                 .push(board_core::MentionNotice { agent, notice });

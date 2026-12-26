@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use board_core::{
     AgentId, AgentRef, Board, BoardId, Event, EventBody, HandOffReason, ItemCard, ItemChange,
     ItemDetail, ItemId, Message, MessageId, MessageKind, MoveReason, NotificationItemState,
-    SubscriptionLevel, Topic, inbox::clip_notification_subject,
+    SubscriptionLevel, Topic,
+    inbox::{clip_notification_subject, comment_notification},
 };
 use board_store::StoreError;
 
@@ -639,6 +640,12 @@ fn append_mentions(
             };
             messages.push(message);
             notice_agents.push(recipient.to_string());
+        } else if status == board_core::MentionNoticeStatus::RateLimited
+            && let Some(comment) = comment
+            && !messages.iter().any(|n| n.recipient == recipient)
+        {
+            let msg = comment_notification(recipient, (board, item, comment), event.seq);
+            messages.push(notification_message(m, msg));
         }
         m.mention_notices.push(board_core::MentionNotice {
             agent,
