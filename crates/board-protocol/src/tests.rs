@@ -471,6 +471,7 @@ fn item_card() -> ItemCard {
             })
             .collect(),
         project_id: Some(project_id()),
+        milestone: None,
         parent_id: Some(parent_task_id()),
         version: 5,
         comment_count: 2,

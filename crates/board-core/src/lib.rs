@@ -22,6 +22,7 @@ pub mod item;
 pub mod label;
 pub mod limits;
 pub mod mention;
+pub mod milestone;
 pub mod page;
 pub mod rank;
 pub mod refs;
@@ -66,8 +67,8 @@ pub use field::{
     validate_field_patch, validate_fields,
 };
 pub use id::{
-    AgentId, AttachmentId, BoardId, CommentId, LabelId, MessageId, ProjectId, StatusId, StoreId,
-    TaskId, WaitId,
+    AgentId, AttachmentId, BoardId, CommentId, LabelId, MessageId, MilestoneId, ProjectId,
+    StatusId, StoreId, TaskId, WaitId,
 };
 pub use inbox::{
     DeliverySettings, DeliverySettingsPatch, InboxEvent, InboxEventBody, InboxSettings,
@@ -102,6 +103,9 @@ pub use mention::{
     MentionCandidate, MentionChange, MentionListItem, MentionNotice, MentionNoticeStatus,
     MentionOccurrence, MentionOutcome, MentionSource, NotSubscribed, NotSubscribedReason,
     ParsedMentions, UnresolvedMention, UnresolvedMentionReason, parse_mentions,
+};
+pub use milestone::{
+    MilestoneCatalog, MilestoneCounts, MilestoneName, MilestoneRef, MilestoneRow, ProjectMilestone,
 };
 pub use page::{Page, PageRequest, PageToken};
 pub use rank::Rank;

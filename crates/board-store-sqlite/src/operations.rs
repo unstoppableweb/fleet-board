@@ -10345,6 +10345,7 @@ fn create_item(
         pull_requests: new.pull_requests,
         fields: new.fields,
         project_id: new.project,
+        milestone: None,
         parent_id: new.parent,
         version: 1,
         comment_count: 0,

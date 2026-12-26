@@ -16339,7 +16339,26 @@ fn runbook_50_to_49() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 50 → 49: remove the board appearance format marker.")
 }
 
+fn step_down_51_to_50(path: &std::path::Path) -> TestResult {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         DROP TRIGGER items_milestone_guard_insert;
+         DROP TRIGGER items_milestone_guard_update;
+         DROP TRIGGER project_milestones_project_insert;
+         DROP TRIGGER project_milestones_project_update;
+         DROP INDEX items_milestone;
+         DROP INDEX items_project_milestone_status;
+         ALTER TABLE items DROP COLUMN milestone_id;
+         DROP TABLE project_milestones;
+         PRAGMA user_version = 50;
+         COMMIT;",
+    )?;
+    Ok(())
+}
+
 fn downgrade_to_event_actor(path: &std::path::Path) -> TestResult {
+    step_down_51_to_50(path)?;
     run_in_sqlite3_shell(path, &runbook_50_to_49()?)?;
     run_in_sqlite3_shell(path, &runbook_49_to_48()?)
 }
@@ -16367,6 +16386,7 @@ async fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
     let store_id = store.store_id();
     store.close().await?;
 
+    step_down_51_to_50(&path)?;
     let step = runbook_50_to_49()?;
     run_in_sqlite3_shell(&path, &step)?;
     refused_44_to_43(&path, &step, "this step needs user_version 50", 49)?;
@@ -16386,6 +16406,7 @@ async fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
         1
     );
     reopened.close().await?;
+    step_down_51_to_50(&path)?;
 
     for (table, column, path_in_json, value, row) in [
         ("boards", "data", "$.icon", r#""folder""#, "1=1"),
@@ -16494,6 +16515,7 @@ async fn event_scope_index_matches_each_event_and_upgrade_rebuilds_it() -> TestR
     assert!(events.iter().any(|event| event.board_scope().len() > 2));
     assert_eq!(scope_rows(&path)?, expected);
 
+    step_down_51_to_50(&path)?;
     run_in_sqlite3_shell(&path, &runbook_50_to_49()?)?;
     let step = runbook_49_to_48()?;
     run_in_sqlite3_shell(&path, &step)?;
@@ -24284,5 +24306,156 @@ async fn hosted_replay_refuses_rows_without_scope() -> TestResult {
         );
     }
     store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_milestones_v50_upgrade_and_constraints() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("milestones-upgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let ctx = |now: i64| WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(&ctx(1), board_input("milestones")?)
+        .await?
+        .value
+        .board
+        .id;
+    let mut p1_in = task_input(board, "Project Alpha")?;
+    p1_in.kind = ItemKind::Project;
+    let p1 = store.create_item(&ctx(2), p1_in, None).await?.value.item;
+    let mut p2_in = task_input(board, "Project Beta")?;
+    p2_in.kind = ItemKind::Project;
+    let p2 = store.create_item(&ctx(3), p2_in, None).await?.value.item;
+    let p1_id = match p1.id {
+        ItemId::Project(id) => id,
+        ItemId::Task(_) => return Err("expected project".into()),
+    };
+    let mut t1_in = task_input(board, "Alpha task")?;
+    t1_in.project = Some(p1_id);
+    t1_in.fields.insert(
+        board_core::FieldKey::parse("milestone")?,
+        board_core::FieldValue::parse("MVP")?,
+    );
+    let t1 = store.create_item(&ctx(4), t1_in, None).await?.value.item;
+    let t2 = store
+        .create_item(&ctx(5), task_input(board, "Loose task")?, None)
+        .await?
+        .value
+        .item;
+    let store_id = store.store_id();
+    let head = store.head().await?;
+    store.close().await?;
+
+    step_down_51_to_50(&path)?;
+    let pre_count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(pre_count.schema_version, 50);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), store_id);
+    assert_eq!(upgraded.head().await?, head);
+    let loaded = upgraded.get_item(t1.id).await?.value.card;
+    assert_eq!(loaded, t1);
+    assert!(loaded.milestone.is_none());
+    assert_eq!(
+        loaded
+            .fields
+            .get(&board_core::FieldKey::parse("milestone")?)
+            .map(board_core::FieldValue::as_str),
+        Some("MVP")
+    );
+    assert_eq!(upgraded.get_item(t2.id).await?.value.card, t2);
+    upgraded.close().await?;
+    assert!(dir.path().join("milestones-upgrade.db.pre-51.bak").exists());
+    let post_count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(post_count.schema_version, SCHEMA_VERSION);
+
+    let conn = Connection::open(&path)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    let m1 = board_core::MilestoneId::new().to_string();
+    let m2 = board_core::MilestoneId::new().to_string();
+    assert!(
+        conn.execute(
+            "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'Bad','bad',0)",
+            params![&m1, t1.id.to_string()],
+        )
+        .is_err()
+    );
+    conn.execute(
+        "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'MVP','mvp',0)",
+        params![&m1, p1.id.to_string()],
+    )?;
+    conn.execute(
+        "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'MVP','mvp',0)",
+        params![&m2, p2.id.to_string()],
+    )?;
+    assert!(
+        conn.execute(
+            "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'mvp','mvp',1)",
+            params![board_core::MilestoneId::new().to_string(), p1.id.to_string()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'Two','two',0)",
+            params![board_core::MilestoneId::new().to_string(), p1.id.to_string()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE project_milestones SET project_id=?1 WHERE id=?2",
+            params![p2.id.to_string(), &m1],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE items SET milestone_id=?1 WHERE id=?2",
+            params![&m1, p1.id.to_string()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE items SET milestone_id=?1 WHERE id=?2",
+            params![&m1, t2.id.to_string()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE items SET milestone_id=?1 WHERE id=?2",
+            params![&m2, t1.id.to_string()],
+        )
+        .is_err()
+    );
+    conn.execute(
+        "UPDATE items SET milestone_id=?1 WHERE id=?2",
+        params![&m1, t1.id.to_string()],
+    )?;
+    assert!(
+        conn.execute("DELETE FROM project_milestones WHERE id=?1", [&m1])
+            .is_err()
+    );
+    conn.execute(
+        "UPDATE items SET milestone_id=NULL WHERE id=?1",
+        [t1.id.to_string()],
+    )?;
+    conn.execute("DELETE FROM project_milestones WHERE id=?1", [&m1])?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
+    drop(conn);
+    assert!(matches!(
+        SqliteStore::open(&path),
+        Err(StoreError::Unavailable(_))
+    ));
     Ok(())
 }

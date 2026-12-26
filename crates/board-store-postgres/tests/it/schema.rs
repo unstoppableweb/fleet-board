@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// The SQLite tables this workspace ports, plus the hosted blob state.
-const PORTED: [&str; 48] = [
+const PORTED: [&str; 49] = [
     "agents",
     "attachments",
     "blob_erasure_sources",
@@ -67,6 +67,7 @@ const PORTED: [&str; 48] = [
     "mentions",
     "messages",
     "meta",
+    "project_milestones",
     "settings",
     "statuses",
     "task_deps",
@@ -1532,11 +1533,33 @@ fn a_version_eleven_workspace_upgrades_and_title_fold_exists() -> TestResult {
     Ok(())
 }
 
+fn step_down_14_to_13(migrator: &mut Client, schema: &str) -> Result<(), String> {
+    migrator
+        .batch_execute(&format!(
+            "BEGIN;
+             SELECT {schema}.acquire_workspace_write_lock();
+             DROP TRIGGER items_milestone_guard_insert ON {schema}.items;
+             DROP TRIGGER items_milestone_guard_update ON {schema}.items;
+             DROP TRIGGER project_milestones_project_insert ON {schema}.project_milestones;
+             DROP TRIGGER project_milestones_project_update ON {schema}.project_milestones;
+             DROP FUNCTION {schema}.guard_milestone();
+             DROP INDEX {schema}.items_milestone;
+             DROP INDEX {schema}.items_project_milestone_status;
+             ALTER TABLE {schema}.items DROP COLUMN milestone_id;
+             DROP TABLE {schema}.project_milestones;
+             UPDATE {schema}.meta SET value = '13' WHERE key = 'postgres_schema';
+             UPDATE {schema}.meta SET value = '50' WHERE key = 'sqlite_schema';
+             COMMIT;"
+        ))
+        .map_err(safe("step down workspace from 14 to 13"))
+}
+
 #[test]
 fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
+    step_down_14_to_13(&mut migrator, schema)?;
     seed_slug_owner(&mut migrator, schema)?;
     let step = include_str!("../../../../docs/postgres.md")
         .split_once("### Downgrade from version 13 to version 12")
@@ -1622,11 +1645,13 @@ fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
     migrator
         .batch_execute("ROLLBACK")
         .map_err(safe("roll back wrong-version downgrade"))?;
-    for expected in [12, 13] {
+    for expected in [12, 14] {
         let outcome = migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert_eq!(outcome.from_version, expected);
     }
-    assert_eq!(markers(&mut migrator)?, before);
+    let after = markers(&mut migrator)?;
+    assert_eq!(&after[..2], &["14", "51"]);
+    assert_eq!(after[2], before[2]);
     let data: String = migrator
         .query_one(&format!("SELECT data FROM {schema}.boards"), &[])
         .map_err(safe("read preserved board"))?
@@ -1807,6 +1832,7 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
             pull_requests: Vec::new(),
             fields: std::collections::BTreeMap::new(),
             project_id: None,
+            milestone: None,
             parent_id: None,
             version: 1,
             comment_count: 0,
@@ -5851,6 +5877,141 @@ fn message_received_index_rejects_raw_nul_channels() -> TestResult {
     assert!(
         stored == item,
         "the indexed item differs from the message reference"
+    );
+    Ok(())
+}
+
+#[test]
+fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    step_down_14_to_13(&mut migrator, schema)?;
+    seed_slug_owner(&mut migrator, schema)?;
+    let board: String = migrator
+        .query_one(&format!("SELECT id FROM {schema}.boards LIMIT 1"), &[])
+        .map_err(safe("read board"))?
+        .try_get(0)
+        .map_err(safe("extract board"))?;
+    let agent: String = migrator
+        .query_one(&format!("SELECT id FROM {schema}.agents LIMIT 1"), &[])
+        .map_err(safe("read agent"))?
+        .try_get(0)
+        .map_err(safe("extract agent"))?;
+    let p_status = board_core::StatusId::new().to_string();
+    let t_status = board_core::StatusId::new().to_string();
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.statuses(id,board_id,kind,name,category,position,data)
+                 VALUES ($1,$3,'project','Active','active',0,'{{}}'),
+                        ($2,$3,'task','Todo','queued',0,'{{}}')"
+            ),
+            &[&p_status, &t_status, &board],
+        )
+        .map_err(safe("seed statuses"))?;
+    let p1 = board_core::ProjectId::new().to_string();
+    let p2 = board_core::ProjectId::new().to_string();
+    let t1 = board_core::TaskId::new().to_string();
+    let t2 = board_core::TaskId::new().to_string();
+    for (id, kind, st, num, proj) in [
+        (&p1, "project", &p_status, 1_i64, None::<&str>),
+        (&p2, "project", &p_status, 2, None),
+        (&t1, "task", &t_status, 3, Some(p1.as_str())),
+        (&t2, "task", &t_status, 4, None),
+    ] {
+        migrator
+            .execute(
+                &format!(
+                    "INSERT INTO {schema}.items(id,board_id,kind,status_id,number,title,description,priority,rank,project_id,version,comment_count,created_by,created_by_name,created_at,updated_at,status_changed_at,card,data,title_fold)
+                     VALUES($1,$2,$3,$4,$5,'T','',0,'a0',$6,1,0,$7,'A',1,1,1,'{{}}','{{}}','t')"
+                ),
+                &[id, &board, &kind, st, &num, &proj, &agent],
+            )
+            .map_err(safe("seed item"))?;
+    }
+    let store_id_before: String = migrator
+        .query_one(
+            &format!("SELECT value FROM {schema}.meta WHERE key='store_id'"),
+            &[],
+        )
+        .map_err(safe("read store_id before upgrade"))?
+        .try_get(0)
+        .map_err(safe("extract store_id before upgrade"))?;
+
+    let outcome = migrate(&workspace.migrator_config(), NoTls, schema)?;
+    assert_eq!(outcome.from_version, 13);
+    assert_eq!(outcome.store_id.to_string(), store_id_before);
+    workspace.grant_runtime_access()?;
+    let runtime_store_id = open_runtime(&mut workspace.runtime()?, schema, None)?;
+    assert_eq!(runtime_store_id.to_string(), store_id_before);
+    let meta_rows = meta(&mut migrator, schema)?;
+    assert_eq!(meta_rows["postgres_schema"], "14");
+    assert_eq!(meta_rows["sqlite_schema"], "51");
+
+    let m1 = board_core::MilestoneId::new().to_string();
+    let m2 = board_core::MilestoneId::new().to_string();
+    let insert_ms = format!(
+        "INSERT INTO {schema}.project_milestones(id,project_id,name,name_fold,position) \
+         VALUES($1,$2,$3,$4,$5)"
+    );
+    let set_ms = format!("UPDATE {schema}.items SET milestone_id=$1 WHERE id=$2");
+    assert!(
+        migrator
+            .execute(&insert_ms, &[&m1, &t1, &"Bad", &"bad", &0_i64])
+            .is_err()
+    );
+    migrator
+        .execute(&insert_ms, &[&m1, &p1, &"MVP", &"mvp", &0_i64])
+        .map_err(safe("insert m1"))?;
+    migrator
+        .execute(&insert_ms, &[&m2, &p2, &"MVP", &"mvp", &0_i64])
+        .map_err(safe("insert m2"))?;
+    assert!(
+        migrator
+            .execute(
+                &insert_ms,
+                &[
+                    &board_core::MilestoneId::new().to_string(),
+                    &p1,
+                    &"mvp",
+                    &"mvp",
+                    &1_i64,
+                ],
+            )
+            .is_err()
+    );
+    assert!(
+        migrator
+            .execute(
+                &format!("UPDATE {schema}.project_milestones SET project_id=$1 WHERE id=$2"),
+                &[&p2, &m1],
+            )
+            .is_err()
+    );
+    assert!(migrator.execute(&set_ms, &[&m1, &p1]).is_err());
+    assert!(migrator.execute(&set_ms, &[&m1, &t2]).is_err());
+    assert!(migrator.execute(&set_ms, &[&m2, &t1]).is_err());
+    migrator
+        .execute(&set_ms, &[&m1, &t1])
+        .map_err(safe("assign m1"))?;
+    let del_ms = format!("DELETE FROM {schema}.project_milestones WHERE id=$1");
+    assert!(migrator.execute(&del_ms, &[&m1]).is_err());
+    migrator
+        .execute(
+            &format!("UPDATE {schema}.items SET milestone_id=NULL WHERE id=$1"),
+            &[&t1],
+        )
+        .map_err(safe("clear m1"))?;
+    migrator
+        .execute(&del_ms, &[&m1])
+        .map_err(safe("delete m1"))?;
+    migrator
+        .batch_execute(&format!("DROP INDEX {schema}.items_milestone"))
+        .map_err(safe("drop items_milestone"))?;
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, schema, None),
+        Err(RuntimeOpenError::SchemaCorrupt)
     );
     Ok(())
 }
