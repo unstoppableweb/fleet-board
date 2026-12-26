@@ -15,7 +15,8 @@ export function TaskReference(p: {
 }): JSX.Element {
   const name = () => redactText([p.reference, p.title, p.status].filter(Boolean).join(" · "));
   return (
-    <Tooltip label={name()} testid="task-reference-preview" dismissFromPage>
+    <Tooltip label={name()} testid="task-reference-preview" dismissFromPage={({ target }, anchor) =>
+      target !== anchor && target instanceof Element && !!target.closest("[data-ui-layer], [role=dialog], [role=alertdialog], [data-draft], [aria-expanded=true], input, textarea, select, [contenteditable]")}>
       <a class="task-reference" href={p.href} data-testid={p.testid} aria-label={name()}>
         <StatusGlyph category={p.category ?? "unknown"} />
         <Show when={p.board}><BoardsIcon /></Show>

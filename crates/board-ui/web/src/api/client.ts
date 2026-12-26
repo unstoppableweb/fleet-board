@@ -343,7 +343,7 @@ export class ApiClient {
 
   readonly waitingItems = (waiting_on: string, limit: number, signal: AbortSignal) => this.#rawRpc("find_items", { waiting_on, limit }, signal);
   readonly waitingBoardDetails = (board: string, signal: AbortSignal) =>
-    this.#rawRpc("get_board", { board }, signal).then(({ board: { slug, name } }) => ({ slug, name }));
+    this.#rawRpc("get_board", { board }, signal).then((reply) => reply.board);
 
   /**
    * Uploads one file (`PUT /api/v1/attachments`, the raw bytes as the body)

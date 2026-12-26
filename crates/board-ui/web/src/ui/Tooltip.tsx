@@ -15,7 +15,7 @@ import { HiddenDialog, useLayer } from "./layers";
 import { keyLabel, shortcutKey } from "./shortcuts";
 import "./tooltip.css";
 
-export function Tooltip(props: { label: string; shortcut?: string; testid?: string; dismissFromPage?: boolean; children: JSX.Element }): JSX.Element {
+export function Tooltip(props: { label: string; shortcut?: string; testid?: string; dismissFromPage?: (event: KeyboardEvent, anchor: HTMLElement | undefined) => boolean; children: JSX.Element }): JSX.Element {
   const id = uid("tooltip");
   const descId = `${id}-description`;
   // A child of the layer the control sits in: the pointer can rest on the tooltip, and a
@@ -56,8 +56,7 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
   const onKey = (e: KeyboardEvent): void => {
     if (e.key !== "Escape" || !shown()) return;
     // An unrelated editor or overlay owns its own key.
-    if (e.target === target || !(e.target instanceof Element &&
-      e.target.closest("[data-ui-layer], [role=dialog], [role=alertdialog], [data-draft], [aria-expanded=true], input, textarea, select, [contenteditable]"))) e.stopPropagation();
+    if (!props.dismissFromPage?.(e, target)) e.stopPropagation();
     hide();
   };
   createEffect(() => {

@@ -452,7 +452,7 @@ describe("ApiClient board observation", () => {
     void api.rawRpc;
     const { signal } = new AbortController();
     expect(await api.compareBoardsPage(undefined, signal)).toEqual({ items: ["brd_bg"] });
-    expect(await api.waitingBoardDetails("brd_wait", signal)).toEqual({ slug: "wait", name: "Waiting work" });
+    expect(await api.waitingBoardDetails("brd_wait", signal)).toEqual({ id: "brd_wait", slug: "wait", name: "Waiting work" });
     const feed = new WaitingFeed(api.rpc, "agt_me", () => {}, api);
     await feed.load();
     await Promise.resolve();
