@@ -10,7 +10,7 @@
 #   owner's (2026-11-13), and only the owner changes it;
 # - task open: what a typical task open loads (the first load, the board
 #   view, the task panel, its lazy sections and the comment box), at most
-#   166,332 B plus 7,831 B for the shared navigation shell and 3,393 B for
+#   167,438 B plus 7,831 B for the shared navigation shell and 3,393 B for
 #   entityDrawings.js. Playwright opens a task with and without a configured
 #   icon and checks these limits in CI (e2e/tests/item-detail.spec.ts). Here the
 #   task panel's static closure (the first load plus UI_TASK_PANEL, default

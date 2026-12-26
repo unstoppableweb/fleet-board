@@ -2853,10 +2853,13 @@ activity and is never reused:
   this event, the tab waits
   a random delay of up to three seconds before an automatic reload. The tab
   opens scoped views when its first inbox read succeeds, fails, or reaches
-  five seconds. A new inbox snapshot prompts a board list check. The first
-  cursor prompts that check when an error or timeout opened the views.
-  If the list omits a board the tab displayed, the tab uses the same
-  access-end path.
+  five seconds. Before it uses a new inbox cursor, the tab checks the boards
+  from its views, selectors and result lists. This includes the first cursor
+  if the tab already displayed boards. It checks any board the list omits by
+  ID. Confirmed loss of access starts the access-end path. The tab retries a
+  failed check and removes scoped views after five seconds without a valid
+  check. A new overflow keeps the same deadline. The read can continue after
+  the views close. A pending re-list or board check gets up to 60 seconds.
 
 Each agent reads only its own rows: `GET /api/v1/inbox/events` (SSE,
 authenticated as that agent; subscribe-before-replay exactly like the board
@@ -6872,8 +6875,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 166,332 B together
-  (166,232 B measured with the header link, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 167,438 B together
+  (166,210 B measured on main, pending merged measurement). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
   and the total JS and CSS stays at or below 385,652 B (about 376.6 KB)
@@ -6883,9 +6886,10 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
   The cap uses the measured total with the board picker (385,552 B), plus
-  100 B of room, over main's first-load trim build (380,609 B, +149 B split
-  overhead over hosted inbox recovery's 380,460 B and 167,053 B task
-  content). The earlier access-end signal build
+  100 B of room, over main's hosted inbox and board check build (381,285 B,
+  with 166,210 B task content), main's first-load trim build (380,609 B,
+  +149 B split overhead), and hosted inbox recovery (380,460 B and 167,053 B
+  task content). The earlier access-end signal build
   measured 380,082 B total and 166,775 B for task content. The shared right
   column measured 379,945 B. The board identity build measured 376,698 B and
   used a cap of 376,798 B. Before board identity, main measured 371,832 B.

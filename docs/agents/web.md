@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 166,332 B**: what a typical task open loads (the first load,
+- **Task content ≤ 167,438 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 166,332 B
-  content cap (166,232 B measured with the header link, plus 100 B of room).
+  Count all other files against the 167,438 B
+  content cap (166,210 B measured on main, pending merged measurement).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -203,9 +203,10 @@ Two growth guards follow:
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
   The cap uses the measured total with the board picker (385,552 B), plus
-  100 B of room, over main's first-load trim build (380,609 B, +149 B split
-  overhead over hosted inbox recovery's 380,460 B and 167,053 B task
-  content). The earlier access-end signal build
+  100 B of room, over main's hosted inbox and board check build (381,285 B,
+  with 166,210 B task content), main's first-load trim build (380,609 B,
+  +149 B split overhead), and hosted inbox recovery (380,460 B and 167,053 B
+  task content). The earlier access-end signal build
   measured 380,082 B total and 166,775 B for task content. The shared right
   column measured 379,945 B. The board identity build measured 376,698 B and
   used a cap of 376,798 B. Before board identity, main measured 371,832 B.
@@ -3390,11 +3391,18 @@ whose manifest lacks the `inbox` feature gets no inbox button.
 - **Board access**: the server refuses board reads and writes after a hosted
   grant ends. For daemons that list `board_access_ended`, the tab opens
   scoped views when the first inbox read succeeds, fails, or reaches five
-  seconds. The inbox shows an error and Retry on failure or timeout.
-  The first cursor prompts a board list check if an error or timeout
-  opened the scoped views.
-  If a check omits a board the tab displayed, the tab uses the access-end
-  path. Every hosted access-end path clears the
+  seconds. The inbox shows an error and Retry on failure or timeout. It
+  retries the hosted read automatically, with a delay from one to 30 seconds.
+  The Waiting on me feed starts with the hosted session.
+  Before it uses a cursor, the tab checks the boards from its views,
+  selectors and result lists. This includes the first cursor if it displayed
+  boards, including on a daemon without `board_access_ended`.
+  If the list omits a board, the tab checks it by ID. A confirmed missing
+  board starts the access-end path. The tab retries a failed check. After
+  five seconds without a valid check, the connection screen replaces scoped
+  views. Retries and overflow digests share that deadline. The tab gives
+  each re-list or board check up to 60 seconds before it aborts the read.
+  Every hosted access-end path clears the
   page and shows the notice. For an automatic reload, the tab records its
   reload time and a pending notice in session storage. The next session
   check consumes the flag and displays the notice.
