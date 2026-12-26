@@ -1239,7 +1239,6 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     assert_eq!(clear_replayed.value.project_id, Some(p1));
     assert!(clear_replayed.value.milestone.is_none());
 
-    // Hosted no-op mutations project the current milestone on return and replay.
     let noop_item_target = Target::Item(ItemRef::Id(ItemId::Task(t_clear_replay)), None);
     let clear_wait_key = WriteCtx {
         idempotency: Some(Idempotency {
@@ -1261,6 +1260,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         ),
     )
     .await?;
+    assert!(noop_clear_wait.value.status_category.is_none());
     assert_eq!(
         noop_clear_wait
             .value
@@ -1337,6 +1337,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         ),
     )
     .await?;
+    assert!(noop_sub.value.status_category.is_none());
     assert_eq!(
         noop_sub
             .value
@@ -1374,6 +1375,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         ),
     )
     .await?;
+    assert!(noop_reactivate.value.status_category.is_none());
     assert_eq!(
         noop_reactivate
             .value
@@ -1616,7 +1618,14 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     .await?;
     assert!(clear_wait_after_proj.replayed);
     assert!(clear_wait_after_proj.value.project_id.is_none());
-    assert!(clear_wait_after_proj.value.milestone.is_none());
+    assert_eq!(
+        clear_wait_after_proj
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "(deleted milestone)"))
+    );
     store.set_admin_grants_only(false);
     Ok(())
 }

@@ -490,12 +490,14 @@ impl<'a> HostedGate<'a> {
             .map_err(|error| queries::hosted_target_error(error, "item"))?;
         self.item(&ItemRef::Id(card.id))?;
         let live = queries::item_detail(self.conn, card.id, Some(self.member))?.card;
-        card.project_id = match card.project_id {
-            Some(project) if !self.visible(project.into())? => None,
-            project => project,
+        let saved_project = card.project_id;
+        let project_visible = match saved_project {
+            Some(project) => self.visible(project.into())?,
+            None => false,
         };
-        card.milestone = match (card.project_id, card.milestone.take()) {
-            (Some(project), Some(mut saved)) => {
+        card.project_id = if project_visible { saved_project } else { None };
+        card.milestone = match (saved_project, card.milestone.take()) {
+            (Some(project), Some(mut saved)) if project_visible => {
                 let name: Option<String> = self
                     .conn
                     .query_row(
@@ -508,6 +510,9 @@ impl<'a> HostedGate<'a> {
                 if let Some(name) = name {
                     saved.name = board_core::MilestoneName::parse(&name).map_err(db::invalid)?;
                 }
+                Some(saved)
+            }
+            (Some(project), Some(saved)) if !self.exists("items", &project.to_string())? => {
                 Some(saved)
             }
             _ => None,

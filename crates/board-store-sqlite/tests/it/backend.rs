@@ -25197,3 +25197,143 @@ async fn sqlite_milestone_detach_spans_multiple_batches_in_id_order() -> TestRes
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_noop_replies_without_milestone_match_stored_card() -> TestResult {
+    use board_store::write_scope::{Target, run};
+
+    let dir = tempfile::TempDir::new()?;
+    let path = dir.path().join("ms-noop-parity.sqlite");
+    let store = SqliteStore::open(&path)?;
+    let agent = named_actor(&store, "ms-noop", 93).await?;
+    let aid = agent.id().ok_or("agent id")?;
+    let ctx = WriteCtx {
+        actor: agent,
+        now: Timestamp(100),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(&ctx, board_input("ms-noop")?)
+        .await?
+        .value
+        .board
+        .id;
+    let mut pin = task_input(board, "NoopProj")?;
+    pin.kind = ItemKind::Project;
+    let project = match store.create_item(&ctx, pin, None).await?.value.item.id {
+        board_core::ItemId::Project(id) => id,
+        board_core::ItemId::Task(_) => return Err("expected project".into()),
+    };
+    let mut tin = task_input(board, "NoopTask")?;
+    tin.project = Some(project);
+    let task_id = store.create_item(&ctx, tin, None).await?.value.item.id;
+
+    let read_stored = |conn: &Connection| -> TestResult<String> {
+        let raw: String = conn.query_row(
+            "SELECT card FROM items WHERE id=?1",
+            [task_id.to_string()],
+            |r| r.get(0),
+        )?;
+        let expected: board_core::ItemCard = serde_json::from_str(&raw)?;
+        Ok(serde_json::to_string(&expected)?)
+    };
+    let conn = Connection::open(&path)?;
+    let target = Target::Item(board_core::ItemRef::Id(task_id), None);
+
+    let clear_local = store
+        .clear_waiting(&ctx, task_id, None, Precondition::default())
+        .await?
+        .value;
+    assert_eq!(serde_json::to_string(&clear_local)?, read_stored(&conn)?);
+    store.set_admin_grants_only(true);
+    let clear_hosted = run(
+        aid,
+        "clear_waiting",
+        target.clone(),
+        store.clear_waiting(&ctx, task_id, None, Precondition::default()),
+    )
+    .await?
+    .value;
+    assert_eq!(serde_json::to_string(&clear_hosted)?, read_stored(&conn)?);
+    store.set_admin_grants_only(false);
+
+    store
+        .add_subscribers(
+            &ctx,
+            task_id,
+            vec![aid],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    let sub_local = store
+        .set_subscription_level(
+            &ctx,
+            task_id,
+            aid,
+            board_core::SubscriptionLevel::All,
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    assert_eq!(serde_json::to_string(&sub_local)?, read_stored(&conn)?);
+    store.set_admin_grants_only(true);
+    let sub_hosted = run(
+        aid,
+        "set_subscription_level",
+        target.clone(),
+        store.set_subscription_level(
+            &ctx,
+            task_id,
+            aid,
+            board_core::SubscriptionLevel::All,
+            Precondition::default(),
+        ),
+    )
+    .await?
+    .value;
+    assert_eq!(serde_json::to_string(&sub_hosted)?, read_stored(&conn)?);
+    store.set_admin_grants_only(false);
+
+    store
+        .ask(
+            &ctx,
+            task_id,
+            board_core::input::SetWaiting {
+                agent: aid,
+                question: board_core::WaitingQuestion::parse("ready?")?,
+                questions: None,
+            },
+            false,
+            Precondition::default(),
+        )
+        .await?;
+    let reactivate_local = store
+        .reactivate_wait(&ctx, task_id, None, Precondition::default())
+        .await?
+        .value;
+    assert_eq!(
+        serde_json::to_string(&reactivate_local)?,
+        read_stored(&conn)?
+    );
+    store.set_admin_grants_only(true);
+    let reactivate_hosted = run(
+        aid,
+        "reactivate_wait",
+        target,
+        store.reactivate_wait(&ctx, task_id, None, Precondition::default()),
+    )
+    .await?
+    .value;
+    assert_eq!(
+        serde_json::to_string(&reactivate_hosted)?,
+        read_stored(&conn)?
+    );
+    store.set_admin_grants_only(false);
+
+    drop(conn);
+    store.close().await?;
+    Ok(())
+}
