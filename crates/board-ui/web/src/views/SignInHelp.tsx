@@ -1,10 +1,18 @@
 // How to sign in, shown by the header's "Not signed in" chip (`SignedIn.tsx`).
-// Loaded lazily (`lazy.tsx`): a signed-in tab never needs it.
+// Loaded for sign-in help and link previews.
 import { createSignal, type JSX } from "solid-js";
+import { PROTOCOL } from "../api/client";
+import type { Welcome } from "../api/types";
 import { writeClipboard } from "../egress";
 
 export const SIGN_IN_COMMAND = "board web --as <your human agent>";
 
+export async function previewAgent(token: string) {
+  const response = await fetch("/api/v1/hello", {
+    headers: { Authorization: `Bearer ${token}`, "Board-Protocol": PROTOCOL, "Board-Client": "web" }, cache: "no-store", credentials: "omit" });
+  const agent = response.ok ? (await response.json() as Welcome | null)?.agent : undefined;
+  return agent?.kind === "human" ? agent : false;
+}
 export default function SignInHelp(): JSX.Element {
   const [copied, setCopied] = createSignal<string | null>(null);
   const copy = (): void => {

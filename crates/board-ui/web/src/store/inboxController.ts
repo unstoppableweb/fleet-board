@@ -55,6 +55,7 @@ export class InboxController {
   private pageError = false;
   private loading = false;
   private reloadQueued = false;
+  private overflowRuns = 0;
   private reloadFailures = 0;
   private reloadTimer: unknown = null;
   private accessTimer: unknown = null;
@@ -125,8 +126,9 @@ export class InboxController {
    * the view to stream from the list's cursor. Also the reset path: a
    * stream `reset`, a 410 or an event from another store.
    */
-  async load(): Promise<void> {
-    if (this.disposed) return;
+  async load(retry = false): Promise<void> {
+    if (this.disposed || this.boardCheckStopped !== retry) return;
+    if (retry) this.overflowRuns = 0;
     const compare = this.options.compareBoards;
     if (compare && this.loading) {
       this.reloadQueued = true; if (this.store.cursor) this.startAccessCheck();
@@ -159,6 +161,7 @@ export class InboxController {
         await this.withDeadline(request, compare, CHECK_LIMIT_MS);
       }
       if (epoch !== this.epoch) return;
+      if (this.finishOverflowRun()) return;
       if (this.reloadQueued) {
         this.loading = false; this.reloadFailures = 0; return this.load();
       }
@@ -178,8 +181,9 @@ export class InboxController {
     } catch (error) {
       if (epoch !== this.epoch || this.disposed) return;
       this.loading = false;
-      this.reloadQueued = false;
       if (errorCode(error) === "unauthorized") throw error;
+      if (this.finishOverflowRun()) return;
+      this.reloadQueued = false;
       if (request && !this.store.cursor) {
         this.options.onGateChange?.(true);
         this.pageError = true;
@@ -192,6 +196,17 @@ export class InboxController {
         void this.load().catch(() => undefined);
       }, delay);
     }
+  }
+
+  get boardCheckStopped(): boolean { return this.overflowRuns === 3; }
+
+  private finishOverflowRun(): boolean {
+    this.overflowRuns = this.reloadQueued ? this.overflowRuns + 1 : 0;
+    if (!this.boardCheckStopped) return false;
+    this.loading = false;
+    this.options.onGateChange?.(false);
+    this.store.changed();
+    return true;
   }
 
   private startAccessCheck(): void {
