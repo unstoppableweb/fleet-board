@@ -24788,7 +24788,7 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
     let aid = agent.id().ok_or("agent id")?;
     let ctx = WriteCtx {
         actor: agent,
-        at: Timestamp(100),
+        now: Timestamp(100),
         idempotency: None,
         surface: None,
         client_session: None,
