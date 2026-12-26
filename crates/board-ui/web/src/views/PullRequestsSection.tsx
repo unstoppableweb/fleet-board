@@ -72,7 +72,7 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
         Pull requests <span class="muted" classList={{ "sr-only": refs().length <= GUTTER_LIST_CAP }} data-testid="pr-count">{refs().length}</span>
       </SectionHeading>
       <Show when={refs().length > 0}>
-        <ul ref={rows.bind} class="column-list" data-testid="item-prs">
+        <ul class="column-list" data-testid="item-prs">
           <For each={rows.shown()}>
             {(ref) => (
               <ColumnRow class="pr-entry" testid="pr-entry" data={{ pr: redactText(ref) }}

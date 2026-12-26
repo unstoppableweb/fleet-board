@@ -1541,13 +1541,11 @@ export class ItemController {
     if (!this.disposed && !this.unavailable && !this.reloadPending) {
       const epoch = this.epoch;
       this.related.set(id, { version: -2, seq: -1, epoch });
-      const missing = () => { if (epoch === this.epoch) this.putRelated(id, null, -1, -1); };
+      const missing = () => epoch === this.epoch && this.putRelated(id, null, -1, -1);
       void this.call("get_item", { item: id }).then(
-        ({ item, cursor }) => {
-          if (epoch !== this.epoch) return;
-          if (this.sameStore(cursor)) this.putRelated(id, item, item.version, cursorSeq(cursor));
-          else missing();
-        },
+        ({ item, cursor }) => this.sameStore(cursor)
+          ? epoch === this.epoch && this.putRelated(id, item, item.version, cursorSeq(cursor))
+          : missing(),
         missing,
       );
     }

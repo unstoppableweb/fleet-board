@@ -48,6 +48,17 @@ export function layerContains(selector: string, element: Element): boolean {
 export const FIELDS = "a[href],button:enabled,input:enabled,select:enabled,textarea:enabled";
 export const FOCUSABLE = `${FIELDS},[tabindex]:not([tabindex='-1'])`;
 
+/** Recover the same control position after a live list update removes the focused row. */
+export function keepListFocus(list: Element, before: number, after: number, fallback: HTMLElement | null): void {
+  const controls = list.children[before]?.querySelectorAll(FOCUSABLE);
+  const at = controls ? Array.from(controls).indexOf(document.activeElement!) : -1;
+  queueMicrotask(() => {
+    if (document.activeElement !== document.body) return;
+    const row = list.children[after] ?? list.lastElementChild;
+    (row?.querySelectorAll<HTMLElement>(FOCUSABLE)[Math.max(0, at)] ?? fallback)?.focus({ preventScroll: true });
+  });
+}
+
 /** Keep focus in the same view if a state change removes or disables its control. */
 export function keepFocusOnChange(state: () => unknown, contains: (element: Element) => boolean, fallback: () => HTMLElement | undefined): void {
   createComputed(on(state, () => {

@@ -107,6 +107,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .column-row:not(:hover, :focus-within) .row-action,
+  .item-section:not(:hover, :focus-within) .subscriber-controls > .prop-row:not([data-unset]),
   .page-gutter .item-section:not(:hover, :focus-within) .section-head .ui-icon-button {
     opacity: 0;
   }
@@ -119,6 +120,7 @@
   }
 
   .column-row .row-action,
+  .subscriber-controls > .prop-row:not([data-unset]),
   .page-gutter .section-head .ui-icon-button {
     min-width: 44px;
     min-height: 44px;

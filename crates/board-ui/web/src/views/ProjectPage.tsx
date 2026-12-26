@@ -230,7 +230,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const progressTasks = createMemo((): ProgressTask[] => tasks().map((card) => ({ category: category(card), created_at: card.created_at, completed_at: card.completed_at, owner: card.owner })));
   const counts = createMemo(() => progressCounts(progressTasks()));
   const owners = createMemo(() => ownerCounts(progressTasks()));
-  const assigneeRows = capped(owners, undefined, (row) => row.id);
+  const assigneeRows = capped(owners);
   const series = createMemo((): DayPoint[] => {
     const project = p.project();
     const end = Math.max(minuteNow(), dateDay(project.due ?? "") ?? 0);
@@ -284,7 +284,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       <Show when={!failed()} fallback={<LoadError retry={() => void read()} />}>
         <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
           <Show when={owners().length > 0} fallback={<p class="muted">No tasks yet.</p>}>
-            <ul ref={assigneeRows.bind} class="column-list">
+            <ul class="column-list">
               <For each={assigneeRows.shown()}>
                 {(row) => {
                   const agent = () => row.id === null ? undefined : p.agent(row.id);

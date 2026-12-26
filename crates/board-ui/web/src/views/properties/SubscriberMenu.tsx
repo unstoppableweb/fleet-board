@@ -22,7 +22,6 @@ export function PanelMenu(p: {
   levels: Accessor<boolean>;
   waiting: Accessor<boolean>;
   levelLabels: Record<SubscriptionLevel, string>;
-  subAnchor: Accessor<HTMLElement | undefined>;
   closed: (restore: boolean) => void;
   notice?: string;
   presence: PresenceUi | null;
@@ -56,7 +55,7 @@ export function PanelMenu(p: {
     );
   }
   const adding = kind === "subscriber";
-  const anchor = (): HTMLElement | undefined => live(adding ? p.subAnchor() : undefined, p.open.anchor);
+  const anchor = () => live(p.open.anchor);
   const available = (): Agent[] => {
     const card = p.target.card();
     return (p.agents() ?? []).filter((agent) =>

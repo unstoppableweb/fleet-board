@@ -11,6 +11,7 @@ import { Button, IconButton } from "../ui/Button";
 import { Notice } from "../ui/Notice";
 import { BoardsIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, navIcon, PlusIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
+import { Tooltip } from "../ui/Tooltip";
 import { isApiError, newIdempotencyKey } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, MOVE_BOARD_FEATURE, type Rpc, type StatusCategory, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
@@ -834,14 +835,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               }, "duplicate");
               const showFields = show(() => !!props.fields, "fields", () => Object.keys(c().fields ?? {}).length > 0);
               const showLinks = show(() => true, "links", () => store.links.length > 0);
-              const section = (on: Accessor<boolean>, C: typeof ItemLinks) => (
-                <Show when={on()}><C action={action} controller={controller} track={track} write={write} frozen={writeFrozen} readOnly={readOnly} /></Show>
-              );
-              const taskSection = (on: Accessor<boolean>, C: typeof Dependencies) => (
+              const section = (on: Accessor<boolean>, C: typeof Dependencies) => (
                 <Show when={on()}>
-                  <C action={action} controller={controller} track={track} write={write} frozen={writeFrozen} readOnly={readOnly}
-                    slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug}
-                    number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={props.titleSearch === true} rpc={props.rpc} />
+                  <C {...props} action={action} controller={controller} track={track} write={write} frozen={writeFrozen} readOnly={readOnly}
+                    boardSlug={boardSlug} crossBoard={props.crossBoardDependencies} />
                 </Show>
               );
               const description = <Description controller={controller} track={track} write={write} frozen={writeFrozen} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
@@ -905,8 +902,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   <section class="page-gutter" data-testid="page-gutter" aria-label="Properties">
                     {section(showPrs, PullRequests)}
                     {fields}
-                    {taskSection(showDeps, Dependencies)}
-                    {taskSection(showRelations, RelationsSection)}
+                    {section(showDeps, Dependencies)}
+                    {section(showRelations, RelationsSection)}
                     {section(showFields, ItemFields)}
                     {section(showLinks, ItemLinks)}
                     {extra}
@@ -1178,7 +1175,6 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const agentOf = (id: string): AgentRef => agentsById().get(id) ?? { id, name: id };
   const nameOf = (id: string): string => agentLabel(agentOf(id));
   const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule; subscriber?: string } | null>(null);
-  const [subscriberButton, setSubscriberButton] = createSignal<HTMLElement>();
   const subscribers = (): string[] => card().subscriber_ids ?? [];
   const subscriberRows = capped(subscribers, () => menu()?.subscriber);
   const subscribed = (): boolean => props.self !== null && subscribers().includes(props.self);
@@ -1294,7 +1290,6 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   type RowKind = PropertyRow | "subscription-level";
   const menuBlocked = (kind: RowKind): boolean => disabled() || (kind === "estimate" && !estimatesOn(scale()));
   const buttons: Partial<Record<RowKind, HTMLElement>> = {};
-  const setSub = (el: HTMLElement): void => { setSubscriberButton(buttons.subscriber = el); };
   let opening = 0;
   const closePicker = (): void => {
     const back = menu()?.back;
@@ -1435,16 +1430,17 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           <span class="prop-row" data-unset={b.unset || undefined} data-testid={b.testid} aria-label={b.label}>{b.children}</span>
         </Show>
       }>
-        <button type="button" class="prop-row prop-btn" data-unset={b.unset || undefined}
-          ref={(el) => {
-            if (b.kind === "subscriber") setSub(el);
-            else buttons[b.kind] = el;
-          }} data-testid={b.testid} aria-haspopup="menu"
-          aria-expanded={menu()?.kind === b.kind} aria-label={b.label}
-          disabled={disabled() || b.disabled}
-          onClick={() => openMenu(b.kind)}>
-          {b.children}
-        </button>
+        {(() => {
+          const button = (
+            <button type="button" class="prop-row prop-btn" data-unset={b.unset || undefined}
+              ref={(el) => (buttons[b.kind] = el)} data-testid={b.testid} aria-haspopup="menu"
+              aria-expanded={menu()?.kind === b.kind} aria-label={b.label}
+              disabled={disabled() || b.disabled} onClick={() => openMenu(b.kind)}>
+              {b.children}
+            </button>
+          );
+          return b.kind === "subscriber" ? <Tooltip label={b.label}>{button}</Tooltip> : button;
+        })()}
       </Show>
       <Show when={b.kind === "status" || b.kind === "owner" || b.kind === "priority" || b.kind === "estimate"}>
         <RowError row={b.kind as WriteRow} />
@@ -1523,7 +1519,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       </section>
       <section class="item-section">
         <h3>Labels <Show when={labels().length > 0}><span class="muted">{labels().length}</span></Show></h3>
-        <div ref={labelRows.bind} class="labels property-labels" data-testid="item-labels">
+        <div class="labels property-labels" data-testid="item-labels">
           <For each={labelRows.shown()}>{(label) => <span class="column-label" onPointerOver={(e) => {
             const text = e.currentTarget.querySelector<HTMLElement>(".label-text");
             if (text) text.title = text.scrollWidth > text.clientWidth ? redactText(label.name) : "";
@@ -1574,14 +1570,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         <RowError row="parent" />
       </Show>
       <section class="item-section">
-        <SectionHeading action={
-          <Show when={!writeBlocked() && subscribers().length}>
-            <IconButton ref={setSub} size="sm" label="Add subscriber" icon={PlusIcon}
-              testid="subscriber-picker" aria-haspopup="menu" aria-expanded={menu()?.kind === "subscriber"}
-              disabled={disabled() || subscriberUnavailable()} onClick={(e) => openMenu("subscriber", e.currentTarget as HTMLElement)} />
-          </Show>
-        }>Subscribers</SectionHeading>
-        <ul ref={subscriberRows.bind} class="column-list subscribers" data-testid="item-subscribers" data-count={card().subscriber_count}>
+        <SectionHeading>Subscribers</SectionHeading>
+        <ul class="column-list subscribers" data-testid="item-subscribers" data-count={card().subscriber_count}>
           <For each={subscriberRows.shown()}>
             {(id) => {
               const personal = id === props.self;
@@ -1619,11 +1609,9 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
                 <Show when={levels()}><LevelButton label="Subscribe at" /></Show>
               </div>
             </Show>
-            <Show when={!subscribers().length}>
-              <PropButton kind="subscriber" label="Add subscriber" testid="subscriber-picker" disabled={subscriberUnavailable()} unset>
-                <PlusIcon /><span>Add subscriber</span>
-              </PropButton>
-            </Show>
+            <PropButton kind="subscriber" label="Add subscriber" testid="subscriber-picker" disabled={subscriberUnavailable()} unset={!subscribers().length}>
+              <PlusIcon /><Show when={!subscribers().length}><span>Add subscriber</span></Show>
+            </PropButton>
             <Show when={owning()}><span class="muted">You own this.</span></Show>
           </div>
         </Show>
@@ -1641,7 +1629,6 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               level={() => was.subscriber === undefined ? joinLevel() : levelOf(was.subscriber)}
               levels={levels}
               joinLevel={setJoinLevel}
-              subAnchor={subscriberButton}
               closed={(restore) => restore ? closePicker() : setMenu(null)}
               waiting={disabled}
               notice={failure()?.row === was.kind ? failure()?.text : undefined}

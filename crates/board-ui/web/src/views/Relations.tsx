@@ -195,9 +195,8 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     p.track();
     return p.controller.store.relations;
   };
-  const id = (item: RelatedItem) => item.id;
-  const duplicateRows = capped(() => relations().duplicates, undefined, id);
-  const relatedRows = capped(() => relations().related, undefined, id);
+  const duplicateRows = capped(() => relations().duplicates);
+  const relatedRows = capped(() => relations().related);
   const card = (): ItemCard | null => {
     p.track();
     return p.controller.store.card;
@@ -319,7 +318,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
       <Show when={relations().duplicates.length > 0}>
         <div class="reference-group">
           <h3 class="section-head">Duplicates</h3>
-          <ul ref={duplicateRows.bind} class="column-list" data-testid="rel-duplicates">
+          <ul class="column-list" data-testid="rel-duplicates">
             <For each={duplicateRows.shown()}>{(item) => <Row item={item} kind="duplicated_by" />}</For>
           </ul>
           {duplicateRows.more()}
@@ -335,7 +334,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
               }} click={toggleRelate} />
             </Show>
           }>Related</SectionHeading>
-          <ul ref={relatedRows.bind} class="column-list" data-testid="rel-related">
+          <ul class="column-list" data-testid="rel-related">
             <For each={relatedRows.shown()}>{(item) => <Row item={item} kind="related" remove={() => unrelate(item)} />}</For>
           </ul>
           {relatedRows.more()}

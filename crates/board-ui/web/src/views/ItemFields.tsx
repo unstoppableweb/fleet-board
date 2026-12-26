@@ -168,7 +168,7 @@ export function ItemFieldsSection(p: {
         Fields <span class="muted" classList={{ "sr-only": entries().length <= GUTTER_LIST_CAP }} data-testid="fields-count">{entries().length}</span>
       </SectionHeading>
       <Show when={keys().length > 0}>
-        <ul ref={rows.bind} class="column-list item-field-list" data-testid="item-fields">
+        <ul class="column-list item-field-list" data-testid="item-fields">
           <For each={rows.shown()}>
             {(key) => {
               let editInput: HTMLInputElement | undefined;

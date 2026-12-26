@@ -91,9 +91,8 @@ export function DependenciesSection(p: {
     return p.controller.store.dependents;
   };
   const sorted = createMemo(() => [...deps()].sort((a, b) => Number(a.done) - Number(b.done)));
-  const id = (dep: DependencyRef) => dep.id;
-  const depRows = capped(sorted, undefined, id);
-  const blockRows = capped(dependents, undefined, id);
+  const depRows = capped(sorted);
+  const blockRows = capped(dependents);
   const open = (): number => {
     p.track();
     return p.controller.store.card?.open_deps ?? 0;
@@ -177,7 +176,7 @@ export function DependenciesSection(p: {
         </SectionHeading>
       </Show>
       <Show when={deps().length > 0}>
-        <ul ref={depRows.bind} class="column-list" data-testid="item-deps">
+        <ul class="column-list" data-testid="item-deps">
           <For each={depRows.shown()}>{(dep) => row(dep, true)}</For>
         </ul>
         {depRows.more()}
@@ -232,7 +231,7 @@ export function DependenciesSection(p: {
         <div class="section-head blocks-head">
           <h3 id="item-blocks-head">Blocks</h3>
         </div>
-        <ul ref={blockRows.bind} class="column-list" data-testid="item-blocks" aria-labelledby="item-blocks-head">
+        <ul class="column-list" data-testid="item-blocks" aria-labelledby="item-blocks-head">
           <For each={blockRows.shown()}>{(dep) => row(dep, false)}</For>
         </ul>
         {blockRows.more()}
