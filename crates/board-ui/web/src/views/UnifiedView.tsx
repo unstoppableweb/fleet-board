@@ -47,7 +47,7 @@ import { FavoriteQuery } from "../store/favoriteQuery";
 import type { Favorites } from "../store/favorites";
 import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, unifiedItemHash, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
-import { allBoards, boardResource } from "./BoardPicker";
+import { allBoards, boardResource, knownBoard } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { priorityName } from "../ui/Glyph";
 import { StatusGlyph } from "../ui/StatusGlyph";
@@ -303,7 +303,9 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   };
 
   const byId = new Entries<Entry>(getOwner());
-  const boardSlug = (id: string, field: "slug" | "name" = "slug"): string | undefined => byId.get(id)?.[field];
+  const boardSlug = Object.assign((id: string, field: "slug" | "name" = "slug"): string | undefined => byId.get(id)?.[field], {
+    identity: (id: string) => knownBoard(props.client.rpc, id),
+  });
   const [entries, setEntries] = createSignal<Entry[]>([]);
   const makeEntry = (summary: BoardSummary, order: number): Entry => {
     const controller = new BoardController(props.client.rpc, summary.id, {

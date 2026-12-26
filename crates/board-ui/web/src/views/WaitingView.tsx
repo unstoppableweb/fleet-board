@@ -44,6 +44,7 @@ import { Badge } from "../ui/Marker";
 import { bridge } from "./bridge";
 import { boardMark } from "./BoardMark";
 import { knownBoard } from "./BoardPicker";
+import { createBoardSlugs } from "./boardSlugs";
 import { Entries } from "./entries";
 import { minuteNow } from "./clock";
 import { ago, type InboxUi } from "./Inbox";
@@ -105,11 +106,6 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     props.waiting.tick();
     return feed;
   };
-  const slugOf = (board: string): string | undefined => {
-    props.waiting.tick();
-    return feed.slug(board);
-  };
-  const boardDetails = (id: string) => (props.waiting.tick(), knownBoard(props.client.rpc, id) ?? feed.details(id));
   // The view's pages once read; the feed's page until then (disabled during resets).
   const [pagesTick, setPagesTick] = createSignal(0, { equals: false });
   /** The paged read: loading until one works (the feed's page shows meanwhile), failed when the last one failed. */
@@ -588,6 +584,15 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   /** Each board's entry in its own root: dropping it releases its controller, bridge and listeners. */
   const entries = new Entries<BoardEntry>(owner);
   const [boardsTick, setBoardsTick] = createSignal(0, { equals: false });
+  const readBoard = createBoardSlugs(props.client.rpc, () => null).identity;
+  const boardDetails = (id: string, resolve = false) => {
+    boardsTick();
+    const entry = entries.get(id);
+    entry?.view.board();
+    if (entry?.controller.store.boardUnavailable || entry?.controller.store.boardDeleted) return;
+    return entry?.controller.store.board() ?? knownBoard(props.client.rpc, id) ?? live().details(id) ?? (resolve ? readBoard?.(id) : undefined);
+  };
+  const slugOf = (id: string) => boardDetails(id)?.slug;
   /** Reads the list again (one read at a time; a call meanwhile is one read after it); the address item's read follows it. */
   const rereadAll = (): void => pages.refresh();
   const stream = new MultiBoardStream<BoardEntry>({
@@ -645,6 +650,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       const controller = new BoardController(props.client.rpc, id, {
         kind: "task", self: props.client.agent?.id ?? null, roles,
         onUnavailable: selfJoinAllowed ? undefined : () => {
+          setBoardsTick(0);
           props.client.onBoardsChanged?.();
           stream.queueRestart();
           rereadAll();
@@ -876,7 +882,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                   addressBoard={opened.boardId}
                   waitingSlug={waitingSlug}
                   slug={() => slugOf(opened.boardId) ?? opened.boardId}
-                  boardSlug={Object.assign((id: string, field: "slug" | "name" = "slug") => boardDetails(id)?.[field], { identity: boardDetails })}
+                  boardSlug={Object.assign((id: string, field: "slug" | "name" = "slug") => boardDetails(id, true)?.[field], { identity: (id: string) => boardDetails(id, true) })}
                   rpc={paneRpc}
                   agents={agents}
                   presence={props.presence}

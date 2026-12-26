@@ -105,10 +105,8 @@ export function DependenciesSection(p: {
     return dep.board === undefined ? p.controller.status(dep.status_id) : undefined;
   };
   const otherBoard = (id: string) => knownBoard(p.rpc, id) ?? p.boardSlug.identity?.(id) ?? boards()?.find((b) => b.id === id);
-  const refName = (dep: DependencyRef) => `${dep.board ? otherBoard(dep.board.id)?.slug ?? "" : ""}#${dep.number}`;
-  const href = (dep: DependencyRef) => itemHash(dep.board
-    ? (p.addressBoard === undefined ? otherBoard(dep.board.id)?.slug ?? dep.board.id : dep.board.id)
-    : p.addressBoard ?? p.slug(), "task", dep.number);
+  const refName = (dep: DependencyRef) => `${dep.board?.slug ?? ""}#${dep.number}`;
+  const href = (dep: DependencyRef) => itemHash(dep.board?.id ?? p.boardId, "task", dep.number);
   /** Another board's slug by id (the boards read for the picker), this board's own. */
   const slugOf = (id: string): string | undefined => (id === p.boardId ? p.slug() : boards()?.find((b) => b.id === id)?.slug);
   const add = (e: SubmitEvent): void => {

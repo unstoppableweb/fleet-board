@@ -293,3 +293,54 @@ test("a wait shown by the feed keeps its mark when the first pages arrive", asyn
   await expect(page.getByTestId("waiting-pages-state")).toHaveCount(0);
   await expect(row).toHaveAttribute("data-mark", "Cleared");
 });
+
+test("a shown Waiting row drops its board identity when access is denied", async ({ page }) => {
+  const state = readState();
+  const viewer = await newAgent(state, "reader", "human");
+  const board = await createBoard(state, "delivery");
+  await joinBoard(state, board, viewer);
+  const { item } = await createTask(state, board, "Prepare release");
+  await rpc(state, "update_board", { board, icon: "rocket", color: "#12ab34" });
+  await rpc(state, "set_waiting", { item: item.id, agent: viewer.agent.name, question: "Ready?" });
+
+  const deny = Promise.withResolvers<void>();
+  const refresh = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let denied = false;
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method === "get_board_view" && params.board === item.board_id) {
+      await deny.promise;
+      denied = true;
+      return route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board not found" } } });
+    }
+    if (denied && method === "query_items" && params.filter === "waiting:@me") {
+      refresh.resolve();
+      await release.promise;
+      return route.fulfill({ json: { ok: true, result: { items: [] } } });
+    }
+    return route.fallback();
+  });
+
+  await authorize(page, state, viewer);
+  await page.goto(`${state.httpUrl}/#/waiting`);
+  const row = page.getByTestId("waiting-row");
+  try {
+    await expect(row).toHaveAttribute("data-ref", `${board}#${item.number}`);
+    await expect(row.locator(".entity-icon")).toHaveAttribute("style", /#12ab34/);
+    deny.resolve();
+    await refresh.promise;
+    await expect(row).toHaveAttribute("data-ref", `#${item.number}`);
+    await expect(row.locator(".waiting-row-slug")).toBeEmpty();
+    await expect(row.locator(".entity-icon")).toHaveCount(0);
+  } finally {
+    deny.resolve();
+    release.resolve();
+  }
+});

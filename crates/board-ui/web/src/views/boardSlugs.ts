@@ -12,15 +12,14 @@ export type BoardSlugs = ((board: string, field?: "slug" | "name") => string | u
 
 export function createBoardSlugs(rpc: Rpc, own: () => { id: string; slug: string; name?: string } | null): BoardSlugs {
   const [tick, setTick] = createSignal(0);
-  const slugs = new Map<string, BoardSummary>();
-  const asked = new Set<string>();
+  const slugs = new Map<string, BoardSummary | undefined>();
   const slugOf: BoardSlugs = (board, field = "slug") => {
     const current = own();
     if (current?.id === board) return current[field];
     tick();
     const slug = slugs.get(board)?.[field];
-    if (field === "slug" && slug === undefined && !asked.has(board)) {
-      asked.add(board);
+    if (field === "slug" && !slugs.has(board)) {
+      slugs.set(board, undefined);
       rpc("get_board", { board }).then(
         (info) => {
           slugs.set(board, info.board);
