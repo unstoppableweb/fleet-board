@@ -3708,8 +3708,10 @@ impl Store for SqliteStore {
         order: Vec<MilestoneId>,
         if_order: Option<Vec<MilestoneId>>,
     ) -> Result<Written<Vec<ProjectMilestone>>> {
-        self.write(ctx, move |m| milestones::reorder(m, p, order, if_order))
-            .await
+        self.write(ctx, move |m| {
+            milestones::reorder(m, p, order, if_order.as_deref())
+        })
+        .await
     }
 
     fn set_admin_grants_only(&self, enabled: bool) {

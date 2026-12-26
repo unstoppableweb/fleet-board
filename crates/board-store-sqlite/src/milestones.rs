@@ -192,12 +192,12 @@ pub(crate) fn reorder(
     m: &mut db::Mutation<'_>,
     p: ProjectId,
     order: Vec<MilestoneId>,
-    if_order: Option<Vec<MilestoneId>>,
+    if_order: Option<&[MilestoneId]>,
 ) -> Result<Vec<ProjectMilestone>> {
     let board = check_write(m, p, None)?;
     let existing = load_all(m.conn, p)?;
     let cur: Vec<MilestoneId> = existing.iter().map(|ms| ms.id).collect();
-    if if_order.is_some_and(|expected| expected != cur) {
+    if if_order.is_some_and(|expected| expected != cur.as_slice()) {
         return Err(StoreError::Conflict(ConflictReason::MilestoneOrderChanged));
     }
     let (mut exp, mut sup) = (cur.clone(), order.clone());

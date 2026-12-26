@@ -73,7 +73,7 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     }
 
     let empty = store.list_project_milestones(p1, Some(owner_id)).await?;
-    assert!(empty.value.milestones.is_empty());
+    assert_eq!(empty.value.milestones.len(), 0);
     assert_eq!(
         empty.value.unassigned,
         MilestoneCounts {
@@ -193,7 +193,7 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(!first.replayed);
     assert!(second.replayed);
     assert_eq!(second.value, first.value);
-    assert!(second.events.is_empty());
+    assert_eq!(second.events.len(), 0);
     store.set_admin_grants_only(true);
     let scoped = run(
         owner_id,
@@ -219,7 +219,7 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let noop = store
         .rename_project_milestone(&owner, p1, m0.value.id, MilestoneName::parse("mvp")?)
         .await?;
-    assert!(noop.events.is_empty());
+    assert_eq!(noop.events.len(), 0);
     assert_eq!(noop.value.name.as_str(), "mvp");
     assert!(matches!(
         store
@@ -282,7 +282,7 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let reorder_noop = store
         .reorder_project_milestones(&owner, p1, want.clone(), Some(want))
         .await?;
-    assert!(reorder_noop.events.is_empty());
+    assert_eq!(reorder_noop.events.len(), 0);
 
     // 64-milestone cap on p2 (already has 1).
     for idx in 1..limits::MAX_PROJECT_MILESTONES {

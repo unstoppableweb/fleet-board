@@ -16746,7 +16746,8 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
             "UPDATE project_milestones SET project_id=?1 WHERE id=?2",
             params![p2_id.to_string(), &m3],
         )
-        .expect_err("reparenting a milestone must fail");
+        .err()
+        .ok_or("reparenting a milestone must fail")?;
     assert!(
         reparent_err
             .to_string()

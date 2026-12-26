@@ -6112,7 +6112,8 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
             &format!("UPDATE {schema}.project_milestones SET project_id=$1 WHERE id=$2"),
             &[&p2, &m3],
         )
-        .expect_err("reparenting a milestone must fail");
+        .err()
+        .ok_or("reparenting a milestone must fail")?;
     assert_eq!(
         reparent_err
             .as_db_error()
