@@ -32,26 +32,3 @@
 .card-meta .presence-dot {
   margin-right: -2px;
 }
-
-/* Subscription levels: a compact picker inside a subscriber chip, and beside Subscribe. */
-.subscriber .level-select {
-  font-size: 11.5px;
-  padding: 0 2px;
-  margin-left: 4px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--muted);
-  max-width: 120px;
-}
-
-.subscriber .level-select:hover,
-.subscriber .level-select:focus-visible {
-  color: var(--text);
-  background: var(--border);
-}
-
-.subscriber[data-level="none"] {
-  opacity: 0.75;
-}
-

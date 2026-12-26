@@ -11,6 +11,7 @@
 // open) carries only the loader and its two slots: the page body is built
 // by the panel (`grid`, with this chunk's sections at the end of its
 // gutter), and the panel's comment section is shown before the activity list.
+import { capped } from "./capped";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import type { Agent, EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../api/types";
 import { replaceAddress, setHash } from "../egress";
@@ -20,12 +21,14 @@ import { hashQuery, panelItemHash, parseListedRoute, parseRoute, parseUnifiedRou
 import { redactText } from "../safeLinks";
 import { ActivityFeed, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../store/activity";
 import { ActivityActors } from "../store/activityActors";
+import { agentLabel } from "../store/agents";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
 import { inProjectScope, projectTasksDirty } from "../store/projectTasks";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
 import { Tabs, tabIds, type Tab } from "../ui/Tabs";
 import { minuteNow } from "./clock";
+import { PresenceDot } from "./Presence";
 import { useBoardLabel } from "./Activity";
 import { ActivityActor } from "./ActivityActor";
 import { GroupedRows, type RowGroup } from "./GroupedRows";
@@ -114,7 +117,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   // ---- The project's tasks ---------------------------------------------
   const [tasks, setTasks] = createSignal<ItemCard[]>([]);
   const [loaded, setLoaded] = createSignal(false);
-  const [capped, setCapped] = createSignal(false);
+  const [progressCapped, setCapped] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
   const abort = new AbortController();
   let reading = false;
@@ -228,6 +231,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const progressTasks = createMemo((): ProgressTask[] => tasks().map((card) => ({ category: category(card), created_at: card.created_at, completed_at: card.completed_at, owner: card.owner })));
   const counts = createMemo(() => progressCounts(progressTasks()));
   const owners = createMemo(() => ownerCounts(progressTasks()));
+  const assigneeRows = capped(owners);
   const series = createMemo((): DayPoint[] => {
     const project = p.project();
     const end = Math.max(minuteNow(), dateDay(project.due ?? "") ?? 0);
@@ -242,10 +246,8 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const ownerName = (id: string): string => (id === "none" ? "No owner" : redactText(`@${owners().find((o) => o.id === id)?.name ?? id}`));
 
   const progress = (
-    <section class="item-section project-progress" aria-labelledby="project-progress-head" data-testid="project-progress" data-loaded={loaded() ? "true" : "false"}>
-      <div class="section-head">
-        <h3 id="project-progress-head">Progress</h3>
-      </div>
+    <section class="item-section project-summary" aria-labelledby="project-progress-head" data-testid="project-progress" data-loaded={loaded() ? "true" : "false"}>
+      <h3 id="project-progress-head">Progress</h3>
       <Show when={!failed()} fallback={<LoadError retry={() => void read()} />}>
         <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
           <dl class="progress-counts">
@@ -268,7 +270,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
           </dl>
           <Burndown points={series()} />
         </Show>
-        <Show when={capped()}>
+        <Show when={progressCapped()}>
           <p class="muted progress-capped" data-testid="progress-capped">
             Progress counts the first {PROGRESS_CAP.toLocaleString()} tasks.
           </p>
@@ -278,25 +280,28 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   );
 
   const assignees = (
-    <section class="item-section project-assignees" aria-labelledby="project-assignees-head" data-testid="project-assignees">
-      <div class="section-head">
-        <h3 id="project-assignees-head">Assignees</h3>
-      </div>
+    <section class="item-section project-summary" aria-labelledby="project-assignees-head" data-testid="project-assignees">
+      <h3 id="project-assignees-head">Assignees</h3>
       <Show when={!failed()} fallback={<LoadError retry={() => void read()} />}>
         <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
           <Show when={owners().length > 0} fallback={<p class="muted">No tasks yet.</p>}>
-            <ul class="assignee-list">
-              <For each={owners()}>
-                {(row) => (
-                  <li>
-                    <button type="button" class="assignee-row" data-testid="assignee-row" data-agent={row.id ?? "none"} onClick={() => showOwner(row.id)}>
-                      <span class="assignee-name">{row.id === null ? "No owner" : redactText(`@${row.name}`)}</span>
-                      <span class="assignee-count">{row.count}</span>
-                    </button>
-                  </li>
-                )}
+            <ul class="column-list">
+              <For each={assigneeRows.shown()}>
+                {(row) => {
+                  const agent = () => row.id === null ? undefined : p.agent(row.id);
+                  return (
+                    <li>
+                      <button type="button" class="prop-row prop-btn assignee-row" data-testid="assignee-row" data-agent={row.id ?? "none"} onClick={() => showOwner(row.id)}>
+                        <Show when={agent()}>{(known) => <PresenceDot ui={props.presence ?? null} agent={known()} />}</Show>
+                        <span class="assignee-name">{row.id === null ? row.name : agentLabel(agent() ?? row)}</span>
+                        <span class="assignee-count">{row.count}</span>
+                      </button>
+                    </li>
+                  );
+                }}
               </For>
             </ul>
+            {assigneeRows.more()}
           </Show>
         </Show>
       </Show>

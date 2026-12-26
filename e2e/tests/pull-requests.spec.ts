@@ -130,10 +130,13 @@ test("the panel adds a reference in either form and removes one, confirmed over 
   await expect(card(page, ref).locator('[data-testid="pr-chip"]')).toHaveText([`${lower}#3`]);
   await expect(card(page, ref).locator('[data-testid="pr-more"]')).toHaveText("+1");
 
-  await panel.locator(`[data-testid="pr-entry"][data-pr="${lower}#3"] [data-testid="pr-remove"]`).click();
+  const firstPr = panel.locator(`[data-testid="pr-entry"][data-pr="${lower}#3"]`);
+  await firstPr.hover();
+  await firstPr.getByTestId("pr-remove").click();
   await expect(panel.locator('[data-testid="pr-entry"]')).toHaveCount(1);
   expect((await getItem(state, ref)).item.pull_requests).toEqual([`${lower}#12`]);
-  await panel.locator('[data-testid="pr-remove"]').click();
+  await panel.getByTestId("pr-entry").hover();
+  await panel.getByTestId("pr-remove").click();
   await expect(panel.locator('[data-testid="pr-entry"]')).toHaveCount(0);
   expect((await getItem(state, ref)).item.pull_requests).toBeUndefined();
 

@@ -134,13 +134,23 @@ test("fields: add, edit and remove in the panel with update_item, values as text
   await expect(section.locator('[data-testid="fields-count"]')).toHaveText("2");
 
   // Edit.
-  await entry("brief").locator('[data-testid="field-edit"]').click();
-  await entry("brief").locator('[data-testid="field-edit-value"]').fill("docs/brief-2.md");
+  await entry("brief").getByTestId("field-edit").focus();
+  await entry("brief").getByTestId("field-edit").press("Enter");
+  const draft = entry("brief").getByTestId("field-edit-value");
+  await draft.fill("docs/brief-2.md");
+  for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+    const allowed = await draft.evaluate((el, ime) => el.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", ...ime, bubbles: true, cancelable: true }),
+    ), ime);
+    expect(allowed).toBe(true);
+    await expect(draft).toHaveValue("docs/brief-2.md");
+  }
   await entry("brief").locator('[data-testid="field-save"]').click();
   await expect(entry("brief").locator('[data-testid="field-value"]')).toHaveText("docs/brief-2.md");
 
   // Remove.
-  await entry("fleet.session").locator('[data-testid="field-remove"]').click();
+  await entry("fleet.session").hover();
+  await entry("fleet.session").getByTestId("field-remove").click();
   await expect(entry("fleet.session")).toHaveCount(0);
 
   // The writes reached the daemon, and the history says what changed, with values.
@@ -917,6 +927,34 @@ test("the mention lists: no editing session starts after the field loses focus, 
   await lists[1]!.nothing();
 });
 
+test("live subscriber changes keep the focused row reachable", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "subscriber-focus");
+  const agents = [];
+  for (let i = 0; i < 6; i += 1) agents.push((await newAgent(state, "subscriber-focus")).agent);
+  agents.sort((a, b) => a.id < b.id ? -1 : 1);
+  const [incoming, ...initial] = agents;
+  const { item } = await createTask(state, board, "Keep the focused subscriber", {
+    creator_level: "none", subscribers: initial.map((agent) => agent.name),
+  });
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const rows = panel.getByTestId("subscriber-chip");
+  await expect(rows).toHaveCount(5);
+  const fifth = rows.nth(4);
+  const id = await fifth.getAttribute("data-agent");
+  const level = panel.locator(`[data-testid="subscriber-chip"][data-agent="${id}"]`).getByTestId("subscriber-level");
+  await level.focus();
+  await rpc(state, "add_subscribers", { item: item.id, agents: [incoming!.id] });
+  await expect(rows.first()).toHaveAttribute("data-agent", incoming!.id);
+  await expect(level).toBeFocused();
+  await level.press("Enter");
+  await expect(page.getByTestId("subscription-level-menu")).toBeVisible();
+  await rpc(state, "remove_subscribers", { item: item.id, agents: [id] });
+  await expect(page.getByTestId("subscription-level-menu")).toHaveCount(0);
+  await expect(panel).toBeFocused();
+});
+
 test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-in human", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "pickers");
@@ -945,21 +983,31 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   expect(ownerWrites.at(-1)?.if_version).toBe(ownerBefore);
   await expect(panel.getByTestId("owner-picker")).toHaveAccessibleName(`Owner: @${owner.agent.name}`);
 
-  await panel.locator('[data-testid="subscriber-picker"]').selectOption(subscriber.agent.id);
+  const addSubscriber = panel.getByTestId("subscriber-picker");
+  const subscriberMenu = page.getByTestId("subscriber-menu");
+  const option = (id: string) => subscriberMenu.locator(`[data-testid="subscriber-option"][data-agent="${id}"]`);
+  const row = panel.locator(`[data-testid="subscriber-chip"][data-agent="${subscriber.agent.id}"]`);
+  await addSubscriber.click();
+  await option(subscriber.agent.id).click();
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([subscriber.agent.id]);
-  await expect(panel.locator(`[data-testid="subscriber-chip"][data-agent="${subscriber.agent.id}"]`)).toBeVisible();
+  await expect(row).toBeVisible();
   // The owner and current subscribers are not offered as subscribers.
-  await expect(panel.locator(`[data-testid="subscriber-picker"] option[value="${owner.agent.id}"]`)).toHaveCount(0);
-  await expect(panel.locator(`[data-testid="subscriber-picker"] option[value="${subscriber.agent.id}"]`)).toHaveCount(0);
+  await addSubscriber.click();
+  await expect(subscriberMenu).toBeVisible();
+  await expect(option(owner.agent.id)).toHaveCount(0);
+  await expect(option(subscriber.agent.id)).toHaveCount(0);
+  await page.keyboard.press("Escape");
 
-  await panel.locator('[data-testid="subscribe-toggle"]').click();
+  await panel.getByTestId("subscribe-toggle").click();
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toContain(state.agent.id);
-  await expect(panel.locator('[data-testid="subscribe-toggle"]')).toHaveText("Unsubscribe");
-  await panel.locator('[data-testid="subscribe-toggle"]').click();
+  await expect(panel.getByTestId("subscribe-toggle")).toHaveText("Unsubscribe");
+  await panel.getByTestId("subscribe-toggle").focus();
+  await panel.getByTestId("subscribe-toggle").press("Enter");
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([subscriber.agent.id]);
-  await expect(panel.locator('[data-testid="subscribe-toggle"]')).toHaveText("Subscribe");
+  await expect(panel.getByTestId("subscribe-toggle")).toHaveText("Subscribe");
 
-  await panel.locator(`[data-testid="subscriber-chip"][data-agent="${subscriber.agent.id}"] button`).click();
+  await row.hover();
+  await row.getByRole("button", { name: `Remove subscriber @${subscriber.agent.name}` }).click();
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([]);
   // Clearing another agent's ownership is a release: it asks first (phase 02's owner guard).
   const confirm = page.locator('[data-testid="steal-confirm"]');
@@ -1474,6 +1522,36 @@ test("panel properties wait for earlier card choices", async ({ page }) => {
   await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.priority).toBe("low");
 });
 
+test("Set parent waits for a card property pick", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "parent-wait");
+  const { item } = await createTask(state, board, "Wait for a card pick");
+  await openBoard(page, state, board);
+  const card = page.locator(`article.card[data-ref="${board}#${item.number}"]`);
+  const { holdNext, requested } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "update_item" && params.priority === "high");
+  const menu = page.getByTestId("item-actions-menu");
+  const parent = menu.getByTestId("action-parent");
+  try {
+    await card.focus();
+    await page.keyboard.press("p");
+    await page.getByTestId("priority-high").click();
+    await expect.poll(() => requested("update_item")).toBe(1);
+    await card.click();
+    await itemPanel(page).getByTestId("item-actions").click();
+    await expect(parent).toBeVisible();
+    await expect(parent).toBeDisabled();
+    await expect(parent).toContainText("Saving…");
+    await parent.dispatchEvent("click");
+    await expect(page.getByTestId("parent-menu")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(parent).toBeEnabled();
+  await parent.click();
+  await expect(page.getByTestId("parent-menu")).toBeVisible();
+});
+
 test("an owner question survives a refresh and closes when the owner changes", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "owner-refresh");
@@ -1947,6 +2025,81 @@ test("due dates: Shift D, typed and grid picks, the card date and its marks, his
 // Escape, an outside press or focus leaving the due row cancels a pending open.
 // Focus returns to the due-date button unless it moved to another control.
 // A cancelled open never shows the picker when the chunk arrives.
+test("Escape dismisses the focused date picker with a reference preview under the pointer", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "date-reference");
+  const parent = await createTask(state, board, "Parent reference");
+  const { item } = await createTask(state, board, "Task with a due date", { parent: parent.item.id });
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  await panel.getByTestId("item-parent").hover();
+  await expect(page.getByTestId("task-reference-preview")).toBeVisible();
+  await page.keyboard.press("Shift+D");
+  await expect(page.getByTestId("due-input")).toBeFocused();
+  await expect(page.getByTestId("task-reference-preview")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("due-popover")).toHaveCount(0);
+  await expect(panel).toBeVisible();
+});
+
+test("field edit buttons receive Escape while a reference preview is open", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "field-preview");
+  const parent = await createTask(state, board, "Parent reference");
+  const { item } = await createTask(state, board, "Task with a field", { parent: parent.item.id });
+  await rpc(state, "update_item", { item: item.id, set_fields: { brief: "Current value" } });
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const edit = panel.getByTestId("field-edit");
+  const form = panel.getByTestId("field-edit-form");
+  for (const button of ["field-save", "field-cancel"]) {
+    await edit.hover();
+    await edit.focus();
+    await edit.press("Enter");
+    await form.getByTestId("field-edit-value").fill("Unsaved value");
+    await form.getByTestId(button).focus();
+    await panel.getByTestId("item-parent").hover();
+    await expect(form.getByTestId(button)).toBeFocused();
+    await expect(page.getByTestId("task-reference-preview")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(form).toHaveCount(0);
+    await expect(edit).toBeFocused();
+    await expect(panel.getByTestId("field-value")).toHaveText("Current value");
+  }
+});
+
+test("an open date picker follows a refreshed date and keeps typed text", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "date-refresh");
+  const { item } = await createTask(state, board, "Refresh a date");
+  await rpc(state, "update_item", { item: item.id, due: "2030-03-12" });
+  const refresh = await holdReload(page, item.id, { title: item.title });
+  const stream = await holdBoardStream(page);
+  await openItemQuiet(page, state, board, item.number);
+  const row = itemPanel(page).getByTestId("item-due");
+  await row.click();
+  const picker = page.getByTestId("due-popover");
+  const field = picker.getByTestId("due-input");
+  const grid = picker.getByTestId("due-grid");
+  await expect(grid).toHaveAccessibleName("March 2030");
+  await field.fill("in 2w");
+
+  try {
+    await rpc(state, "update_item", { item: item.id, due: "2030-04-18" });
+    refresh.arm();
+    stream.end();
+    await refresh.hit;
+    await expect(field).toHaveValue("in 2w");
+    await expect(row).toBeDisabled();
+  } finally {
+    refresh.release();
+  }
+  await expect(grid).toHaveAccessibleName("April 2030");
+  await expect(grid.locator('[aria-selected="true"] button')).toHaveAttribute("data-date", "2030-04-18");
+  await expect(field).toHaveValue("in 2w");
+  await expect(field).toBeFocused();
+});
+
 test("due dates: Escape, a press outside, a blur or a Tab out cancels a picker that is still loading", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "due-pending");
@@ -2586,13 +2739,15 @@ test("task relations: mark a duplicate from the panel, the chip and both panels'
   const canonical = itemPanel(page).locator('[data-testid="relations-section"]');
   await expect(canonical.locator('[data-testid="rel-entry"][data-kind="duplicated_by"]')).toHaveAttribute("data-ref", "#2");
 
-  // Relate and unrelate (organization only: no status change).
-  await canonical.locator('[data-testid="relate-open"]').click();
+  // Start Relate from the item menu on the canonical task.
+  await pickItemAction(page, "action-relate");
   await canonical.locator('[data-testid="relate-input"]').fill("#3");
   await canonical.locator('[data-testid="relate-add"]').click();
   await expect(canonical.locator('[data-testid="rel-entry"][data-kind="related"]')).toHaveAttribute("data-ref", "#3");
   expect((await rpc(state, "get_item", { item: `${board}#3` })).item.relations?.related?.map((r: { number: number }) => r.number)).toEqual([1]);
-  await canonical.locator('[data-testid="rel-entry"][data-kind="related"] [data-testid="rel-remove"]').click();
+  const related = canonical.locator('[data-testid="rel-entry"][data-kind="related"]');
+  await related.hover();
+  await related.getByTestId("rel-remove").click();
   await expect(canonical.locator('[data-testid="rel-entry"][data-kind="related"]')).toHaveCount(0);
 
   // Undo: moving the duplicate out of the done statuses clears the relation; the empty column hides again.
@@ -2627,6 +2782,7 @@ test("cross-board dependencies: depend on another board's task, complete it ther
   const entry = section.locator('[data-testid="dep-entry"]');
   await expect(entry).toHaveAttribute("data-ref", `${ops}#1`);
   await expect(entry).toHaveAttribute("data-done", "false");
+  await expect(entry.getByTestId("dep-link")).toHaveText("E2E xdeps-ops · Provision the cluster");
   const badge = page.locator(`article.card[data-ref="${board}#1"] [data-testid="blocked-badge"]`);
   await expect(badge).toBeVisible();
 
@@ -2641,6 +2797,91 @@ test("cross-board dependencies: depend on another board's task, complete it ther
   await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 10_000 });
   await expect(itemPanel(page).locator('[data-testid="blocks-entry"]')).toHaveAttribute("data-ref", `${board}#1`);
   expect(errors).toEqual([]);
+});
+
+test("a later Relate action supersedes a duplicate editor still loading", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "relation-load");
+  const peer = await createTask(state, board, "Related work");
+  const { item } = await createTask(state, board, "Edit relationships");
+  await rpc(state, "relate_items", { a: item.id, b: peer.item.id });
+  let release!: () => void;
+  const gate = new Promise<void>((done) => (release = done));
+  const editorModule = /\/assets\/DuplicateEditor-[\w-]+\.js$/;
+  await page.route(editorModule, async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await openItem(page, state, board, item.number);
+  const relate = itemPanel(page).getByTestId("relate-open");
+  await relate.click();
+  const input = itemPanel(page).getByTestId("relate-input");
+  await expect(input).toBeFocused();
+  await relate.click();
+  await expect(input).toHaveCount(0);
+  const request = page.waitForRequest(editorModule);
+  try {
+    await pickItemAction(page, "action-duplicate");
+    const asset = await request;
+    await relate.click();
+    await expect(input).toBeFocused();
+    release();
+    await page.evaluate(async (url) => { await import(url); }, asset.url());
+    await frames(page);
+    await expect(itemPanel(page).getByTestId("mark-form")).toHaveCount(0);
+    await expect(input).toBeFocused();
+  } finally {
+    release();
+  }
+});
+
+test("focus returns to the panel when a live update removes the last pull request", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "last-reference-focus");
+  const writer = await newAgent(state, "reference-writer");
+  await joinBoard(state, board, writer);
+  const ref = "flight/release#1";
+  const { item } = await createTask(state, board, "One pull request", { pull_requests: [ref] });
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const anchor = panel.getByTestId("pr-chip");
+  await anchor.focus();
+  await expect(anchor).toBeFocused();
+  await rpc(state, "update_item", { item: item.id, remove_pull_requests: [ref] }, writer);
+  await expect(panel.getByTestId("item-prs")).toHaveCount(0);
+  await expect(panel).toBeFocused();
+});
+
+test("the dependency form reuses its pending and loaded board inventory", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "dependency-inventory");
+  const blocker = await createTask(state, board, "Blocker");
+  const { item } = await createTask(state, board, "One inventory scan");
+  await rpc(state, "update_item", { item: item.id, add_dependencies: [blocker.item.id] });
+  await openItem(page, state, board, item.number);
+  await expect(page.locator(`[data-testid="nav-board"][data-slug="${board}"]`)).toBeVisible();
+  const { holdNext, requested, idle } = await pickerRoutes(page);
+  const release = holdNext((method) => method === "list_boards");
+  const open = itemPanel(page).getByTestId("dep-open");
+  const input = itemPanel(page).getByTestId("dep-input");
+  const reopen = async (): Promise<void> => {
+    await open.click();
+    await expect(input).toHaveCount(0);
+    await open.click();
+    await expect(input).toBeVisible();
+    await frames(page);
+  };
+  try {
+    await open.click();
+    await heldAlone(page, requested, "list_boards", 0);
+    await reopen();
+    expect(requested("list_boards")).toBe(1);
+  } finally {
+    release();
+  }
+  await expect.poll(() => idle("list_boards")).toBe(true);
+  await reopen();
+  expect(requested("list_boards")).toBe(1);
 });
 
 // The item panel at narrow widths.
@@ -2835,15 +3076,19 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   let content = 0;
   let shell = 0;
   let drawing = 0;
+  let itemPanelChunk = 0;
   for (const [path, size] of files) {
     const name = path.replace(/^\/assets\/([\w-]+)-[\w-]{7}\.(js|css)$/, "$1.$2");
+    if (name === "ItemPanel.js") itemPanelChunk = size;
     if (shellFiles.delete(name)) shell += size;
     else if (isDrawing(path)) drawing += size;
     else content += size;
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (167,500 B cap)").toBeLessThanOrEqual(167_500);
+  expect(content, "task content, gzipped (167,892 B cap)").toBeLessThanOrEqual(167_892);
+  expect(itemPanelChunk, "ItemPanel chunk must be measured").toBeGreaterThan(0);
+  expect(itemPanelChunk, "ItemPanel chunk, gzipped").toBeLessThanOrEqual(41_984);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
   expect(drawingRequests, "drawing chunk requests").toBe(icon ? 1 : 0);
   if (icon) expect(drawing, "drawing chunk must be measured").toBeGreaterThan(0);

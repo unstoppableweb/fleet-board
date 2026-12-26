@@ -1440,6 +1440,7 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
     labels: [labelName],
     project: `${board}#${project.item.number}`,
   });
+  await rpc(state, "relate_items", { a: created.item.id, b: target });
   // The agent list this page loads does not name the owner (it registered
   // later), so the picker lists the owner apart, by its handle. (Installed first: this filter runs before it.)
   await shown.install(page);
@@ -1467,6 +1468,12 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   expect(await chip.getAttribute("href") === `#/b/${board}/i/${peer.item.number}`).toBe(true);
   expect(await chip.getAttribute("target") === null).toBe(true);
   expect(await description.locator("img, code a, a a").count()).toBe(0);
+  await panel.getByTestId("rel-link").hover();
+  const preview = page.getByTestId("task-reference-preview");
+  await showsText(preview, "Check <img src=x> bat_…", "contains", "the hover preview redacts the title");
+  expect(await preview.locator("img").count()).toBe(0);
+  expect(await tokenOnPage(page, secrets), "task preview").toEqual({ text: false, html: false, values: false, copied: false });
+  await page.keyboard.press("Escape");
   await panel.getByTestId("owner-picker").click();
   await expect(page.getByTestId("owner-menu").locator(`[data-testid="owner-option"][data-agent="${shaped.agent.id}"]`), "the unlisted owner's own option")
     .toHaveAttribute("aria-checked", "true");
@@ -1677,7 +1684,8 @@ test("an editor shows a marker for each sign-in token; a save sends the raw text
   await expect(titleInput).toHaveCount(0);
 
   // A field's value: one token hidden, an edit after it.
-  await panel.locator('[data-testid="field-edit"]').click();
+  await panel.getByTestId("field-entry").hover();
+  await panel.getByTestId("field-edit").click();
   const valueInput = panel.locator('[data-testid="field-edit-value"]');
   await expect(valueInput).toBeVisible();
   expect(await shows('[data-testid="field-edit-value"]', 1), "field value editor").toEqual({ secret: false, markers: true, described: true });
@@ -2272,6 +2280,10 @@ test("item copy feedback follows the panel's access state", async ({ page, conte
   const state = readState();
   const board = await createBoard(state, "copy-access");
   const { item } = await createTask(state, board, "Draft release notes");
+  const peer = await createTask(state, board, "Prepare the announcement");
+  const secondPeer = await createTask(state, board, "Publish the changelog");
+  await rpc(state, "relate_items", { a: item.id, b: peer.item.id });
+  await rpc(state, "relate_items", { a: item.id, b: secondPeer.item.id });
   await page.route("**/api/v1/hello", async (route) => {
     const response = await route.fetch();
     const json = await response.json();
@@ -2286,6 +2298,12 @@ test("item copy feedback follows the panel's access state", async ({ page, conte
   await expect(panel.getByTestId("item-title")).toHaveText(item.title);
   await pickItemAction(page, "page-copy-branch");
   await expect(toast).toContainText("Copied branch");
+  const preview = page.getByTestId("task-reference-preview");
+  const links = panel.getByTestId("rel-link");
+  await links.first().hover();
+  await expect(preview).toBeVisible();
+  await preview.hover();
+  await links.nth(1).dispatchEvent("pointerenter");
   let denied = true;
   await page.route("**/api/v1/rpc", (route) => denied && route.request().postDataJSON()?.method === "get_item"
     ? route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Item unavailable", retryable: false } } })
@@ -2293,10 +2311,14 @@ test("item copy feedback follows the panel's access state", async ({ page, conte
   gap.end();
   await expect(panel.getByTestId("item-missing")).toContainText("This item is unavailable");
   await expect(toast).toHaveCount(0, { timeout: 1_000 });
+  await expect(preview).toHaveCount(0);
+  await page.waitForTimeout(600);
+  await expect(preview).toHaveCount(0);
   denied = false;
   await panel.getByTestId("item-retry").click();
   await expect(panel.getByTestId("item-title")).toHaveText(item.title);
   await expect(toast).toHaveCount(0);
+  await expect(preview).toHaveCount(0);
 });
 
 // PR #106 gate: every surface the gate named, visited with board-format fakes: board names (the

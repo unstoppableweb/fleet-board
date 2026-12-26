@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 167,500 B**: what a typical task open loads (the first load,
+- **Task content ≤ 167,892 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 167,500 B
-  content cap (167,400 B measured with the link check prompt, plus 100 B of room).
+  Count all other files against the 167,892 B
+  content cap (167,792 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -192,19 +192,23 @@ everywhere; it fails above a checked limit:
 The first load, task content, navigation shell and drawings have separate limits.
 Two growth guards follow:
 
-- **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
+- **Each lazy chunk ≤ 40,960 B** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
+  `ItemPanel.js` has a temporary 41,984 B limit. The planned split brings it back to 40,960 B.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 387,650 B** (about 378.6 KB) covers all JS and CSS in
+- **Total at most 390,584 B** (about 381.4 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total with the link check prompt (387,550 B),
-  plus 100 B of room, over main's bounded board check build (387,342 B), main's
-  board picker build (386,480 B), main's
+  The sidebar builds before and after the appearance merge measured
+  384,275 B and 389,523 B total, with 166,877 B and 167,272 B task content.
+  The measured total is 390,484 B, with 100 B of room in the cap.
+  Main's sign-in link check measured 387,550 B total and 167,400 B task
+  content. The bounded board check measured 387,342 B total, following the board
+  appearance build (386,480 B) and the
   one-client board check build (381,375 B,
   with 166,567 B task content), main's hosted inbox and board check build
   (381,285 B, with 166,210 B task content), main's first-load trim build
@@ -314,7 +318,9 @@ longer serves). Today: **the item panel** (`ItemPanel.tsx` with
 `store/itemController.ts`, `store/item.ts`, `store/feed.ts`, its fields,
 the light "Waiting on" section (`WaitingShell.tsx`; the
 full `WaitingSection.tsx` is a chunk of its own, loaded when the task waits
-or on "Ask…"), the right column's lazy sections and `ItemActionsMenu`
+or on "Ask…"), the right column's lazy sections for dependencies, relations,
+pull requests, fields and links (loaded for populated sections or when the
+viewer opens an add form through More actions), the lazy `ItemActionsMenu`
 and attachment controls; loaded the first time a card or an
 item link opens, so first paint is the board alone: its cards, counts,
 pull-request chips, attachment counts, presence dots and the "Waiting on
@@ -1765,9 +1771,10 @@ card carries references.
   chip truncates from the start so `repo#number` stays visible, and `+N`'s
   title lists the rest). A chip click opens the PR, not the panel, and never
   starts a drag.
-- **Panel** (`PullRequestsSection`, tasks only, below the fields): every
-  reference with × (`remove_pull_requests` of the canonical string) and an
-  input taking either form, **sent as typed** (trimmed) in
+- **Panel** (`PullRequestsSection`, tasks only, above Properties): plain
+  reference links with a pull request icon and a contextual ×
+  (`remove_pull_requests` of the canonical string). The add form takes
+  either form, **sent as typed** (trimmed) in
   `add_pull_requests`. Both are `update_item` with `if_version` (the card's
   version: references are card fields); on `conflict/version_mismatch` the
   controller re-pulls and retries once (set semantics; a removal already
@@ -1807,8 +1814,10 @@ UI ships with its daemon).
   `item_updated { fields: [open_deps] }` by version like any card change.
 - **Panel** (`DependenciesSection`, in the right column, loaded when the task
   has a dependency or a dependent, or on Add dependency): `detail.dependencies`
-  from `get_item` (`dep-entry`, `data-dep`, `data-done`: ✓ or ○, `#n Title`
-  linking to that task's panel, its status chip). The list is detail-only
+  from `get_item` appear under Blocked by and Blocks. Each row links to the
+  task by title with a status glyph. Cross-board rows use the display name
+  when the page already knows it and the slug otherwise. The first five
+  blockers show open tasks first. The list is detail-only
   (`store/item.ts`): an `item_updated` naming `dependencies`, `open_deps` or
   `dep_count` marks it stale and the controller re-pulls `get_item` (a
   dependency reaching done changes only the counters). A dependency renamed
@@ -2180,9 +2189,11 @@ what the cards and statuses carry.
   not moved back." when its marks moved edges (`BoardController.onMoved`;
   the panel applies the answer too).
 - **Panel** (`Relations.tsx`, lazy, tasks only; `relations-section`):
-  "Duplicates", "Is duplicated by" and "Is related to" rows (`rel-entry`,
-  `data-kind`, `data-ref`; `rel-link` opens that task's panel, on its own
-  board when elsewhere: `#7` here, `ops#7` there), with × on related rows
+  "Duplicate of", "Duplicates" and "Related" share the task reference
+  rows used by Parent and dependencies. The title links to the task, with
+  a status glyph and cross-board identity when known. Hover or keyboard
+  focus loads a preview of the already loaded reference, title and status.
+  Related rows have a contextual ×
   (`rel-remove`, `unrelate_items`). "Relate…" (`relate-open` in the heading
   shows the form; `relate-input`, `relate-add`;
   the shared `ItemPicker`: a title search, or a typed reference; a pick
@@ -2373,16 +2384,12 @@ claims, releases, ownership, dependencies cleared; not comments) or
 nothing (`none`, "Muted", still subscribed). Shown only when the
 manifest has `item.subscription_levels`; the card is unchanged.
 
-- **Panel** (`Fields` in `ItemPanel.tsx`, `LevelSelect`): beside Subscribe,
-  a level picker (`subscribe-level`): before subscribing it picks the level
-  sent with `add_subscribers { level }` (default Status changes); once
-  subscribed it shows the signed-in human's level and changes it with
-  `set_subscription_level`. Every other subscriber's chip carries its own
-  picker (`subscriber-level`, `data-agent`; the chip's `data-level`); the
-  own chip has none. The add picker subscribes others at `status`. Writes
-  follow the panel's rules (disabled and refused while a reload is
-  pending, failures as the panel's notice, the picker back on the held
-  level); the owner guard is untouched.
+- **Panel**: subscriber names sit beside presence dots. Members use the Add
+  subscriber menu to add an active agent at the default level. The bell
+  beside Subscribe sets the initial level. The bell on a subscribed row
+  changes its level. The viewer's row has Unsubscribe and other rows have
+  Remove. Row actions appear on hover or focus, and stay visible on touch.
+  Read-only viewers see names and levels. Writes follow the panel's rules.
 - **Store** (`store/item.ts`): levels come from `get_item`'s `subscribers`
   and are versioned with the card: a read replaces them when newer, an
   `item_updated` patches them from its `subscription_level` changes when

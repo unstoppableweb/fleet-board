@@ -1,4 +1,4 @@
-// The item panel's "Dependencies" section (tasks only): the tasks this one
+// The item panel's "Blocked by" and "Blocks" sections (tasks only): the tasks this one
 // depends on, as `get_item` lists them (number, title, done state, a link to
 // each one's panel), an input taking `#12` or `12` (sent as the item ref
 // `<board-slug>#12`) and × per row (sent as the task id). Both are
@@ -13,22 +13,23 @@
 // links to its panel there, and a "Blocks" list shows `get_item`'s
 // `dependents` (the tasks waiting on this one, any board).
 //
-import { createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+// The section loads when the task has a dependency or a dependent, or when
+// the viewer chooses Add dependency.
+import { createMemo, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
-import { onItemAction, type ItemActionRequest } from "./itemActions";
+import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
 import type { BoardSummary, DependencyRef, Rpc } from "../api/types";
 import { itemHash } from "../route";
 import { cycleDependency, dependencyRef, errorCode, type ItemController } from "../store/itemController";
 import { pickedTaskRef } from "../relations";
-import { allBoards } from "./BoardPicker";
 import { useBoardLabel } from "./Activity";
+import { allBoards, knownBoardName } from "./BoardPicker";
 import { redactText } from "../safeLinks";
 import { ItemPicker, looksLikeRef } from "./relationPicker";
 import { capped } from "./capped";
-import { addForm, SectionAdd } from "./addForm";
+import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import "./panelStyles";
-import { CloseIcon } from "../ui/icons";
-import { StatusGlyph } from "../ui/StatusGlyph";
+import { TaskReference } from "./TaskReference";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -54,26 +55,27 @@ export function DependenciesSection(p: {
   slug: () => string;
   addressBoard?: string;
   boardId: string;
+  boardSlug: (board: string, field?: "slug" | "name") => string | undefined;
   number: number;
   /** The daemon has `task.cross_board_dependencies`: other boards' tasks in the picker, and "Blocks". */
   crossBoard?: boolean;
   /** The daemon has `item.title_search`: without it the picker takes typed references only. */
   titleSearch?: boolean;
   rpc: Rpc;
-  /** Rows a list shows before "Show N more" (the task page's gutter); none: every row. */
-  cap?: number;
+  readOnly: () => boolean;
   action: ItemActionRequest;
 }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [input, setInput] = createSignal("");
   const adder = addForm();
+  let addButton: HTMLButtonElement | undefined;
   onItemAction(p.action, "deps", p.frozen, adder.openPolitely);
   const [invalid, setInvalid] = createSignal<string | null>(null);
   const request = new AbortController();
   onCleanup(() => request.abort());
   // The other boards for the select, read once per panel; on failure only this board is offered (`ops#12` still works).
   const [boards] = createResource(
-    () => p.crossBoard === true,
+    createMemo((started) => started || (p.crossBoard === true && adder.open()), false),
     async (): Promise<BoardSummary[]> => {
       try {
         const list = await allBoards(p, request.signal);
@@ -93,8 +95,9 @@ export function DependenciesSection(p: {
     p.track();
     return p.controller.store.dependents;
   };
-  const depRows = capped(deps, () => p.cap);
-  const blockRows = capped(dependents, () => p.cap);
+  const sorted = createMemo(() => [...deps()].sort((a, b) => Number(a.done) - Number(b.done)));
+  const depRows = capped(sorted);
+  const blockRows = capped(dependents);
   const open = (): number => {
     p.track();
     return p.controller.store.card?.open_deps ?? 0;
@@ -149,72 +152,44 @@ export function DependenciesSection(p: {
   };
   const remove = (dep: DependencyRef): void => {
     setInvalid(null);
-    void p.write("remove the dependency", setBusy, () => p.controller.removeDependency(dep.id));
+    void p.write("remove the dependency", setBusy, () => p.controller.removeDependency(dep.id)).then(() => restoreItemFocus(addButton));
   };
-  /** One row's done state, link and status (shared by the two lists). */
-  const row = (dep: DependencyRef, link: string): JSX.Element => (
-    <>
-      <span class="dep-state" classList={{ done: dep.done }} aria-hidden="true">
-        {/* The task's own status glyph; another board's row knows only done or open. */}
-        <StatusGlyph category={status(dep)?.category ?? (dep.done ? "done" : "queued")} />
-      </span>
-      <a class="dep-link" href={href(dep)} data-testid={link}>
-        {redactText(`${boardLabel(dep.board?.id, dep.board?.slug ?? "")}#${dep.number} ${dep.title}`)}
-      </a>
-      <Show when={status(dep)} fallback={<span class="muted dep-done-text">{dep.done ? "done" : "open"}</span>}>
-        {(s) => (
-          <span class="status-chip" data-category={s().category}>
-            {redactText(s().name)}
-          </span>
-        )}
-      </Show>
-      <span class="sr-only">{dep.done ? "(done)" : "(open)"}</span>
-    </>
+  const otherBoard = (board: NonNullable<DependencyRef["board"]>): string =>
+    boardLabel(board.id, knownBoardName(p.rpc, board.id) ?? p.boardSlug(board.id, "name")
+      ?? boards()?.find((item) => item.id === board.id)?.name ?? board.slug);
+  const row = (dep: DependencyRef, blocker: boolean): JSX.Element => (
+    <ColumnRow testid={blocker ? "dep-entry" : "blocks-entry"}
+      data={{ dep: dep.number, ref: refName(dep), done: dep.done }}
+      disabled={busy() || frozen()} readOnly={p.readOnly()} remove={blocker ? {
+      label: redactText(`Remove dependency ${refName(dep)}`), testid: "dep-remove", click: () => remove(dep),
+    } : undefined}>
+      <TaskReference href={href(dep)} reference={dep.board ? refName(dep) : p.slug() + refName(dep)}
+        title={dep.title} board={dep.board && otherBoard(dep.board)} category={status(dep)?.category ?? (dep.done ? "done" : "unknown")}
+        status={status(dep)?.name ?? (dep.done ? "Done" : "Open")} testid={blocker ? "dep-link" : "blocks-link"} />
+    </ColumnRow>
   );
-  const visible = (): boolean => deps().length > 0 || dependents().length > 0 || adder.open();
   return (
-    <section class="item-section" aria-label="Dependencies" data-testid="deps-section" hidden={!visible()}>
-      <Show when={visible()}>
-      <div class="section-head">
-        <h3 id="item-deps-head">
-          Dependencies <span class="muted" data-testid="deps-count">{deps().length}</span>
-        </h3>
-        <Show when={open() > 0}>
-          <span class="blocked-badge" data-testid="deps-blocked">
-            blocked by {open()}
-          </span>
-        </Show>
-        <span class="spacer" />
-        <Show when={!frozen()}>
-          <SectionAdd label="Add dependency" testid="dep-open" adder={adder} />
-        </Show>
-      </div>
+    <section class="item-section" aria-label="Task dependencies" data-testid="deps-section" hidden={deps().length === 0 && dependents().length === 0 && !adder.open()}>
+      <Show when={deps().length || adder.open()}>
+        <SectionHeading id="item-deps-head" action={
+          <Show when={!frozen()}>
+            <SectionAdd label="Add dependency" testid="dep-open" adder={adder} button={(el) => (addButton = el)} />
+          </Show>
+        }>
+          Blocked by
+          <Show when={open() > 0}>
+            <span class="column-count" data-testid="deps-blocked">{open()} open</span>
+          </Show>
+        </SectionHeading>
       </Show>
       <Show when={deps().length > 0}>
-        <ul class="item-deps" data-testid="item-deps">
-          <For each={depRows.shown()}>
-            {(dep) => (
-              <li class="dep-entry" data-testid="dep-entry" data-dep={dep.number} data-ref={refName(dep)} data-done={dep.done ? "true" : "false"}>
-                {row(dep, "dep-link")}
-                <span class="spacer" />
-                <button
-                  type="button"
-                  class="chip-x"
-                  aria-label={`Remove dependency ${refName(dep)}`}
-                  data-testid="dep-remove"
-                  disabled={busy() || frozen()}
-                  onClick={() => remove(dep)}
-                >
-                  <CloseIcon />
-                </button>
-              </li>
-            )}
-          </For>
+        <ul class="column-list" data-testid="item-deps">
+          <For each={depRows.shown()}>{(dep) => row(dep, true)}</For>
         </ul>
         {depRows.more()}
       </Show>
       <Show when={adder.open()}>
-        <form class="link-form dep-form" data-testid="dep-form" data-draft ref={adder.form} onSubmit={add} onKeyDown={(e) => adder.onKeyDown(e)}>
+        <form class="link-form dep-form" hidden={p.readOnly()} data-testid="dep-form" data-draft ref={adder.form} onSubmit={add} onKeyDown={(e) => adder.onKeyDown(e)}>
           {/* Search by title, or type #12 / ops#12 as before. */}
           <ItemPicker
             rpc={p.rpc}
@@ -260,19 +235,11 @@ export function DependenciesSection(p: {
       </Show>
       {/* Like Linear's "Blocks" relations: shown only when the task blocks any. */}
       <Show when={dependents().length > 0}>
-        <div class="section-head dep-blocks-head">
-          <h3 id="item-blocks-head">
-            Blocks <span class="muted" data-testid="blocks-count">{dependents().length}</span>
-          </h3>
+        <div class="section-head blocks-head">
+          <h3 id="item-blocks-head">Blocks</h3>
         </div>
-        <ul class="item-deps" data-testid="item-blocks" aria-labelledby="item-blocks-head">
-          <For each={blockRows.shown()}>
-            {(dep) => (
-              <li class="dep-entry" data-testid="blocks-entry" data-dep={dep.number} data-ref={refName(dep)} data-done={dep.done ? "true" : "false"}>
-                {row(dep, "blocks-link")}
-              </li>
-            )}
-          </For>
+        <ul class="column-list" data-testid="item-blocks" aria-labelledby="item-blocks-head">
+          <For each={blockRows.shown()}>{(dep) => row(dep, false)}</For>
         </ul>
         {blockRows.more()}
       </Show>

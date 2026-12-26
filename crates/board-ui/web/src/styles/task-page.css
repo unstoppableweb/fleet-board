@@ -57,15 +57,11 @@
   max-width: 320px;
 }
 
-.page-crumbs > a:first-child > span,
-.prop-row > span,
-.parent-link {
+.page-crumbs > a:first-child > span {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-
-.parent-link { display: block; white-space: nowrap; }
 
 .item-page .page-head .page-crumbs .item-ref {
   flex: none;
@@ -152,31 +148,9 @@
   min-width: 0;
 }
 
-.show-more {
+.prop-row.show-more {
   align-self: flex-start;
-}
-
-/* A subscriber chip is never wider than its cell (the gutter is narrow): a long
-   name and the level wrap inside it. Here, not in item-panel.css,
-   so the first load does not grow: the chips show only in the panel. */
-.item-panel .subscribers {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-tight);
-}
-
-.item-panel .subscriber {
-  flex-wrap: wrap;
-  max-width: 100%;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-/* The dot and the name: one item that shrinks, its text wrapping beside the dot. */
-.item-panel .subscriber-name {
-  flex: 0 1 auto;
-  min-width: 0;
+  color: var(--fg-secondary);
 }
 
 /* Narrow: the gutter folds under the title as a properties strip. */

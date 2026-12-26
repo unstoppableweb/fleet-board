@@ -3,3 +3,4 @@
 export { default } from "./PropertyMenu";
 export { pickerController } from "./picker";
 export { pick, shown } from "./queue";
+export { PanelMenu } from "./SubscriberMenu";

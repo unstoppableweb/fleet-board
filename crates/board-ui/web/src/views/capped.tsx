@@ -1,29 +1,40 @@
-// A list capped at a few rows with "Show N more": the task page's
-// gutter keeps its relationship lists short, as Linear's sidebar does.
-import { createSignal, Show, type Accessor, type JSX } from "solid-js";
+// Keep long lists short while leaving every row reachable.
+import { createMemo, createSignal, Show, type Accessor } from "solid-js";
+import { ChevronDownIcon } from "../ui/icons";
+import { keepListFocus } from "../ui/layers";
 
-/**
- * The rows of `items` to show: the first `cap` until expanded, every row
- * without a cap. `hidden` is how many the cap holds back.
- */
-export function capped<T>(items: Accessor<readonly T[]>, cap: Accessor<number | undefined>): { shown: Accessor<readonly T[]>; hidden: Accessor<number>; more: () => JSX.Element } {
+export const GUTTER_LIST_CAP = 5;
+
+const rowKey = (row: unknown): unknown => row && typeof row === "object" && "id" in row ? row.id : row;
+export function capped<T>(items: Accessor<readonly T[]>, keep?: Accessor<T | undefined>, key: (row: T) => unknown = rowKey) {
   const [open, setOpen] = createSignal(false);
-  // A cap only ever hides two or more rows: "Show 1 more" would save no space.
-  const limit = (): number => {
-    const most = cap();
-    return most === undefined || open() || items().length <= most + 1 ? Number.POSITIVE_INFINITY : most;
-  };
-  const shown = (): readonly T[] => {
+  let expanded = false;
+  const end = document.createComment("");
+  let button: HTMLButtonElement | undefined;
+  const shown = createMemo<readonly T[]>((before) => {
     const all = items();
-    return all.length > limit() ? all.slice(0, limit()) : all;
+    const active = document.activeElement;
+    const list = end.previousElementSibling; // The marker stays after the list even without Show more.
+    const at = Array.from(list?.children ?? []).findIndex((row) => row.contains(active));
+    const next = at < 0 || at >= before.length ? -1 : all.findIndex((row) => key(row) === key(before[at]!));
+    const held = keep?.();
+    expanded ||= next >= GUTTER_LIST_CAP || (held !== undefined && all.indexOf(held) >= GUTTER_LIST_CAP);
+    if (list && (at >= 0 || active === button)) {
+      const index = active === button ? GUTTER_LIST_CAP : next < 0 ? at : next;
+      keepListFocus(list, at, index, list.closest<HTMLElement>(".item-panel"));
+    }
+    return open() || expanded ? all : all.slice(0, GUTTER_LIST_CAP);
+  }, []);
+  const extra = () => items().length - shown().length;
+  return {
+    shown,
+    more: () => (
+      <>{end}<Show when={extra() > 0}>
+        <button type="button" class="prop-row prop-btn show-more" data-testid="show-more"
+          ref={button} onClick={() => setOpen(true)}>
+          <ChevronDownIcon />Show {extra()} more
+        </button>
+      </Show></>
+    ),
   };
-  const hidden = (): number => items().length - shown().length;
-  const more = (): JSX.Element => (
-    <Show when={hidden() > 0}>
-      <button type="button" class="tool show-more" data-testid="show-more" onClick={() => setOpen(true)}>
-        Show {hidden()} more
-      </button>
-    </Show>
-  );
-  return { shown, hidden, more };
 }

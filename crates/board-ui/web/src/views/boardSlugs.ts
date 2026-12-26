@@ -8,22 +8,22 @@
 import { createSignal } from "solid-js";
 import type { Rpc } from "../api/types";
 
-export type BoardSlugs = (board: string) => string | undefined;
+export type BoardSlugs = (board: string, field?: "slug" | "name") => string | undefined;
 
-export function createBoardSlugs(rpc: Rpc, own: () => { id: string; slug: string } | null): BoardSlugs {
+export function createBoardSlugs(rpc: Rpc, own: () => { id: string; slug: string; name?: string } | null): BoardSlugs {
   const [tick, setTick] = createSignal(0);
-  const slugs = new Map<string, string>();
+  const slugs = new Map<string, { slug: string; name: string }>();
   const asked = new Set<string>();
-  return (board) => {
+  return (board, field = "slug") => {
     const current = own();
-    if (current?.id === board) return current.slug;
+    if (current?.id === board) return current[field];
     tick();
-    const slug = slugs.get(board);
-    if (slug === undefined && !asked.has(board)) {
+    const slug = slugs.get(board)?.[field];
+    if (field === "slug" && slug === undefined && !asked.has(board)) {
       asked.add(board);
       rpc("get_board", { board }).then(
         (info) => {
-          slugs.set(board, info.board.slug);
+          slugs.set(board, info.board);
           setTick((n) => n + 1);
         },
         () => undefined,

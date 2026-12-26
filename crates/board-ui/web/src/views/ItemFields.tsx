@@ -7,17 +7,22 @@
 // a value starts from its projection (`tokenProjection.ts`): a token shows as
 // a marker, and a save puts each marker left back as its token.
 //
+// The panel loads this section when the item has a field or the viewer
+// chooses "Add field".
 import { createSignal, For, Show, type JSX } from "solid-js";
-import { Button } from "../ui/Button";
-import { onItemAction, type ItemActionRequest } from "./itemActions";
-import { addForm, SectionAdd } from "./addForm";
+import { Button, IconButton } from "../ui/Button";
+import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
+import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import { uid } from "../ui/ids";
 import { fieldEntries, fieldKeyError, fieldSetError, fieldValueError, MAX_FIELD_KEY_LEN, MAX_FIELD_VALUE_CHARS } from "../itemFields";
 import { errorCode, FieldChangedError, type ItemController } from "../store/itemController";
 import { redactText } from "../safeLinks";
-import { CloseIcon } from "../ui/icons";
+import { navIcon } from "../ui/icons";
 import { projectTokens, type Projection } from "../tokenProjection";
 import { TokenNote } from "./TokenNote";
+import { capped, GUTTER_LIST_CAP } from "./capped";
+
+const EditIcon = (): JSX.Element => navIcon("m3 11 7.5-7.5 2 2L5 13H3ZM9.5 4.5l2 2");
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -37,6 +42,7 @@ export function ItemFieldsSection(p: {
   track: () => void;
   write: Write;
   frozen: () => boolean;
+  readOnly: () => boolean;
   action: ItemActionRequest;
 }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
@@ -65,7 +71,15 @@ export function ItemFieldsSection(p: {
   const entries = (): Array<[string, string]> => fieldEntries(fields());
   // Rows are keyed by field key (a string, compared by value), so an
   // unrelated card update does not rebuild them and interrupt an edit.
-  const keys = (): string[] => entries().map(([key]) => key);
+  const editKey = () => editing()?.key;
+  const keys = (): string[] => {
+    const list = entries().map(([key]) => key);
+    const held = editKey();
+    if (held !== undefined && !list.includes(held)) list.push(held);
+    return list;
+  };
+  const rows = capped(keys, editKey);
+  let addButton: HTMLButtonElement | undefined;
   const valueOf = (key: string): string => fields()?.[key] ?? "";
 
   /** Runs a field write; an inline refusal keeps the form open, anything else is the panel's notice. */
@@ -127,90 +141,93 @@ export function ItemFieldsSection(p: {
       setInvalid(refusal);
       return;
     }
-    send("save the field", () => p.controller.setField(edit.key, value, edit.base), () => setEditing(null));
+    send("save the field", () => p.controller.setField(edit.key, value, edit.base), () => closeEdit());
+  };
+
+  let restoreEdit: (() => void) | undefined;
+  const closeEdit = (): void => {
+    setEditing(null);
+    setInvalid(null);
+    restoreEdit?.();
   };
 
   const remove = (key: string, value: string): void => {
     send("remove the field", () => p.controller.unsetField(key, value), () => {
-      if (editing()?.key === key) setEditing(null);
+      if (editing()?.key === key) closeEdit();
+      restoreItemFocus(addButton);
     });
   };
 
   return (
-    <section class="item-section" aria-labelledby="item-fields-head" data-testid="fields-section" hidden={entries().length === 0 && !adding()}>
-      <div class="section-head">
-        <h3 id="item-fields-head">
-          Fields <span class="muted" data-testid="fields-count">{entries().length}</span>
-        </h3>
-        <span class="spacer" />
+    <section class="item-section" aria-labelledby="item-fields-head" data-testid="fields-section" hidden={!keys().length && !adding()}>
+      <SectionHeading id="item-fields-head" action={
         <Show when={!frozen() && entries().length > 0}>
-          <SectionAdd label="Add field" testid="field-add" adder={adder} click={() => { prepareAdd(); adder.toggle(); }} />
+          <SectionAdd label="Add field" testid="field-add" adder={adder} button={(el) => (addButton = el)} click={() => { prepareAdd(); adder.toggle(); }} />
         </Show>
-      </div>
-      <Show when={entries().length > 0}>
-        <ul class="item-fields" data-testid="item-fields">
-          <For each={keys()}>
-            {(key) => (
-              <li class="field-entry" data-testid="field-entry" data-key={redactText(key)}>
-                <span class="field-key" data-testid="field-key">
-                  {redactText(key)}
-                </span>
-                <Show
-                  when={editing()?.key === key}
-                  fallback={
-                    <>
-                      <span class="field-value" data-testid="field-value" title={redactText(valueOf(key))}>
-                        {redactText(valueOf(key))}
-                      </span>
-                      <Button size="sm" class="field-edit" aria-label={redactText(`Edit field ${key}`)} testid="field-edit" disabled={busy() || frozen()} onClick={() => startEdit(key, valueOf(key))}>
-                        Edit
-                      </Button>
-                    </>
-                  }
-                >
-                  <form class="link-form field-edit-form" data-testid="field-edit-form" onSubmit={save}>
-                    <input
-                      type="text"
-                      aria-label={redactText(`Value of ${key}`)}
-                      aria-describedby={(editing()?.shown.hidden ?? 0) > 0 ? noteId : undefined}
-                      data-testid="field-edit-value"
-                      maxLength={MAX_FIELD_VALUE_CHARS * 2}
-                      aria-invalid={invalid() !== null}
-                      value={draft()}
-                      onInput={(e) => {
-                        setDraft(e.currentTarget.value);
-                        setInvalid(null);
-                      }}
-                    />
-                    <Button variant={frozen() ? "secondary" : "primary"} size="sm" type="submit" testid="field-save" disabled={busy() || frozen() || draft().trim() === ""}>
-                      {busy() ? "Saving…" : "Save"}
-                    </Button>
-                    <Button variant="secondary" size="sm" testid="field-cancel" onClick={() => {
-                        setEditing(null);
-                        setInvalid(null);
-                      }}>
-                      Cancel
-                    </Button>
-                  </form>
-                  <TokenNote id={noteId} hidden={editing()?.shown.hidden ?? 0} />
-                </Show>
-                <button
-                  type="button"
-                  class="chip-x"
-                  aria-label={redactText(`Remove field ${key}`)}
-                  data-testid="field-remove"
-                  disabled={busy() || frozen()}
-                  onClick={() => remove(key, valueOf(key))}
-                >
-                  <CloseIcon />
-                </button>
-              </li>
-            )}
+      }>
+        Fields <span class="muted" classList={{ "sr-only": entries().length <= GUTTER_LIST_CAP }} data-testid="fields-count">{entries().length}</span>
+      </SectionHeading>
+      <Show when={keys().length > 0}>
+        <ul class="column-list item-field-list" data-testid="item-fields">
+          <For each={rows.shown()}>
+            {(key) => {
+              let editInput: HTMLInputElement | undefined;
+              let editButton: HTMLButtonElement | undefined;
+              return (
+                <ColumnRow class="field-entry" testid="field-entry" data={{ key: redactText(key) }}
+                  disabled={busy() || frozen()} readOnly={p.readOnly()} remove={editing()?.key !== key ? {
+                    label: redactText(`Remove field ${key}`), testid: "field-remove", click: () => remove(key, valueOf(key)),
+                  } : undefined}>
+                  <div class="field-content">
+                    <div class="field-key" data-testid="field-key">{redactText(key)}</div>
+                    <Show when={!p.readOnly() && editing()?.key === key} fallback={
+                      <div class="field-value" data-testid="field-value">{redactText(valueOf(key))}</div>
+                    }>
+                      <form class="link-form field-edit-form" data-testid="field-edit-form" data-draft onSubmit={save}
+                        onKeyDown={(e) => {
+                          if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
+                          e.preventDefault();
+                          closeEdit();
+                        }}>
+                        <input
+                          ref={editInput}
+                          type="text"
+                          aria-label={redactText(`Value of ${key}`)}
+                          aria-describedby={(editing()?.shown.hidden ?? 0) > 0 ? noteId : undefined}
+                          data-testid="field-edit-value"
+                          maxLength={MAX_FIELD_VALUE_CHARS * 2}
+                          aria-invalid={invalid() !== null}
+                          value={draft()}
+                          onInput={(e) => {
+                            setDraft(e.currentTarget.value);
+                            setInvalid(null);
+                          }}
+                        />
+                        <TokenNote id={noteId} hidden={editing()?.shown.hidden ?? 0} />
+                        <Button variant={frozen() ? "secondary" : "primary"} size="sm" type="submit" testid="field-save" disabled={busy() || frozen() || draft().trim() === ""}>
+                          {busy() ? "Saving…" : "Save"}
+                        </Button>
+                        <Button size="sm" testid="field-cancel" onClick={closeEdit}>Cancel</Button>
+                      </form>
+                    </Show>
+                  </div>
+                  <Show when={!p.readOnly() && editing()?.key !== key}>
+                    <IconButton ref={(el) => (editButton = el)} size="sm" class="row-action" icon={EditIcon}
+                      label={redactText(`Edit field ${key}`)} testid="field-edit" disabled={busy() || frozen()} onClick={() => {
+                        restoreEdit = () => restoreItemFocus(editButton?.isConnected ? editButton : addButton);
+                        startEdit(key, valueOf(key));
+                        queueMicrotask(() => editInput?.focus());
+                      }} />
+                  </Show>
+                </ColumnRow>
+              );
+            }}
           </For>
         </ul>
+        {rows.more()}
       </Show>
       <Show when={adding()}>
-        <form class="link-form field-form" data-testid="field-form" data-draft ref={adder.form} onSubmit={add} onKeyDown={(e) => adder.onKeyDown(e)}>
+        <form class="link-form field-form" hidden={p.readOnly()} data-testid="field-form" data-draft ref={adder.form} onSubmit={add} onKeyDown={(e) => adder.onKeyDown(e)}>
           <input
             type="text"
             class="field-key-input"

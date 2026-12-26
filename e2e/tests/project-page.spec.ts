@@ -9,7 +9,7 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await page.setViewportSize({ width: 1440, height: 900 });
   const state = readState();
   const board = await createBoard(state, "launch");
-  const owners = [await newAgent(state, "ada"), await newAgent(state, "kai"), await newAgent(state, "lin")];
+  const owners = [await newAgent(state, "ada", "agent", "Release team"), await newAgent(state, "kai", "agent", "Release team"), await newAgent(state, "lin")];
   const { project, tasks } = await seedProject(state, board, owners);
   const first = tasks[0].item;
   const address = `${boardUrl(state, board, "project")}/i/${project.item.number}`;
@@ -33,6 +33,9 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await expect(gutter.getByTestId("item-board")).toHaveAttribute("href", new URL(boardUrl(state, board, "project")).hash);
   const assignees = page.getByTestId("assignee-row");
   await expect(assignees).toHaveCount(4);
+  for (const { agent } of owners.slice(0, 2)) {
+    await expect(assignees.filter({ hasText: `Release team (@${agent.name})` })).toHaveCount(1);
+  }
   await expect(assignees.last()).toHaveAttribute("data-agent", "none");
   await expect(assignees.last()).toContainText("3");
 

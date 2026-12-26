@@ -103,17 +103,23 @@ function Layer(props: PopoverProps): JSX.Element {
     frame = requestAnimationFrame(update);
   };
   createEffect(() => {
+    const anchor = props.anchor();
     // Placed once it has a size, then kept in place as the page scrolls or resizes.
     queueMicrotask(update);
     window.addEventListener("resize", schedule);
     window.addEventListener("scroll", schedule, true);
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(schedule);
     if (el !== undefined) observer?.observe(el);
+    if (anchor instanceof Element) observer?.observe(anchor);
+    const layout = anchor instanceof Element && anchor.closest(".item-panel, .ui-popover");
+    const mutations = new MutationObserver(schedule);
+    if (layout) mutations.observe(layout, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "style", "class"] });
     onCleanup(() => {
       cancelAnimationFrame(frame);
       window.removeEventListener("resize", schedule);
       window.removeEventListener("scroll", schedule, true);
       observer?.disconnect();
+      mutations.disconnect();
     });
   });
 

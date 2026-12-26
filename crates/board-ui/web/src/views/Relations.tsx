@@ -1,4 +1,4 @@
-// The item panel's "Relations" section (tasks only; manifest feature
+// The item panel's Related and duplicate sections (tasks only; manifest feature
 // `item.relations`), its own lazy chunk: "Duplicates #7 Title", "Is
 // duplicated by …" and "Is related to …" (each a link to that task's panel,
 // on its own board when it is elsewhere), add and remove for related tasks,
@@ -9,21 +9,22 @@
 // `task.cross_board_dependencies`). The lists come from the item
 // store, reconciled by seq (`store/item.ts`); writes follow the panel's rules
 // (`write`: disabled while a reload is pending, failures as its notice).
-import { createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
-import type { ItemCard, MarkDuplicateResult, RelatedItem, Rpc } from "../api/types";
+import type { ItemCard, RelatedItem, Rpc } from "../api/types";
 import { MAX_RELATIONS } from "../api/types";
 import { itemHash } from "../route";
-import { parseTask, pickedTaskRef, relatedRef, relationMembershipRefusal, repointRefusal, type TypedTask } from "../relations";
+import { parseTask, pickedTaskRef, relatedRef, relationMembershipRefusal, type TypedTask } from "../relations";
 import { errorCode, errorReason, isNotMember, type ItemController } from "../store/itemController";
 import type { ItemPickerProps } from "./ItemPicker";
-import type { MarkError } from "./relationPicker";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { capped } from "./capped";
-import { addForm, SectionAdd } from "./addForm";
-import { dismissPending, onItemAction, type ItemActionRequest } from "./itemActions";
-import { CloseIcon } from "../ui/icons";
+import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
+import { dismissPending, onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
+import { TaskReference } from "./TaskReference";
+import { knownBoardName } from "./BoardPicker";
+import { useBoardLabel } from "./Activity";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -38,7 +39,7 @@ export interface RelationsProps {
   addressBoard?: string;
   boardId: string;
   /** Another board's slug, when known. */
-  boardSlug: (board: string) => string | undefined;
+  boardSlug: (board: string, field?: "slug" | "name") => string | undefined;
   /** This task's number. */
   number: number;
   /** The daemon has `task.cross_board_dependencies`: dependents may move to another board's canonical. */
@@ -47,8 +48,7 @@ export interface RelationsProps {
   titleSearch?: boolean;
   /** For the pickers' title search. */
   rpc: Rpc;
-  /** Rows a list shows before "Show N more" (the task page's gutter); none: every row. */
-  cap?: number;
+  readOnly: () => boolean;
 }
 
 function details(error: unknown): Record<string, unknown> {
@@ -64,8 +64,10 @@ function details(error: unknown): Record<string, unknown> {
  * every panel; a failed load is forgotten, so the next try imports again.
  */
 type PickerModule = typeof import("./relationPicker");
+type DuplicateModule = typeof import("./DuplicateEditor");
 let pickerModule: PickerModule | undefined;
 let pickerPending: Promise<PickerModule> | undefined;
+let duplicatePending: Promise<DuplicateModule> | undefined;
 
 function loadPicker(): Promise<PickerModule> {
   pickerPending ??= import("./relationPicker").then(
@@ -78,21 +80,23 @@ function loadPicker(): Promise<PickerModule> {
   return pickerPending;
 }
 
+function loadDuplicate(): Promise<DuplicateModule> {
+  duplicatePending ??= import("./DuplicateEditor").catch((error: unknown) => {
+    duplicatePending = undefined;
+    throw error;
+  });
+  return duplicatePending;
+}
+
 export default function RelationsSection(p: RelationsProps): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [relateInput, setRelateInput] = createSignal("");
   const adder = addForm();
   const [relateError, setRelateError] = createSignal<string | null>(null);
   const duplicate = addForm();
-  const marking = duplicate.open;
-  const [markInput, setMarkInput] = createSignal("");
-  let markPicked: string | undefined;
-  const [repoint, setRepoint] = createSignal(false);
-  /** A refused mark in words, with the task to retry with when the refusal names one (a chain). */
-  const [markError, setMarkError] = createSignal<MarkError>(null);
-  const [markDone, setMarkDone] = createSignal<string[] | null>(null);
   /** The picker's module once loaded; a form shows only with it. */
   const [picker, setPicker] = createSignal<PickerModule | undefined>(pickerModule);
+  const [editor, setEditor] = createSignal<DuplicateModule["DuplicateEditor"]>();
   const [pickerFailed, setPickerFailed] = createSignal(false);
   let alive = true;
   /** The section, for the outside press and the focus that leaves it while an open waits for the picker. */
@@ -101,6 +105,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   let relateButton: HTMLElement | undefined;
   /** Ends the open that waits for the picker, if one does. */
   let stopWaiting: (() => void) | undefined;
+  createEffect(() => { if (p.frozen()) stopWaiting?.(); });
   onCleanup(() => {
     alive = false;
     stopWaiting?.();
@@ -114,13 +119,13 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
    * viewer asked, so a form opened late does not take the focus from where the
    * viewer moved on to (as `addForm.openPolitely`).
    */
-  const withPicker = (open: (focused: boolean) => void, opener: HTMLElement | undefined): void => {
+  const withPicker = (open: (focused: boolean) => void, opener: HTMLElement | undefined, marking = false): void => {
     setPickerFailed(false);
-    if (picker() !== undefined) return open(true);
+    stopWaiting?.();
+    if (picker() && (!marking || editor())) return open(true);
     const asked = document.activeElement;
     // Until the picker is there, Escape, a press outside the section or focus leaving it cancels the open
     // (as the due date's does), and a cancelled open never shows its form when the picker arrives.
-    stopWaiting?.();
     let waiting = true;
     const stop = dismissPending(opener, () => { waiting = false; },
       (node) => section?.contains(node) === true || opener?.contains(node) === true);
@@ -130,10 +135,11 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
       if (stopWaiting === done) stopWaiting = undefined;
     };
     stopWaiting = done;
-    loadPicker().then(
-      (module) => {
+    Promise.all([loadPicker(), marking ? loadDuplicate() : undefined]).then(
+      ([module, duplicateModule]) => {
         if (!alive) return;
         setPicker(() => module);
+        if (duplicateModule) setEditor(() => duplicateModule.DuplicateEditor);
         if (waiting && !p.frozen()) open(document.activeElement === asked);
         done();
       },
@@ -146,14 +152,13 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     );
   };
   const toggleRelate = (): void => {
-    if (adder.open()) return adder.toggle();
     withPicker((focused) => (focused ? adder.toggle() : adder.openPolitely()), relateButton);
   };
   onItemAction(p.action, "relate", p.frozen, (trigger) => {
     withPicker(() => adder.openPolitely(trigger), trigger);
   });
   onItemAction(p.action, "duplicate", p.frozen, (trigger) => {
-    withPicker(() => duplicate.openPolitely(trigger), trigger);
+    withPicker(() => duplicate.openPolitely(trigger), trigger, true);
   });
   const preloadOn = (el: HTMLElement): void => {
     el.addEventListener("pointerenter", preload);
@@ -191,8 +196,8 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     p.track();
     return p.controller.store.relations;
   };
-  const duplicateRows = capped(() => relations().duplicates, () => p.cap);
-  const relatedRows = capped(() => relations().related, () => p.cap);
+  const duplicateRows = capped(() => relations().duplicates);
+  const relatedRows = capped(() => relations().related);
   const card = (): ItemCard | null => {
     p.track();
     return p.controller.store.card;
@@ -277,83 +282,26 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
       })
       .then((ok) => {
         if (ok && refused !== null) setRelateError(refused);
+        restoreItemFocus(relateButton?.isConnected ? relateButton : section?.closest<HTMLElement>(".item-panel") ?? undefined);
       });
   };
 
-  const mark = (e?: SubmitEvent, override?: TypedTask): void => {
-    e?.preventDefault();
-    const loaded = picker();
-    if (!loaded || busy() || frozen()) return;
-    const typed = override ?? parseTask(markPicked ?? markInput(), p.slug(), p.addressBoard);
-    if (typed === null) return void setMarkError({ text: "Enter the task this one duplicates, like #12 or board#12." });
-    if (override === undefined && typed.board === null && typed.number === p.number) return void setMarkError({ text: "A task cannot duplicate itself." });
-    const local = repointRefusal(typed, repoint(), p.crossBoard === true);
-    if (local !== null) return void setMarkError({ text: local });
-    setMarkError(null);
-    setMarkDone(null);
-    const owner = card()?.owner;
-    const target = override === undefined && markPicked !== undefined ? markInput() : typedName(typed);
-    const { markRefusal, summary } = loaded.duplicateFeedback(p, { name, details, otherBoard, markError, setMarkError });
-    let done: MarkDuplicateResult | null = null;
-    let refused: ReturnType<typeof markError> = null;
-    void p
-      .write("mark the duplicate", setBusy, async () => {
-        try {
-          done = await p.controller.markDuplicate(typed.ref, { repointDeps: repoint(), ifOwner: owner === undefined ? null : { id: owner.id, name: owner.name } });
-        } catch (error) {
-          refused = markRefusal(error, target, typed);
-          if (refused === null) throw error;
-        }
-      })
-      .then((ok) => {
-        if (!ok) return;
-        if (refused !== null) return void setMarkError(refused);
-        if (done !== null) {
-          setMarkDone(summary(done));
-          markPicked = undefined;
-          setMarkInput("");
-          setRepoint(false);
-          duplicate.close();
-        }
-      });
-  };
-
-  const Row = (q: { item: RelatedItem | { id: string; board_id: string; number: number; title?: string }; kind: string; remove?: () => void }): JSX.Element => (
-    <li class="dep-entry" data-testid="rel-entry" data-kind={q.kind} data-ref={name(q.item)} data-done={"status_category" in q.item && q.item.status_category === "done" ? "true" : "false"}>
-      <a class="dep-link" href={href(q.item)} data-testid="rel-link">
-        {redactText(`${name(q.item)} ${q.item.title ?? ""}`)}
-      </a>
-      <Show when={"status_category" in q.item ? q.item.status_category : undefined}>
-        {(category) => (
-          <span class="status-chip" data-category={category()}>
-            {category()}
-          </span>
-        )}
-      </Show>
-      <span class="spacer" />
-      <Show when={q.remove}>
-        {(remove) => (
-          <button type="button" class="chip-x" aria-label={`Unrelate ${name(q.item)}`} data-testid="rel-remove" disabled={busy() || frozen()} onClick={() => remove()()}>
-            <CloseIcon />
-          </button>
-        )}
-      </Show>
-    </li>
+  const boardLabel = useBoardLabel();
+  const otherName = (id: string): string => boardLabel(id, knownBoardName(p.rpc, id) ?? p.boardSlug(id, "name") ?? slugOf(id) ?? "") || "Another board";
+  const Row = (q: { item: Omit<RelatedItem, "title"> & { title?: string }; kind: string; remove?: () => void }): JSX.Element => (
+    <ColumnRow testid="rel-entry" data={{ kind: q.kind, ref: name(q.item), done: q.item.status_category === "done" }}
+      disabled={busy() || frozen()} readOnly={p.readOnly()} remove={q.remove ? {
+      label: redactText(`Unrelate ${name(q.item)}`), testid: "rel-remove", click: q.remove,
+    } : undefined}>
+      <TaskReference href={href(q.item)} reference={q.item.board_id === p.boardId ? p.slug() + name(q.item) : name(q.item)}
+        title={q.item.title} board={q.item.board_id === p.boardId ? undefined : otherName(q.item.board_id)}
+        category={q.item.status_category} status={q.item.status_category === "unknown" ? undefined : q.item.status_category} testid="rel-link" />
+    </ColumnRow>
   );
 
   return (
-    <section class="item-section" aria-labelledby="item-rel-head" data-testid="relations-section" ref={section}
-      hidden={!duplicateOf() && !relations().related.length && !relations().duplicates.length && !adder.open() && !marking() && !markDone() && !pickerFailed()}>
-      <div class="section-head">
-        <h3 id="item-rel-head">Relations</h3>
-        <span class="spacer" />
-        <Show when={!frozen() && (adder.open() || relations().related.length || relations().duplicates.length || duplicateOf())}>
-          <SectionAdd label="Relate" testid="relate-open" adder={adder} button={(el) => {
-            relateButton = el;
-            preloadOn(el);
-          }} click={toggleRelate} />
-        </Show>
-      </div>
+    <section class="item-section" aria-label="Task relations" data-testid="relations-section" ref={section}
+      hidden={!duplicateOf() && !relations().related.length && !relations().duplicates.length && !adder.open() && !duplicate.open() && !pickerFailed()}>
       <Show when={pickerFailed()}>
         <p class="notice error" role="alert" data-testid="relate-picker-failed">
           Could not load the task search. Choose Relate… or Mark as duplicate of… again to try again.
@@ -361,91 +309,50 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
       </Show>
       <Show when={duplicateOf()}>
         {(of) => (
-          <>
-            <p class="rel-group">Duplicates</p>
-            <ul class="item-deps" data-testid="rel-duplicate-of">
+          <div class="reference-group">
+            <h3 class="section-head">Duplicate of</h3>
+            <ul class="column-list" data-testid="rel-duplicate-of">
               <Row item={of()} kind="duplicates" />
             </ul>
             <p class="muted rel-hint">Closed as a duplicate. Move it out of the done statuses to reopen it.</p>
-          </>
-        )}
-      </Show>
-      <Show when={relations().duplicates.length > 0}>
-        <p class="rel-group">Is duplicated by</p>
-        <ul class="item-deps" data-testid="rel-duplicates">
-          <For each={duplicateRows.shown()}>{(item) => <Row item={item} kind="duplicated_by" />}</For>
-        </ul>
-        {duplicateRows.more()}
-      </Show>
-      <Show when={relations().related.length > 0}>
-        <p class="rel-group">Is related to</p>
-        <ul class="item-deps" data-testid="rel-related">
-          <For each={relatedRows.shown()}>{(item) => <Row item={item} kind="related" remove={() => unrelate(item)} />}</For>
-        </ul>
-        {relatedRows.more()}
-      </Show>
-      <Show when={markDone()}>
-        {(lines) => (
-          <div class="notice" role="status" data-testid="mark-done">
-            <For each={lines()}>{(line) => <div>{redactText(line)}</div>}</For>
           </div>
         )}
       </Show>
-      <Show when={marking()}>
-        <form class="link-form rel-form" data-testid="mark-form" data-draft ref={duplicate.form} onSubmit={(e) => mark(e)}
-          onKeyDown={(e) => duplicate.onKeyDown(e)}>
-          <Picker
-            label="The task this one duplicates"
-            exclude={notSelf}
-            value={markInput}
-            onValue={(text) => {
-              markPicked = undefined;
-              setMarkInput(text);
-              setMarkError(null);
-            }}
-            // A pick fills the field: marking closes this task, so "Mark duplicate" (with its
-            // "Move dependents" choice) still confirms it.
-            onPick={(ref, task) => {
-              const shown = picked(ref, task);
-              const submitted = pickedTaskRef(shown, task, p.boardId, p.addressBoard);
-              markPicked = submitted === shown ? undefined : submitted;
-              setMarkInput(shown);
-            }}
-            invalid={markError() !== null}
-            testid="mark-input"
-          />
-          <label class="rel-check">
-            <input type="checkbox" data-testid="mark-repoint" checked={repoint()} onChange={(e) => setRepoint(e.currentTarget.checked)} />
-            Move dependents to the canonical task
-          </label>
-          <Button variant={frozen() ? "secondary" : "primary"} size="sm" type="submit" testid="mark-submit" disabled={busy() || frozen() || markInput().trim() === ""}>
-            {busy() ? "Marking…" : "Mark duplicate"}
-          </Button>
-          <Button size="sm" onClick={() => duplicate.close()}>Cancel</Button>
-          <Show when={card()?.owner}>
-            {(owner) => <p class="muted rel-hint">{redactText(`This closes the task and releases @${owner().name}'s claim; subscribers follow the canonical task.`)}</p>}
-          </Show>
-        </form>
+      <Show when={relations().duplicates.length > 0}>
+        <div class="reference-group">
+          <h3 class="section-head">Duplicates</h3>
+          <ul class="column-list" data-testid="rel-duplicates">
+            <For each={duplicateRows.shown()}>{(item) => <Row item={item} kind="duplicated_by" />}</For>
+          </ul>
+          {duplicateRows.more()}
+        </div>
       </Show>
-      <Show when={markError()}>
-        {(refusal) => (
-          <p class="notice error pr-invalid" role="alert" data-testid="mark-invalid">
-            {redactText(refusal().text)}
-            <Show when={refusal().retry}>
-              {(retry) => (
-                <>
-                  {" "}
-                  <Button variant="secondary" size="sm" testid="mark-retry" disabled={busy() || frozen()} onClick={() => mark(undefined, retry().task)}>
-                    Mark as a duplicate of {retry().label}
-                  </Button>
-                </>
-              )}
+      <Show when={relations().related.length || adder.open()}>
+        <div class="reference-group">
+          <SectionHeading id="item-rel-head" action={
+            <Show when={!frozen()}>
+              <SectionAdd label="Relate" testid="relate-open" adder={adder} button={(el) => {
+                relateButton = el;
+                preloadOn(el);
+              }} click={toggleRelate} />
             </Show>
-          </p>
-        )}
+          }>Related</SectionHeading>
+          <ul class="column-list" data-testid="rel-related">
+            <For each={relatedRows.shown()}>{(item) => <Row item={item} kind="related" remove={() => unrelate(item)} />}</For>
+          </ul>
+          {relatedRows.more()}
+        </div>
+      </Show>
+      <Show when={editor()}>
+        {(loaded) => {
+          const Editor = loaded();
+          return <Editor panel={p} duplicate={duplicate} busy={busy} setBusy={setBusy}
+            Picker={Picker} card={card} name={name} otherBoard={otherBoard}
+            typedName={typedName} picked={picked} notSelf={notSelf} />;
+        }}
       </Show>
       <Show when={adder.open()}>
-        <form class="link-form rel-form" data-testid="relate-form" data-draft ref={adder.form} onSubmit={relate} onKeyDown={(e) => adder.onKeyDown(e)}>
+        <form class="link-form rel-form" hidden={p.readOnly()} data-testid="relate-form" data-draft ref={adder.form} onSubmit={relate} onKeyDown={(e) => adder.onKeyDown(e)}>
           <Picker
             label="Relate a task"
             exclude={(task) => notSelf(task) || relations().related.some((item) => item.id === task.id)}

@@ -3401,4 +3401,80 @@ describe("ItemStore: task relations reconcile by seq (phase 16)", () => {
     expect(controller.store.relations.duplicates).toEqual([]);
     expect(controller.store.relations.duplicateOf?.id).toBe("tsk_c");
   });
+
+  it("relatedItem follows live stream events and ignores an older lookup response", async () => {
+    const parentId = "tsk_parent";
+    const done = "sts_done";
+    let releaseLookup!: (value: { item: ItemDetail; cursor: Cursor }) => void;
+    let parentLookups = 0;
+    const fake = fakeRpc({
+      get_item: (params) => {
+        if (params.item === parentId) {
+          parentLookups += 1;
+          if (parentLookups === 1) return new Promise((resolve) => { releaseLookup = resolve; });
+          return { item: detail(5, "", { id: parentId, number: 1, title: "Parent after reload", status_id: done, status_category: "done" }), cursor: cursor(30) };
+        }
+        return { item: detail(1, "", { parent_id: parentId }), cursor: cursor(10) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 10),
+      item_history: () => page([], 10),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    await settle();
+    expect(controller.relatedItem(parentId)).toBeUndefined();
+    // A newer board-stream move arrives while the first lookup is still in flight.
+    controller.applyEvent(event(12, "item_moved", {
+      item: card(3, { id: parentId, number: 1, title: "Parent", status_id: done, status_category: "done" }),
+    }, { item: parentId }));
+    expect(controller.relatedItem(parentId)).toMatchObject({ board_id: boardId, number: 1, title: "Parent", status_id: done, status_category: "done" });
+    // The earlier lookup answers with an older version and status: it must not overwrite the live state.
+    releaseLookup({ item: detail(2, "", { id: parentId, number: 1, title: "Parent", status_id: todo, status_category: "queued" }), cursor: cursor(11) });
+    await settle();
+    expect(controller.relatedItem(parentId)?.status_id).toBe(done);
+    expect(controller.relatedItem(parentId)?.status_category).toBe("done");
+    // A live rename without status_category keeps the held category for the same status.
+    controller.applyEvent(event(13, "item_updated", {
+      item: card(4, { id: parentId, number: 1, title: "Parent renamed", status_id: done }),
+    }, { item: parentId }));
+    expect(controller.relatedItem(parentId)).toMatchObject({ board_id: boardId, number: 1, title: "Parent renamed", status_id: done, status_category: "done" });
+    // A reload adopts a new timeline and reads the parent again.
+    await controller.load();
+    expect(controller.relatedItem(parentId)).toBeUndefined();
+    await settle();
+    expect(controller.relatedItem(parentId)?.title).toBe("Parent after reload");
+  });
+
+  it("restarts pending parent and project lookups when a reload fails", async () => {
+    const pending = ["tsk_parent", "prj_project"];
+    const releases = new Map<string, (value: { item: ItemDetail; cursor: Cursor }) => void>();
+    let failReload = false;
+    const result = (id: string, title: string, seq: number) => ({ item: detail(seq, "", { id, title }), cursor: cursor(seq) });
+    const fake = fakeRpc({
+      get_item: ({ item }) => {
+        const id = String(item);
+        if (pending.includes(id)) {
+          if (!releases.has(id)) return new Promise((resolve) => releases.set(id, resolve));
+          return result(id, "Fresh reference", 20);
+        }
+        if (failReload) throw new Error("Refresh failed");
+        return { item: detail(1, "", { parent_id: pending[0], project_id: pending[1] }), cursor: cursor(10) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 10),
+      item_history: () => page([], 10),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    for (const id of pending) expect(controller.relatedItem(id)).toBeUndefined();
+    failReload = true;
+    await expect(controller.load()).rejects.toThrow("Refresh failed");
+    for (const id of pending) {
+      expect(controller.relatedItem(id)).toBeUndefined();
+      releases.get(id)?.(result(id, "Stale reference", 30));
+    }
+    await settle();
+    for (const id of pending) expect(controller.relatedItem(id)?.title).toBe("Fresh reference");
+  });
 });

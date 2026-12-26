@@ -84,6 +84,7 @@ export function pageLink(hash: string): string {
 
 export type CopyAction = "copy-ref" | "copy-branch" | "copy-link";
 type ActionProps = {
+  parentWaiting: () => boolean;
   disabled: () => boolean;
   available: (action: ItemAction) => boolean;
   act: (action: ItemAction, trigger: HTMLElement) => void;
@@ -140,7 +141,7 @@ export function ItemActionsTrigger(p: ActionProps & { copy?: (id: CopyAction) =>
       <Show when={open() ? menu() : undefined}>
         {(loaded) => {
           const Menu = loaded();
-          return <Menu anchor={() => trigger} close={close} available={p.available}
+          return <Menu anchor={() => trigger} close={close} available={p.available} parentWaiting={p.parentWaiting}
             act={(id) => p.act(id, trigger)} copy={p.copy} />;
         }}
       </Show>

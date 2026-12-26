@@ -42,6 +42,7 @@ import { createWaitingState, reduceWaiting, waitingEventCard, type WaitingInput 
 import { Button } from "../ui/Button";
 import { Badge } from "../ui/Marker";
 import { bridge } from "./bridge";
+import { knownBoardName } from "./BoardPicker";
 import { Entries } from "./entries";
 import { minuteNow } from "./clock";
 import { ago, type InboxUi } from "./Inbox";
@@ -873,7 +874,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                   addressBoard={opened.boardId}
                   waitingSlug={waitingSlug}
                   slug={() => slugOf(opened.boardId) ?? opened.boardId}
-                  boardSlug={(bid) => feed.slug(bid)}
+                  boardSlug={(bid, field) => knownBoardName(props.client.rpc, bid, field ?? "slug") ?? feed.slug(bid, field)}
                   rpc={paneRpc}
                   agents={agents}
                   presence={props.presence}

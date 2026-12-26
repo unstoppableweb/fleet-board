@@ -4,7 +4,7 @@
 // open after an add, so several go in a row; Escape in the form (a field's own
 // Escape, such as an open result list, comes first) hides it and gives the focus
 // back to the button, and never closes the panel under it (`data-draft` on the form).
-import { createSignal, type Accessor, type JSX } from "solid-js";
+import { createRenderEffect, createSignal, Show, type Accessor, type JSX } from "solid-js";
 import { IconButton } from "../ui/Button";
 import { CloseIcon, PlusIcon } from "../ui/icons";
 
@@ -76,4 +76,44 @@ export function SectionAdd(p: {
   return <IconButton size="sm" label={p.adder.open() ? "Close form" : p.label} icon={p.adder.open() ? CloseIcon : PlusIcon}
     ref={(el) => { p.adder.button(el); p.button?.(el); }} testid={p.testid} aria-expanded={p.adder.open()}
     onClick={() => (p.click ?? p.adder.toggle)()} />;
+}
+
+export function SectionHeading(p: { id?: string; children: JSX.Element; action?: JSX.Element }): JSX.Element {
+  return <div class="section-head"><h3 id={p.id}>{p.children}</h3><span class="spacer" />{p.action}</div>;
+}
+
+export function SectionRemove(p: {
+  label: string;
+  testid?: string;
+  readOnly?: boolean;
+  disabled: boolean;
+  onClick: () => void;
+}): JSX.Element {
+  return <Show when={!p.readOnly}>
+    <IconButton class="row-action" size="sm" label={p.label} icon={CloseIcon} testid={p.testid}
+      disabled={p.disabled} onClick={() => p.onClick()} />
+  </Show>;
+}
+
+export function ColumnRow(p: {
+  class?: string;
+  testid: string;
+  data: Record<string, string | number | boolean | undefined>;
+  children: JSX.Element;
+  remove?: { label: string; testid: string; click: () => void };
+  disabled?: boolean;
+  readOnly?: boolean;
+}): JSX.Element {
+  return <li ref={(el) => createRenderEffect(() => {
+    for (const [key, value] of Object.entries(p.data)) {
+      if (value === undefined) el.removeAttribute(`data-${key}`);
+      else el.setAttribute(`data-${key}`, String(value));
+    }
+  })} class={p.class ? `column-row ${p.class}` : "column-row"} data-testid={p.testid}>
+    {p.children}
+    <Show when={p.remove}>
+      {(remove) => <SectionRemove label={remove().label} testid={remove().testid} onClick={remove().click}
+        disabled={p.disabled ?? false} readOnly={p.readOnly} />}
+    </Show>
+  </li>;
 }

@@ -11,8 +11,8 @@
       "function-disallowed-list": 1
     },
     "crates/board-ui/web/src/styles/presence.css": {
-      "declaration-property-value-allowed-list": 6,
-      "fleet/token-vars": 9
+      "declaration-property-value-allowed-list": 2,
+      "fleet/token-vars": 6
     },
     "crates/board-ui/web/src/views/Column.tsx": {
       "fleet-design/no-inline-style-design": 1

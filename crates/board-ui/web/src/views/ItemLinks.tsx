@@ -4,15 +4,17 @@ import { countEdits, registerDraft } from "../navGuard";
 import { accessLink, redactText, safeHref, shownTarget, UNLINKED_TITLE } from "../safeLinks";
 import type { ItemController } from "../store/itemController";
 import { Button } from "../ui/Button";
-import { onItemAction, type ItemActionRequest } from "./itemActions";
-import { addForm, SectionAdd } from "./addForm";
-import { CloseIcon } from "../ui/icons";
+import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
+import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
+import { LinkIcon } from "../ui/icons";
+
+import { capped } from "./capped";
 
 export { PullRequestsSection } from "./PullRequestsSection";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
-export default function ItemLinks(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean; action: ItemActionRequest }): JSX.Element {
+export default function ItemLinks(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean; readOnly: () => boolean; action: ItemActionRequest }): JSX.Element {
   const store = p.controller.store;
   const frozen = p.frozen;
   const [busy, setBusy] = createSignal(false);
@@ -28,6 +30,8 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
     p.track();
     return store.links;
   };
+  const rows = capped(links, undefined, (link) => `${link.kind}:${link.target}`);
+  let addButton: HTMLButtonElement | undefined;
   const add = (e: SubmitEvent): void => {
     e.preventDefault();
     const value = target().trim();
@@ -41,18 +45,19 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
       adder.close();
     });
   };
+  const remove = (link: Link): void => {
+    void p.write("remove the link", setBusy, () => p.controller.removeLink(link)).then(() => restoreItemFocus(addButton));
+  };
   return (
     <section class="item-section" aria-labelledby="item-links-head" hidden={links().length === 0 && !adding()}>
-      <div class="section-head">
-        <h3 id="item-links-head">Links</h3>
-        <span class="spacer" />
+      <SectionHeading id="item-links-head" action={
         <Show when={!frozen() && links().length > 0}>
-          <SectionAdd label="Add link" testid="link-add" adder={adder} />
+          <SectionAdd label="Add link" testid="link-add" adder={adder} button={(el) => (addButton = el)} />
         </Show>
-      </div>
+      }>Links</SectionHeading>
       <Show when={links().length > 0}>
-        <ul class="item-links" data-testid="item-links">
-          <For each={links()}>
+        <ul class="column-list item-links" data-testid="item-links">
+          <For each={rows.shown()}>
             {(link) => {
               // An access link to this daemon, or any target holding a board-format
               // token: its title or redacted target, marked, never a link, so the token
@@ -60,34 +65,26 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
               const unlinked = () => accessLink(link.target) || shownTarget(link.target) !== link.target.trim();
               const text = () => link.title ? redactText(link.title) : shownTarget(link.target);
               return (
-                <li data-testid="item-link" data-kind={link.kind}>
-                  <span class="link-kind">{link.kind}</span>
+                <ColumnRow testid="item-link" data={{ kind: link.kind }} disabled={busy() || frozen()}
+                  readOnly={p.readOnly()} remove={{ label: `Remove ${link.kind} link ${text()}`, testid: "link-remove", click: () => remove(link) }}>
+                  <LinkIcon />
+                  <span class="muted">{link.kind}</span>
                   <Show when={unlinked() ? null : safeHref(link.target)} fallback={
-                    <span class="link-text" classList={{ unlinked: unlinked() }} title={unlinked() ? UNLINKED_TITLE : undefined} data-testid="link-text">
+                    <span class="column-text link-text" classList={{ unlinked: unlinked() }} title={unlinked() ? UNLINKED_TITLE : undefined} data-testid="link-text">
                       {text()}
                     </span>
                   }>
-                    {(url) => <a href={url()} rel="noopener noreferrer nofollow" target="_blank" data-testid="link-anchor">{text()}</a>}
+                    {(url) => <a href={url()} rel="noopener noreferrer nofollow" target="_blank" class="column-text" title={`${text()} (${link.kind})`} data-testid="link-anchor">{text()}</a>}
                   </Show>
-                  <span class="spacer" />
-                  <button
-                    type="button"
-                    class="chip-x"
-                    aria-label={`Remove link ${text()}`}
-                    data-testid="link-remove"
-                    disabled={busy() || frozen()}
-                    onClick={() => void p.write("remove the link", setBusy, () => p.controller.removeLink(link))}
-                  >
-                    <CloseIcon />
-                  </button>
-                </li>
+                </ColumnRow>
               );
             }}
           </For>
         </ul>
+        {rows.more()}
       </Show>
       <Show when={adding()}>
-        <form ref={(el) => { countEdits(el); adder.form(el); }} class="link-form" data-testid="link-form" data-draft onSubmit={add} onKeyDown={(e) => adder.onKeyDown(e)}>
+        <form ref={(el) => { countEdits(el); adder.form(el); }} class="link-form" hidden={p.readOnly()} data-testid="link-form" data-draft onSubmit={add} onKeyDown={(e) => adder.onKeyDown(e)}>
           <select aria-label="Link kind" value={kind()} onChange={(e) => setKind(e.currentTarget.value)}>
             <For each={LINK_KINDS}>{(k) => <option value={k}>{k}</option>}</For>
           </select>

@@ -342,7 +342,8 @@ export class ApiClient {
     this.#rawRpc("list_boards", { limit: 500, after }, signal).then(({ items, next }) => ({ items: items.map(({ id }) => id), next }));
 
   readonly waitingItems = (waiting_on: string, limit: number, signal: AbortSignal) => this.#rawRpc("find_items", { waiting_on, limit }, signal);
-  readonly waitingBoardSlug = async (board: string, signal: AbortSignal) => (await this.#rawRpc("get_board", { board }, signal)).board.slug;
+  readonly waitingBoardDetails = (board: string, signal: AbortSignal) =>
+    this.#rawRpc("get_board", { board }, signal).then((reply) => reply.board);
 
   /**
    * Uploads one file (`PUT /api/v1/attachments`, the raw bytes as the body)

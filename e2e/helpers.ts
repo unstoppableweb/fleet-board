@@ -272,6 +272,7 @@ export async function frames(page: Page): Promise<void> {
   await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 }
 
+/** Open an action from the item header. Menu rows are portaled outside the panel. */
 export async function pickItemAction(page: Page, action: string): Promise<void> {
   await page.getByTestId("item-actions").click();
   await page.getByTestId("item-actions-menu").getByTestId(action).click();

@@ -439,7 +439,7 @@ describe("ApiClient board observation", () => {
     const replies: Record<string, unknown> = {
       list_boards: { items: [{ id: "brd_bg" }] },
       find_items: { items: [{ id: "tsk_w", board_id: "brd_wait", number: 1, title: "Wait" }] },
-      get_board: { board: { id: "brd_wait", slug: "wait" } },
+      get_board: { board: { id: "brd_wait", slug: "wait", name: "Waiting work" } },
       list_agents: { items: [] },
     };
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
@@ -452,7 +452,7 @@ describe("ApiClient board observation", () => {
     void api.rawRpc;
     const { signal } = new AbortController();
     expect(await api.compareBoardsPage(undefined, signal)).toEqual({ items: ["brd_bg"] });
-    expect(await api.waitingBoardSlug("brd_wait", signal)).toBe("wait");
+    expect(await api.waitingBoardDetails("brd_wait", signal)).toEqual({ id: "brd_wait", slug: "wait", name: "Waiting work" });
     const feed = new WaitingFeed(api.rpc, "agt_me", () => {}, api);
     await feed.load();
     await Promise.resolve();

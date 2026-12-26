@@ -38,7 +38,7 @@ export class WaitingFeed {
   error: unknown = null;
   private refresh: "idle" | "running" | "again" = "idle";
   private disposed = false;
-  private readonly slugs = new Map<string, string | undefined>();
+  private readonly slugs = new Map<string, { slug: string; name: string } | undefined>();
   private abort = new AbortController();
 
   constructor(
@@ -47,7 +47,7 @@ export class WaitingFeed {
     /** The signed-in agent's id; the list keeps its open forms and drafts per agent. */
     readonly self: string,
     private readonly changed: () => void,
-    private readonly read: Pick<ApiClient, "waitingItems" | "waitingBoardSlug">,
+    private readonly read: Pick<ApiClient, "waitingItems" | "waitingBoardDetails">,
   ) {}
 
   dispose(): void {
@@ -67,8 +67,8 @@ export class WaitingFeed {
   }
 
   /** A board's slug, once read (the link to the item's panel needs it). */
-  slug(board: string): string | undefined {
-    return this.slugs.get(board);
+  slug(board: string, field: "slug" | "name" = "slug"): string | undefined {
+    return this.slugs.get(board)?.[field];
   }
 
   /** Reads the list (again). One read at a time: calls meanwhile are one read after it. */
@@ -134,10 +134,10 @@ export class WaitingFeed {
     if (this.slugs.has(board)) return;
     this.slugs.set(board, undefined);
     const { signal } = this.abort;
-    void this.read.waitingBoardSlug(board, signal).then(
-      (slug) => {
+    void this.read.waitingBoardDetails(board, signal).then(
+      (details) => {
         if (signal.aborted) return;
-        this.slugs.set(board, slug);
+        this.slugs.set(board, details);
         this.notify();
       },
       // Unreadable: the row links by board id (the route accepts it).

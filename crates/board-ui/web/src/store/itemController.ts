@@ -306,11 +306,7 @@ export interface TitleBase {
   timeline: number;
 }
 
-export interface Related {
-  board_id: BoardId;
-  number: number;
-  title: string;
-}
+export type Related = Pick<ItemCard, "board_id" | "number" | "title" | "status_id" | "status_category">;
 
 export class ItemController {
   readonly store = new ItemStore();
@@ -354,7 +350,7 @@ export class ItemController {
   private readonly abort = new AbortController();
   private statusNames = new Map<string, { name: string; category: StatusCategory; role?: string }>();
   private statusRows: readonly Status[] = [];
-  private related = new Map<string, Promise<Related | null>>();
+  private related = new Map<string, { item?: Related | null; version: number; seq: number; epoch?: number }>();
   /** The epoch of the comment or history page request in flight (-1: none). */
   private commentsEpoch = -1;
   private historyEpoch = -1;
@@ -470,6 +466,7 @@ export class ItemController {
     this.epoch += 1;
     this.loaded = false;
     this.revalidation = true;
+    this.related.clear();
     this.pending = [];
     this.pendingOverflowed = false;
     this.recoveryOwed = false;
@@ -542,6 +539,7 @@ export class ItemController {
         // under the old one neither applies nor blocks the fresh first pages.
         this.epoch += 1;
         this.store.adoptReload(result.item, result.cursor);
+        this.related.clear();
         // A new timeline: the held events replay onto the rows it lists.
         this.expectedDeps.clear();
         // An overflow keeps the reload pending: the recovery read follows at once.
@@ -677,6 +675,14 @@ export class ItemController {
     if (effect.deleted) {
       this.dispose();
       return;
+    }
+    const relatedData = isRecord(event.data) ? event.data : undefined;
+    const relatedId = this.sameStore(event.cursor) ? (event.item ?? (typeof relatedData?.item_id === "string" ? relatedData.item_id : undefined)) : undefined;
+    if (relatedId && this.related.has(relatedId)) {
+      if (event.kind === "item_deleted") this.putRelated(relatedId, null, Infinity, event.seq);
+      else if (isRecord(relatedData?.item) && relatedData.item.id === relatedId && typeof relatedData.item.version === "number" && typeof relatedData.item.status_id === "string") {
+        this.putRelated(relatedId, relatedData.item as unknown as ItemCard, relatedData.item.version, event.seq);
+      }
     }
     // Before any read this event starts, so that read counts as after it.
     this.noteDependencyEvent(event);
@@ -1518,17 +1524,32 @@ export class ItemController {
     }
   }
 
-  /** The board, number and title of another item (the project or parent), cached. */
-  relatedItem(id: string): Promise<Related | null> {
-    let found = this.related.get(id);
-    if (!found) {
-      found = this.call("get_item", { item: id }).then(
-        (result) => ({ board_id: result.item.board_id, number: result.item.number, title: result.item.title }),
-        () => null,
-      );
-      this.related.set(id, found);
+  private putRelated(id: string, item: Related | null, version: number, seq: number): void {
+    const held = this.related.get(id);
+    if (held && (version < held.version || (version === held.version && seq <= held.seq))) return;
+    if (item && !item.status_category && item.status_id === held?.item?.status_id) {
+      item = { ...item, status_category: held.item.status_category };
     }
-    return found;
+    this.related.set(id, { item, version, seq });
+    this.store.touch();
+  }
+
+  /** Another item on this board (the project or parent), kept current by stream events. */
+  relatedItem(id: string): Related | null | undefined {
+    const held = this.related.get(id);
+    if (held?.item !== undefined || held?.epoch === this.epoch) return held.item;
+    if (!this.disposed && !this.unavailable && !this.reloadPending) {
+      const epoch = this.epoch;
+      this.related.set(id, { version: -2, seq: -1, epoch });
+      const missing = () => epoch === this.epoch && this.putRelated(id, null, -1, -1);
+      void this.call("get_item", { item: id }).then(
+        ({ item, cursor }) => this.sameStore(cursor)
+          ? epoch === this.epoch && this.putRelated(id, item, item.version, cursorSeq(cursor))
+          : missing(),
+        missing,
+      );
+    }
+    return undefined;
   }
 
   retryQuestions(retryLoad: () => void): void {

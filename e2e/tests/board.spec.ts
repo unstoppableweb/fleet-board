@@ -866,6 +866,15 @@ test("a sub-task picker returns focus to the item after membership loss", async 
   await expect(panel.getByTestId("item-join")).toBeVisible();
   await expect(menu).toHaveCount(0);
   await expect(panel.getByTestId("subtasks-toggle"), "Focus returns from the sub-task picker to the item").toBeFocused();
+  await expect(panel.getByTestId("subscriber-picker")).toHaveCount(0);
+  await panel.getByTestId("item-join").getByRole("button", { name: "Join board" }).click();
+  await panel.getByTestId("subscriber-picker").click();
+  const subscribers = page.getByTestId("subscriber-menu");
+  await expect(subscribers).toBeVisible();
+  await rpc(state, "leave_board", { board }, viewer);
+  await expect(panel.getByTestId("item-join")).toBeVisible();
+  await expect(subscribers).toHaveCount(0);
+  await expect(panel).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(panel).toHaveCount(0);
 });
