@@ -25,6 +25,7 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, PlusIcon } from "./icons";
 import { SearchField } from "./SearchField";
 import { uid } from "./ids";
+import { isComposing } from "./layers";
 import type { Placement, Rect } from "./place";
 import { Popover, type CloseReason } from "./Popover";
 import { redactText } from "../safeLinks";
@@ -509,7 +510,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   });
 
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (mode() !== "menu" || e.isComposing) return;
+    if (mode() !== "menu" || isComposing(e)) return;
     // Only keys that start in this list: a submenu's popover renders inside its row, so a key
     // the submenu leaves alone would otherwise reach this list too (Solid follows the portal).
     if (!(e.target instanceof Node) || listEl?.contains(e.target) !== true) return;

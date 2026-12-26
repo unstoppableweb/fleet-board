@@ -73,6 +73,7 @@ export function keepFocusOnChange(state: () => unknown, contains: (element: Elem
   }, { defer: true }));
 }
 
+export const isComposing = (event: KeyboardEvent): boolean => event.isComposing || event.keyCode === 229;
 export function wrapTab(event: KeyboardEvent, dialog: HTMLElement, selector = FOCUSABLE): void {
   const candidates = [...dialog.querySelectorAll<HTMLElement>(selector)];
   const visible = (node: HTMLElement) => node.tabIndex >= 0 && node.getClientRects().length > 0;

@@ -7,6 +7,7 @@
 import { createRenderEffect, createSignal, Show, type Accessor, type JSX } from "solid-js";
 import { IconButton } from "../ui/Button";
 import { CloseIcon, PlusIcon } from "../ui/icons";
+import { isComposing } from "../ui/layers";
 
 export interface AddForm {
   open: Accessor<boolean>;
@@ -59,7 +60,7 @@ export function addForm(): AddForm {
     button: (el) => (button = el),
     form: (el) => (form = el),
     onKeyDown: (e) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (e.key !== "Escape" || e.defaultPrevented || isComposing(e)) return;
       e.preventDefault();
       show(false);
     },

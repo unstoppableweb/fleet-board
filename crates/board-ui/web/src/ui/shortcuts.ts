@@ -11,6 +11,8 @@
 // (⌘ on Apple platforms, Ctrl elsewhere) fires while typing only when it
 // says so (`whileTyping`).
 
+import { isComposing } from "./layers";
+
 /** Where a shortcut applies (interaction.md, "Keyboard"). */
 export type ShortcutScope = "global" | "board" | "card" | "panel" | "menu";
 
@@ -87,13 +89,11 @@ export function keyLabel(spec: string): string {
   const apple = isApple();
   const names: Record<string, string> = { enter: "↵", escape: "Esc", arrowup: "↑", arrowdown: "↓", arrowleft: "←", arrowright: "→", " ": "Space" };
   const key = names[chord.key] ?? (chord.key.length === 1 ? chord.key.toUpperCase() : chord.key);
-  const mods = [chord.mod ? (apple ? "⌘" : "Ctrl") : "", chord.alt ? (apple ? "⌥" : "Alt") : "", chord.shift ? (apple ? "⇧" : "Shift") : ""].filter(Boolean);
-  if (mods.length === 0) return key;
-  return apple ? `${mods.join("")}${key}` : `${mods.join("+")}+${key}`;
+  return [chord.mod && (apple ? "⌘" : "Ctrl"), chord.alt && (apple ? "⌥" : "Alt"), chord.shift && (apple ? "⇧" : "Shift"), key].filter(Boolean).join(apple ? "" : "+");
 }
 
 const onKeyDown = (event: KeyboardEvent): void => {
-  if (event.defaultPrevented || event.repeat || event.isComposing) return;
+  if (event.defaultPrevented || event.repeat || isComposing(event)) return;
   const typing = isTypingTarget(event.target);
   // A dialog, or an open menu or list (its keys are its own: a menu without type-to-filter
   // leaves printable keys alone, and `c` must not open "New task" behind it).
