@@ -39,6 +39,8 @@ use crate::{
 pub(crate) const DELETED_ITEM_TITLE: &str = "(deleted item)";
 /// The name that a deleted board's stored copies show.
 pub(crate) const DELETED_BOARD_NAME: &str = "(deleted board)";
+/// The name that a deleted project's milestone copies show.
+pub(crate) const DELETED_MILESTONE_NAME: &str = "(deleted milestone)";
 /// Fields next to a deleted item or comment that come from its text: the
 /// mention outcome of a keyed add or edit result.
 const TEXT_SIBLINGS: &[&str] = &[
@@ -377,6 +379,20 @@ impl Removal {
                 // item or a dependency reference (each has an id and a title).
                 if self.is_item(map.get("id")) && map.get("title").is_some_and(Value::is_string) {
                     changed |= scrub_item_object(map);
+                }
+                // A milestone or projected task card milestone of a deleted project.
+                if self.is_item(map.get("project_id")) {
+                    if map
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.starts_with(board_core::MilestoneId::PREFIX))
+                        && map.get("name").is_some_and(Value::is_string)
+                    {
+                        changed |= set_string(map, "name", DELETED_MILESTONE_NAME);
+                    }
+                    if let Some(Value::Object(ms)) = map.get_mut("milestone") {
+                        changed |= set_string(ms, "name", DELETED_MILESTONE_NAME);
+                    }
                 }
                 // A deleted board: a board or its summary.
                 if self.is_board(map.get("id")) && map.contains_key("slug") {

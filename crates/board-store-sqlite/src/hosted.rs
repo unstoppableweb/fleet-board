@@ -222,6 +222,7 @@ impl<'a> HostedGate<'a> {
                 | "delete_item"
                 | "delete_attachment"
                 | "delete_board"
+                | "delete_project_milestone"
                 | "release_board_alias"
         );
         let current = if !matched || !removed_target {
@@ -343,6 +344,7 @@ impl<'a> HostedGate<'a> {
             | "add_subscribers"
             | "remove_subscribers"
             | "set_subscription_level"
+            | "set_task_milestone"
             | "heartbeat_item" => project(value, |card: &mut ItemCard| self.card(card)),
             "answer_wait" => project(value, |reply: &mut board_store::WaitAnswered| {
                 self.comment(&mut reply.comment)?;
@@ -428,6 +430,7 @@ impl<'a> HostedGate<'a> {
                         .try_for_each(|m| self.item(&ItemRef::Id(m.project_id.into())).map(drop))
                 })
             }
+            "delete_project_milestone" => checked::<board_core::MilestoneId>(value),
             "watch_board" => project(value, |reply: &mut board_core::BoardWatch| {
                 self.board(reply.board_id)
             }),
@@ -491,7 +494,24 @@ impl<'a> HostedGate<'a> {
             Some(project) if !self.visible(project.into())? => None,
             project => project,
         };
-        card.milestone = card.project_id.and(live.milestone);
+        card.milestone = match (card.project_id, card.milestone.take()) {
+            (Some(project), Some(mut saved)) => {
+                let name: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT name FROM project_milestones WHERE id=?1 AND project_id=?2",
+                        [saved.id.to_string(), project.to_string()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db::error)?;
+                if let Some(name) = name {
+                    saved.name = board_core::MilestoneName::parse(&name).map_err(db::invalid)?;
+                }
+                Some(saved)
+            }
+            _ => None,
+        };
         card.duplicate_of = live.duplicate_of;
         card.dep_count = live.dep_count;
         card.open_deps = live.open_deps;
@@ -719,7 +739,7 @@ fn checked<T: Serialize + DeserializeOwned>(value: Value) -> Result<Value> {
 /// with the placeholder metadata.
 fn data_free_result(method: &str, payload: &Value) -> bool {
     match method {
-        "delete_item" | "delete_board" => true,
+        "delete_item" | "delete_board" | "delete_project_milestone" => true,
         "delete_comment" => serde_json::from_value::<board_store::CommentDeleted>(payload.clone())
             .is_ok_and(|reply| {
                 let comment = &reply.comment;

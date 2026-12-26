@@ -24779,7 +24779,7 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
     let dir = tempfile::TempDir::new()?;
     let path = dir.path().join("milestones.sqlite");
     let store = Arc::new(SqliteStore::open(&path)?);
-    assert!(!store.supports_milestones());
+    assert!(store.supports_milestones());
     board_store::conformance::milestone_catalog_contract(store.clone()).await?;
 
     // Live ItemCard.milestone projection across all read/emit paths + >2,000-task counts.
@@ -24830,20 +24830,19 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
     tin.project = Some(project);
     tin.description = board_core::Description::parse("Ping @ms-proj for milestone")?;
     let task_id = store.create_item(&ctx, tin, None).await?.value.item.id;
-    Arc::try_unwrap(store)
-        .map_err(|_| "store arc still held")?
-        .close()
+    let task_tid = match task_id {
+        board_core::ItemId::Task(id) => id,
+        board_core::ItemId::Project(_) => return Err("expected task".into()),
+    };
+    store
+        .set_task_milestone(
+            &ctx,
+            task_tid,
+            project,
+            Some(ms.id),
+            Precondition::default(),
+        )
         .await?;
-
-    {
-        let conn = Connection::open(&path)?;
-        conn.execute(
-            "UPDATE items SET milestone_id=?1 WHERE id=?2",
-            params![ms.id.to_string(), task_id.to_string()],
-        )?;
-    }
-
-    let store = SqliteStore::open(&path)?;
     let check_name = |card: &board_core::ItemCard, want: &str| -> TestResult {
         let m = card.milestone.as_deref().ok_or("projected milestone")?;
         assert_eq!(m.id, ms.id);
@@ -24958,7 +24957,10 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
         )
         .await?;
     check_name(&updated.value.item, "Beta")?;
-    store.close().await?;
+    Arc::try_unwrap(store)
+        .map_err(|_| "store Arc has multiple owners")?
+        .close()
+        .await?;
 
     // Verify raw JSON never stores "milestone", then seed 2,050 extra tasks for >2,000 exact count check.
     {
@@ -25023,6 +25025,175 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
             completed: 0,
         }
     );
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_milestone_delete_redacts_raw_events_and_hosted_replays() -> TestResult {
+    use board_store::write_scope::{Target, run};
+
+    let dir = tempfile::TempDir::new()?;
+    let path = dir.path().join("ms-redact.sqlite");
+    let store = SqliteStore::open(&path)?;
+    let agent = named_actor(&store, "ms-red", 91).await?;
+    let aid = agent.id().ok_or("agent id")?;
+    let ctx = WriteCtx {
+        actor: agent,
+        now: Timestamp(100),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(&ctx, board_input("ms-red")?)
+        .await?
+        .value
+        .board
+        .id;
+    let mut pin = task_input(board, "SecretProj")?;
+    pin.kind = ItemKind::Project;
+    let project = match store.create_item(&ctx, pin, None).await?.value.item.id {
+        board_core::ItemId::Project(id) => id,
+        board_core::ItemId::Task(_) => return Err("expected project".into()),
+    };
+    let mut tin = task_input(board, "TaskRed")?;
+    tin.project = Some(project);
+    let task_id = match store.create_item(&ctx, tin, None).await?.value.item.id {
+        board_core::ItemId::Task(id) => id,
+        board_core::ItemId::Project(_) => return Err("expected task".into()),
+    };
+
+    store.set_admin_grants_only(true);
+    let key_create = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: board_core::IdempotencyKey::parse("hosted-ms-create")?,
+            method: "create_project_milestone".into(),
+            fingerprint: board_core::Fingerprint::from_bytes([71; 32]),
+        }),
+        ..ctx.clone()
+    };
+    let ms = run(
+        aid,
+        "create_project_milestone",
+        Target::Item(board_core::ItemRef::Id(project.into()), None),
+        store.create_project_milestone(
+            &key_create,
+            project,
+            board_core::MilestoneName::parse("HostedSecretMs")?,
+        ),
+    )
+    .await?
+    .value;
+    let key_set = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: board_core::IdempotencyKey::parse("hosted-ms-set")?,
+            method: "set_task_milestone".into(),
+            fingerprint: board_core::Fingerprint::from_bytes([72; 32]),
+        }),
+        ..ctx.clone()
+    };
+    run(
+        aid,
+        "set_task_milestone",
+        Target::Relation(
+            board_core::ItemRef::Id(task_id.into()),
+            board_core::ItemRef::Id(project.into()),
+        ),
+        store.set_task_milestone(
+            &key_set,
+            task_id,
+            project,
+            Some(ms.id),
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    store.set_admin_grants_only(false);
+
+    store
+        .delete_item(&ctx, project.into(), false, true, Precondition::default())
+        .await?;
+    store.close().await?;
+
+    let conn = Connection::open(&path)?;
+    let leaked_events: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE data LIKE '%HostedSecretMs%'",
+        [],
+        |r| r.get(0),
+    )?;
+    let leaked_idem: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM idempotency WHERE result LIKE '%HostedSecretMs%'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(leaked_events, 0);
+    assert_eq!(leaked_idem, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_milestone_detach_spans_multiple_batches_in_id_order() -> TestResult {
+    let dir = tempfile::TempDir::new()?;
+    let path = dir.path().join("ms-batches.sqlite");
+    let store = SqliteStore::open(&path)?;
+    let agent = named_actor(&store, "ms-batch", 92).await?;
+    let ctx = WriteCtx {
+        actor: agent,
+        now: Timestamp(100),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(&ctx, board_input("ms-batch")?)
+        .await?
+        .value
+        .board
+        .id;
+    let mut pin = task_input(board, "BatchProj")?;
+    pin.kind = ItemKind::Project;
+    let project = match store.create_item(&ctx, pin, None).await?.value.item.id {
+        board_core::ItemId::Project(id) => id,
+        board_core::ItemId::Task(_) => return Err("expected project".into()),
+    };
+    let ms = store
+        .create_project_milestone(&ctx, project, board_core::MilestoneName::parse("BatchMs")?)
+        .await?
+        .value;
+    let mut task_ids = Vec::with_capacity(135);
+    for idx in 0..135 {
+        let mut tin = task_input(board, &format!("BatchTask {idx}"))?;
+        tin.project = Some(project);
+        let id = match store.create_item(&ctx, tin, None).await?.value.item.id {
+            board_core::ItemId::Task(id) => id,
+            board_core::ItemId::Project(_) => return Err("expected task".into()),
+        };
+        store
+            .set_task_milestone(&ctx, id, project, Some(ms.id), Precondition::default())
+            .await?;
+        task_ids.push(board_core::ItemId::Task(id));
+    }
+    task_ids.sort_by_key(ToString::to_string);
+
+    let deleted = store
+        .delete_project_milestone(&ctx, project, ms.id, true)
+        .await?;
+    assert_eq!(deleted.value, ms.id);
+    assert_eq!(deleted.events.len(), 136);
+    let emitted_ids: Vec<_> = deleted.events[..135]
+        .iter()
+        .map(|ev| match &ev.body {
+            board_core::EventBody::ItemUpdated { item, .. } => item.id,
+            other => panic!("expected ItemUpdated, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(emitted_ids, task_ids);
+    assert!(matches!(
+        &deleted.events[135].body,
+        board_core::EventBody::ProjectMilestoneDeleted { milestone_id, .. }
+            if *milestone_id == ms.id
+    ));
     store.close().await?;
     Ok(())
 }
