@@ -3086,11 +3086,28 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (167,892 B cap)").toBeLessThanOrEqual(167_892);
+  expect(content, "task content, gzipped (168,087 B cap)").toBeLessThanOrEqual(168_087);
   expect(itemPanelChunk, "ItemPanel chunk must be measured").toBeGreaterThan(0);
   expect(itemPanelChunk, "ItemPanel chunk, gzipped").toBeLessThanOrEqual(41_984);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
   expect(drawingRequests, "drawing chunk requests").toBe(icon ? 1 : 0);
   if (icon) expect(drawing, "drawing chunk must be measured").toBeGreaterThan(0);
   expect(drawing, "entityDrawings.js, gzipped").toBeLessThanOrEqual(drawingCap);
+});
+
+test("the task breadcrumb and Board property share the board appearance", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "delivery", { name: "Delivery" });
+  const { item } = await createTask(state, board, "Prepare release");
+  await rpc(state, "update_board", { board, icon: "rocket", color: "#12ab34" });
+  await openItem(page, state, board, item.number);
+  const headerMark = page.locator("h1 .entity-icon");
+  await expect(headerMark.locator("path").first()).not.toHaveAttribute("d", "M6 5v11M12 5v6M18 5v14");
+  const drawing = await headerMark.locator("path").first().getAttribute("d");
+  for (const place of [page.getByTestId("page-crumb-board"), page.getByTestId("item-board")]) {
+    await expect(place).toHaveText("Delivery");
+    const mark = place.locator(".entity-icon");
+    await expect(mark).toHaveAttribute("style", /#12ab34/);
+    await expect(mark.locator("path").first()).toHaveAttribute("d", drawing!);
+  }
 });

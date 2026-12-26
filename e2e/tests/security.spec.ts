@@ -3353,3 +3353,31 @@ test("unified list server-mode filter notices redact token-shaped error messages
     await context.close();
   }
 });
+
+test("a reference to an unreadable board omits its appearance", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "delivery", { name: "Delivery" });
+  const other = await createBoard(state, "operations", { name: "Operations" });
+  const { item } = await createTask(state, board, "Prepare release");
+  const { item: peer } = await createTask(state, other, "Prepare cluster");
+  await rpc(state, "update_board", { board: other, icon: "rocket", color: "#12ab34" });
+  await rpc(state, "relate_items", { a: item.id, b: peer.id });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method === "get_board" && params.board === peer.board_id) {
+      return route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board not found" } } });
+    }
+    if (method !== "list_boards") return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.result.items = json.result.items.filter((entry: { id: string }) => entry.id !== peer.board_id);
+    await route.fulfill({ response, json });
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  const reference = page.getByTestId("rel-link");
+  await expect(reference).toHaveText("Another board · Prepare cluster");
+  await expect(reference).not.toHaveAccessibleName(new RegExp(other));
+  await expect(reference).not.toContainText("Operations");
+  await expect(reference.locator("svg")).toHaveCount(1);
+});

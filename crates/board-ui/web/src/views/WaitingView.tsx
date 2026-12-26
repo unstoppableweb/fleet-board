@@ -42,7 +42,8 @@ import { createWaitingState, reduceWaiting, waitingEventCard, type WaitingInput 
 import { Button } from "../ui/Button";
 import { Badge } from "../ui/Marker";
 import { bridge } from "./bridge";
-import { knownBoardName } from "./BoardPicker";
+import { boardMark } from "./BoardMark";
+import { knownBoard } from "./BoardPicker";
 import { Entries } from "./entries";
 import { minuteNow } from "./clock";
 import { ago, type InboxUi } from "./Inbox";
@@ -108,6 +109,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     props.waiting.tick();
     return feed.slug(board);
   };
+  const boardDetails = (id: string) => (props.waiting.tick(), knownBoard(props.client.rpc, id) ?? feed.details(id));
   // The view's pages once read; the feed's page until then (disabled during resets).
   const [pagesTick, setPagesTick] = createSignal(0, { equals: false });
   /** The paged read: loading until one works (the feed's page shows meanwhile), failed when the last one failed. */
@@ -792,7 +794,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                           {/* Keep a visible boundary after normalization. */}
                           {" · "}
                           <span class="find-ref waiting-row-ref">
-                            <span class="waiting-row-slug">{slug()}</span>
+                            {boardMark(slug() ? boardDetails(row().card.board_id) : undefined)}<span class="waiting-row-slug">{slug()}</span>
                             <span class="waiting-row-number">#{row().card.number}</span>
                           </span>
                         </span>
@@ -874,7 +876,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                   addressBoard={opened.boardId}
                   waitingSlug={waitingSlug}
                   slug={() => slugOf(opened.boardId) ?? opened.boardId}
-                  boardSlug={(bid, field) => knownBoardName(props.client.rpc, bid, field ?? "slug") ?? feed.slug(bid, field)}
+                  boardSlug={Object.assign((id: string, field: "slug" | "name" = "slug") => boardDetails(id)?.[field], { identity: boardDetails })}
                   rpc={paneRpc}
                   agents={agents}
                   presence={props.presence}
