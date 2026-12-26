@@ -1854,6 +1854,8 @@ impl Board {
         } else {
             actor.clone()
         };
+        self.check_session_write(&request.body, &effective_actor, client_session.as_deref())
+            .await?;
         if request.meta.idempotency_key.is_some()
             && (matches!(
                 request.body,
@@ -2550,6 +2552,44 @@ impl Board {
             readable.insert(caller);
         }
         Ok(readable)
+    }
+
+    async fn check_session_write(
+        &self,
+        body: &RequestBody,
+        actor: &ActorRef,
+        session: Option<&str>,
+    ) -> Result<(), ApiError> {
+        if !body.mutates()
+            || matches!(body, RequestBody::Backup(_))
+            || !session.is_some_and(board_core::is_valid_client_session)
+        {
+            return Ok(());
+        }
+        if matches!(body, RequestBody::AnswerWait(_)) {
+            return Err(ApiError::session_write_refused(
+                "only the wait recipient outside an agent session may answer a wait; ask your lead",
+            ));
+        }
+        if let Some(id) = actor.id() {
+            let kind = self
+                .store
+                .get_agent(&AgentLookup::Id(id))
+                .await
+                .map_err(map_store_error)?
+                .kind;
+            reject_human_session(kind, session)?;
+        }
+        let admin_ok = matches!(
+            body.name(),
+            "register_agent" | "update_agent" | "disable_agent" | "test_delivery"
+        );
+        if actor.is_local_admin() && !admin_ok {
+            return Err(ApiError::session_write_refused(
+                "only the local administrator outside an agent session may run this write; ask your lead",
+            ));
+        }
+        Ok(())
     }
 
     async fn authorize(&self, body: &RequestBody, actor: &ActorRef) -> Result<(), ApiError> {
@@ -7581,6 +7621,16 @@ fn issue_token() -> (String, TokenDigest) {
     );
     let digest = TokenDigest::new(Sha256::digest(token.as_bytes()).into());
     (token, digest)
+}
+
+/// Refuses a write by a human identity when a caller session is reported.
+pub fn reject_human_session(kind: AgentKind, session: Option<&str>) -> Result<(), ApiError> {
+    if kind == AgentKind::Human && session.is_some_and(board_core::is_valid_client_session) {
+        return Err(ApiError::session_write_refused(
+            "only a non-human agent or a human outside an agent session may write; ask your lead",
+        ));
+    }
+    Ok(())
 }
 
 fn admin_required() -> ApiError {

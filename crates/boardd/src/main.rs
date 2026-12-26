@@ -956,7 +956,9 @@ async fn run_owned(
     while opened.refs() > 1 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
-    if let Err(error) = opened.close().await {
+    if let Err(error) = opened.close().await
+        && !writer_stop.as_ref().is_some_and(|stop| *stop.borrow())
+    {
         if lock.is_some() {
             exit_with_sessions_open();
         }

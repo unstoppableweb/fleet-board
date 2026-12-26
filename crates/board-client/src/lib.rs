@@ -112,6 +112,12 @@ pub struct ConnectOptions {
     /// Optional caller session sent as `Board-Session`: the daemon records
     /// a valid non-token value on events and comments.
     pub client_session: Option<String>,
+    /// True when the caller runs inside a fleet agent session (`FLEET_SESSION_ID`).
+    pub in_session: bool,
+    /// True when the caller selected an identity explicitly (`--as`, `BOARD_AGENT`, `BOARD_AGENT_TOKEN`).
+    pub identity_selected: bool,
+    /// Explicit `--admin` opt-in sent as `Board-Admin: 1`.
+    pub explicit_admin: bool,
 }
 
 impl ConnectOptions {
@@ -129,6 +135,9 @@ impl ConnectOptions {
             unread: UnreadCount::default(),
             surface: None,
             client_session: None,
+            in_session: false,
+            identity_selected: false,
+            explicit_admin: false,
         }
     }
 }
@@ -643,12 +652,47 @@ impl Client {
         decode_result::<M>(value)
     }
 
+    pub(crate) fn check_session_write(
+        &self,
+        method: &str,
+        mutates: bool,
+    ) -> Result<(), ClientError> {
+        if !mutates || method == "backup" || !self.options.in_session {
+            return Ok(());
+        }
+        let allow_admin = self.options.explicit_admin
+            && matches!(
+                method,
+                "register_agent" | "update_agent" | "disable_agent" | "test_delivery"
+            );
+        let msg = if method == "answer_wait" {
+            "only the wait recipient outside an agent session may answer a wait; ask your lead"
+        } else if !self.options.identity_selected && !allow_admin {
+            return Err(ClientError::Api(ApiError::unauthorized(
+                "This is an agent session. Set BOARD_AGENT, or ask your lead to post.",
+            )));
+        } else if self
+            .welcome
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.kind == board_core::AgentKind::Human)
+        {
+            "only a non-human agent or a human outside an agent session may write; ask your lead"
+        } else if self.options.credential == Credential::LocalAdmin && !allow_admin {
+            "only the local administrator outside an agent session may run this write; ask your lead"
+        } else {
+            return Ok(());
+        };
+        Err(ClientError::Api(ApiError::session_write_refused(msg)))
+    }
+
     /// The request of [`Client::call`], after its manifest checks.
     fn encode_typed<M: Method>(
         &self,
         manifest: &Manifest,
         params: &M::Params,
     ) -> Result<Vec<u8>, ClientError> {
+        self.check_session_write(M::NAME, M::MUTATES)?;
         if !manifest.has_method(M::NAME) {
             return Err(ClientError::Unsupported(format!(
                 "daemon does not support method `{}`",
@@ -699,6 +743,7 @@ impl Client {
         body: RequestBody,
         idempotency_key: Option<IdempotencyKey>,
     ) -> Result<serde_json::Value, ClientError> {
+        self.check_session_write(body.name(), body.mutates())?;
         let method = body.name();
         let encoded = encode_body(&self.welcome.manifest, body, idempotency_key)?;
         self.rpc(method, encoded).await
@@ -721,6 +766,7 @@ impl Client {
         idempotency_key: Option<IdempotencyKey>,
         check: impl FnOnce(&Manifest) -> Result<(), ClientError>,
     ) -> Result<serde_json::Value, ClientError> {
+        self.check_session_write(body.name(), body.mutates())?;
         self.rpc_checked(body.name(), |manifest| {
             check(manifest)?;
             encode_body(manifest, body, idempotency_key)
@@ -885,6 +931,7 @@ impl Client {
         meta: UploadAttachment,
         body: impl AsyncRead + Send + 'static,
     ) -> Result<AttachmentUploaded, ClientError> {
+        self.check_session_write("upload_attachment", true)?;
         if !self.welcome.manifest.has_feature("attachments") {
             return Err(ClientError::Unsupported(
                 "daemon does not support the `attachments` feature".to_owned(),
@@ -1252,6 +1299,9 @@ impl Client {
             .filter(|value| board_core::is_valid_client_session(value))
         {
             builder = builder.header("Board-Session", session);
+        }
+        if self.options.explicit_admin {
+            builder = builder.header("Board-Admin", "1");
         }
         if let Some(content_type) = request_options.content_type {
             builder = builder.header(CONTENT_TYPE, content_type);
