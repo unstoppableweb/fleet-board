@@ -22,7 +22,8 @@ const InboxPanel = lazyPanel(() => import("./views/InboxPanel").then((m) => m.In
 const loadLists = () => import("./views/UnifiedView");
 const UnifiedView = lazyPanel(() => loadLists().then((module) => module.default), "the unified view", loadBoardsOnFailure);
 const FavoritesView = lazyPanel(() => loadLists().then((module) => module.loadFavoritesView()), "favorites", loadBoardsOnFailure);
-const BoardPicker = lazyPanel(() => import("./views/BoardPicker").then((m) => m.BoardPicker), "the board list");
+const BoardPicker = lazyPanel(() => import("./views/BoardPicker").then((m) => m.BoardPicker), "the board list", undefined,
+  (p) => "retry" in p ? "The board check is paused. Could not load its screen." : undefined);
 /** The "Waiting on you" view (`#/waiting`), loaded the first time it opens. */
 const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.default), "what waits on you");
 
@@ -98,7 +99,8 @@ interface LinkSignIn {
   /** Null for a link that carried no usable token (several, malformed, another spelling): nothing to adopt. */
   token: string | null;
   to: string;
-  agent?: Agent | false;
+  agent?: Agent | false | null;
+  retry?: () => void;
   /** The adoption generation it belongs to: anything later (an adoption, another link, Stay) voids it. */
   generation: number;
   /**
@@ -377,17 +379,19 @@ export function App(): JSX.Element {
   /** Asks about `token`: who it signs in as comes from `hello` with it, on a client that is never the session's. */
   const ask = (token: string, to: string, consent: number | null = null): void => {
     const current = supersede();
-    setLinkSignIn({ token, to, generation: current, under: session(), consent });
-    TokenSwitch.preload();
-    const answer = (agent: Agent | false): void => {
+    let checking: Promise<void> | undefined;
+    const answer = (agent: Agent | false | null): void => {
       if (current !== generation) return;
       setLinkSignIn((held) => (held !== null && held.generation === current ? { ...held, agent } : held));
     };
-    import("./views/SignInHelp").then(({ previewAgent }) => previewAgent(token)).then(
-      // `board web` issues links for human agents only: any other is not valid here.
-      answer,
-      () => answer(false),
-    );
+    const retry = (): void => {
+      if (current !== generation) return;
+      checking ??= import("./views/SignInHelp").then(({ previewAgent }) => previewAgent(token))
+        .then(answer, () => answer(null)).finally(() => { checking = undefined; });
+    };
+    setLinkSignIn({ token, to, generation: current, under: session(), consent, retry });
+    TokenSwitch.preload();
+    retry();
   };
   /** A link that carried no usable token: say so, and keep who the tab is. */
   const refuse = (to: string): void => {
@@ -668,7 +672,7 @@ export function App(): JSX.Element {
     return session() === "ready" || (session() === "unauthorized" && pending.under === "unauthorized") ? pending : null;
   };
   /** The question on screen, one per generation: another link mounts a fresh one, whose Confirm is armed afresh. */
-  const question = createMemo(asking, null, { equals: (a, b) => a?.generation === b?.generation });
+  const question = createMemo(asking, null, { equals: (a, b) => a?.generation === b?.generation && a?.agent === b?.agent });
 
   return (
     <>
@@ -734,7 +738,8 @@ export function App(): JSX.Element {
       {(pending) => (
         <div class="prompt-host">
           <TokenSwitch
-            agent={pending.agent ?? false}
+            agent={pending.agent ?? null}
+            retry={pending.retry}
             current={mounted()?.client.agent ?? null}
             stay={() => supersede()}
             confirm={() => {

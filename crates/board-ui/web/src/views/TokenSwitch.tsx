@@ -29,8 +29,9 @@ const who = (agent: Agent | null): string => (agent ? agentLabel(agent) : "a ses
 const handle = (agent: Agent | null): string => (agent ? redactText(`@${agent.name}`) : "a session without an agent");
 
 export function TokenSwitch(props: {
-  /** Who the link signs in as (a human agent); false when it can't be used (not accepted, not a human's, malformed, several tokens). */
-  agent: Agent | false;
+  /** A human agent, false for an invalid link, or null for a failed check. */
+  agent: Agent | false | null;
+  retry?: () => void;
   /** Who the tab is signed in as now. */
   current: Agent | null;
   stay: () => void;
@@ -84,8 +85,8 @@ export function TokenSwitch(props: {
             when={props.agent}
             fallback={
               <>
-                <h2 id="token-switch-title">This sign-in link isn't valid</h2>
-                <p>Its sign-in token can't be used here: not accepted, not a human agent's, malformed, or more than one. You stay signed in as {who(props.current)}.</p>
+                <h2 id="token-switch-title">{props.agent === null ? "Could not check this link" : "This sign-in link isn't valid"}</h2>
+                <p>{props.agent === false && "Its sign-in token can't be used here: not accepted, not a human agent's, malformed, or more than one. "}You stay signed in as {who(props.current)}.</p>
               </>
             }
           >
@@ -105,8 +106,11 @@ export function TokenSwitch(props: {
           <div class="editor-actions">
             <span class="spacer" />
             <button type="button" class="primary" data-testid="token-switch-stay" onClick={() => props.stay()}>
-              {props.agent === false ? "OK" : `Stay as ${handle(props.current)}`}
+              {props.agent ? `Stay as ${handle(props.current)}` : "OK"}
             </button>
+            <Show when={props.agent === null}>
+              <button type="button" class="tool" onClick={props.retry}>Try again</button>
+            </Show>
             <Show when={props.agent}>
               {(agent) => (
                 <button

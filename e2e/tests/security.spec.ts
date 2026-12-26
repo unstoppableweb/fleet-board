@@ -144,6 +144,60 @@ test("confirmed board access loss reloads and removes the board identity", async
   await expect(page.locator('[style*="#12ab34"]')).toHaveCount(0);
 });
 
+test("an inbox overflow checks the board named in a project activity link", async ({ page }) => {
+  const state = readState();
+  const source = await createBoard(state, "activity-source");
+  const target = await createBoard(state, "activity-target");
+  const { item: project } = await createProjectItem(state, source, "Project");
+  const { item: task } = await createTask(state, source, "Moved task", { project: project.id });
+  await rpc(state, "move_item_board", { item: task.id, to_board: target });
+  const { items } = await rpc(state, "activity", { board: source });
+  const move = items.find((event: { kind: string; item?: string }) => event.kind === "item_board_changed" && event.item === task.id);
+  expect(move).toBeDefined();
+  const moved = move.data.item;
+  let checks = 0;
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method === "get_board" && params.board === moved.board_id) {
+      checks += 1;
+      return route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board not found" } } });
+    }
+    if (method !== "list_boards" && !(method === "activity" && params.project === project.id)) return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    if (method === "list_boards") json.result.items = json.result.items.filter((board: { slug: string }) => board.slug === source);
+    else json.result.items.unshift(move);
+    await route.fulfill({ response, json });
+  });
+  let sendOverflow!: () => void;
+  const overflow = new Promise<void>((resolve) => { sendOverflow = resolve; });
+  await page.route("**/api/v1/inbox/events*", async (route) => {
+    const [store, seq] = route.request().headers()["last-event-id"].split(".");
+    await overflow;
+    const event = { cursor: `${store}.${Number(seq) + 1}.00000001`, seq: Number(seq) + 1, at: 1,
+      kind: "message_received", data: { message: { id: uniqueSlug("digest"), created_at: 1, topic: "overflow" } } };
+    await route.fulfill({ contentType: "text/event-stream", body: `id: ${event.cursor}\nevent: ${event.kind}\ndata: ${JSON.stringify(event)}\n\n` });
+  }, { times: 1 });
+  await authorize(page, state);
+  try {
+    await page.goto(`${boardUrl(state, source, "project")}/i/${project.number}/activity`);
+    const link = page.getByTestId("project-activity").getByRole("link", { name: `${target}#${moved.number} ${task.title}` }).first();
+    await expect(link).toBeVisible();
+    sendOverflow();
+    await expect.poll(() => checks).toBe(1);
+    await expect(page.getByRole("alert")).toHaveText("A board is no longer available to you. Reload the page to continue.");
+    await expect(link).toHaveCount(0);
+  } finally {
+    sendOverflow();
+  }
+});
+
 test("boardd serves the drawing license notices", async ({ request }) => {
   const { httpUrl } = readState();
   const notice = await request.get(`${httpUrl}/LICENSE-LUCIDE.txt`);
