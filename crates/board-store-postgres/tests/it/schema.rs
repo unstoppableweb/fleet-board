@@ -6072,15 +6072,15 @@ fn the_ported_tables_match_the_live_sqlite_schema() -> TestResult {
                     .entry("indexes")
                     .or_default()
                     .retain(|index| !index.starts_with("items_title_trgm "));
-                expected.entry("columns").or_default().push(column_line(
-                    "title_fold",
-                    "text",
-                    "not null",
-                    "",
-                    "none",
-                    "C",
-                    "",
-                ));
+                let cols = expected.entry("columns").or_default();
+                let pos = cols
+                    .iter()
+                    .position(|c| c.starts_with("milestone_id "))
+                    .unwrap_or(cols.len());
+                cols.insert(
+                    pos,
+                    column_line("title_fold", "text", "not null", "", "none", "C", ""),
+                );
             }
             "attachments" => {
                 expected.entry("foreign keys").or_default().push(

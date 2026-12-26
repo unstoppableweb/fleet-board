@@ -34,4 +34,12 @@ CREATE TRIGGER items_milestone_guard_update BEFORE UPDATE OF kind, project_id, m
 CREATE TRIGGER project_milestones_project_insert BEFORE INSERT ON "__workspace__".project_milestones FOR EACH ROW EXECUTE FUNCTION "__workspace__".guard_milestone();
 CREATE TRIGGER project_milestones_project_update BEFORE UPDATE OF project_id ON "__workspace__".project_milestones FOR EACH ROW EXECUTE FUNCTION "__workspace__".guard_milestone();
 REVOKE EXECUTE ON FUNCTION "__workspace__".guard_milestone() FROM PUBLIC CASCADE;
+DO $$ DECLARE g pg_catalog.name; BEGIN
+ FOR g IN SELECT DISTINCT r.rolname FROM pg_catalog.pg_proc p
+  CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) acl
+  JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) acl.grantee
+  WHERE p.oid OPERATOR(pg_catalog.=) '"__workspace__".guard_milestone()'::pg_catalog.regprocedure
+   AND acl.grantee OPERATOR(pg_catalog.<>) p.proowner
+ LOOP EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION "__workspace__".guard_milestone() FROM %I CASCADE', g); END LOOP;
+END $$;
 UPDATE "__workspace__".meta SET value = '51' WHERE key OPERATOR(pg_catalog.=) 'sqlite_schema';
