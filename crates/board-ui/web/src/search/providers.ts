@@ -5,8 +5,7 @@
 // daemon's title search for cards not loaded yet; a later command-palette change adds providers of
 // commands and places. This module is the shell's contract and the card
 // providers' helpers; the palette itself (`Palette.tsx`) is a lazy chunk.
-import { observeBoards, observeItems } from "../store/observeBoards";
-import type { ApiClient } from "../api/client";
+import { anySignal, type ApiClient } from "../api/client";
 import type { ItemCard, ItemKind, PageToken, Status, StatusCategory } from "../api/types";
 import { hasTitleSearch } from "../features";
 import { setHash } from "../egress";
@@ -127,7 +126,7 @@ async function fetchBoardEntries(client: Pick<ApiClient, "rpc">, signal?: AbortS
     after = result.next;
   }
   signal?.throwIfAborted();
-  return observeBoards(client.rpc, entries);
+  return entries;
 }
 
 /**
@@ -345,7 +344,7 @@ export function titleSearch(
         const page = await client.rpc(
           "find_items",
           { title, kind: options.kind, ...(board === undefined ? {} : { prefer_board: board }), limit: PROVIDER_LIMIT - items.length, ...(after === undefined ? {} : { after }) },
-          signal,
+          anySignal(signal, sessionSignal),
         );
         items.push(...page.items);
         if (page.next === undefined) break;
@@ -387,7 +386,6 @@ export function titleSearch(
         }
         return row(info);
       }));
-      if (!signal?.aborted && !sessionSignal?.aborted) observeItems(client.rpc, items);
       const current = [...rows];
       for (const [entry, revisions] of late) {
         void entry.promise.then((info) => {

@@ -12,7 +12,7 @@
 // - an open board's event changes a wait on the agent, or touches an item
 //   in the list (cleared, re-asked of someone else, renamed, deleted).
 // Who asked is on the card (`waiting_by`), so the view reads nothing else.
-import { recipientIds, type EventEnvelope, type InboxEventEnvelope, type ItemCard, type Rpc } from "../api/types";
+import { recipientIds, type EventEnvelope, type InboxEventEnvelope, type ItemCard, type ParamsOf, type ResultOf, type Rpc } from "../api/types";
 
 export const WAITING_PAGE = 50;
 
@@ -46,6 +46,7 @@ export class WaitingFeed {
     /** The signed-in agent's id; the list keeps its open forms and drafts per agent. */
     readonly self: string,
     private readonly changed: () => void,
+    private readonly read: <M extends "find_items" | "get_board">(method: M, params: ParamsOf<M>, signal?: AbortSignal) => Promise<ResultOf<M>> = rpc,
   ) {}
 
   dispose(): void {
@@ -80,7 +81,7 @@ export class WaitingFeed {
     const mine = ++this.started;
     const { signal } = this.abort;
     try {
-      const page = await this.rpc("find_items", { waiting_on: this.self, limit: WAITING_PAGE }, signal);
+      const page = await this.read("find_items", { waiting_on: this.self, limit: WAITING_PAGE }, signal);
       if (signal.aborted) return;
       this.items = page.items;
       this.more = page.next !== undefined;
@@ -132,7 +133,7 @@ export class WaitingFeed {
     if (this.slugs.has(board)) return;
     this.slugs.set(board, undefined);
     const { signal } = this.abort;
-    void this.rpc("get_board", { board }, signal).then(
+    void this.read("get_board", { board }, signal).then(
       (info) => {
         if (signal.aborted) return;
         this.slugs.set(board, info.board.slug);

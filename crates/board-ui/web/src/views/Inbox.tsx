@@ -4,7 +4,7 @@
 // per session, shared by the board picker and every board view.
 import { createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
-import { BOARD_ACCESS_ENDED, hostedRpc, reloadOnAccessEnd, shownBoards } from "../accessEnd";
+import { BOARD_ACCESS_ENDED, hostedRpc, reloadOnAccessEnd } from "../accessEnd";
 import { EventStream, type ConnectionState } from "../api/sse";
 import type { BoardId, InboxEventEnvelope, Rpc } from "../api/types";
 import { InboxController } from "../store/inboxController";
@@ -25,7 +25,6 @@ export interface InboxUi {
   setOpen(open: boolean): void;
   stream: Accessor<ConnectionState>;
   ready: Accessor<boolean>;
-  observeBoard?(id: BoardId): void;
   /** Subscribes to the private stream's events (after the inbox applied each); returns the unsubscribe. */
   onEvent(fn: (event: InboxEventEnvelope) => void): () => void;
   /** Subscribes to private stream resets; returns the unsubscribe. */
@@ -34,8 +33,7 @@ export interface InboxUi {
 
 /** Starts the session's inbox: first page and count, then the private stream. Disposed with its owner. */
 export function createInbox(client: ApiClient, onUnauthorized: () => void, presence: PresenceUi | null = null): InboxUi {
-  const shown = hostedRpc === client.rpc ? new Set<BoardId>() : undefined;
-  if (shown) shownBoards.set(client.rpc, shown);
+  const shown = hostedRpc === client.rpc ? (client.shownBoards = new Set<BoardId>()) : undefined;
   // Undefined is startup. False suspends views during access check retries.
   const [gate, setGate] = createSignal<boolean | undefined>(client.manifest?.events.includes(BOARD_ACCESS_ENDED) ? undefined : true);
   const ready = () => gate() === true;
@@ -103,7 +101,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   });
   void controller.load().catch(fail);
   onCleanup(() => {
-    if (shown) shownBoards.delete(client.rpc);
+    if (shown) client.shownBoards = null;
     inbox.favorites?.dispose();
     offReloaded();
     unsubscribe();
@@ -121,7 +119,6 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   };
   const inbox: InboxUi = {
     rpc: client.rpc, onUnauthorized, controller, tick: () => void tick(), open, setOpen, stream, ready, onEvent, onReset,
-    observeBoard: shown && ((id) => shown.add(id)),
   };
   return inbox;
 }

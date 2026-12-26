@@ -73,6 +73,7 @@ export class WaitingPages<Before = undefined> {
   private readonly deleted = new Map<string, number>();
   private state: "idle" | "running" | "again" = "idle";
   private readonly abort = new AbortController();
+  private readAbort = new AbortController();
 
   constructor(
     private readonly rpc: Rpc,
@@ -101,6 +102,7 @@ export class WaitingPages<Before = undefined> {
   /** A stream reset: a read in flight belongs to the old timeline and never publishes; the rows stay until the next read. */
   clear(): void {
     this.epoch++;
+    this.readAbort.abort(); this.readAbort = new AbortController();
   }
 
   /** Reads the kept pages (again): the view opened, or the feed read again (a notice, a board event, Refresh). */
@@ -110,6 +112,7 @@ export class WaitingPages<Before = undefined> {
 
   dispose(): void {
     this.abort.abort();
+    this.readAbort.abort();
   }
 
   /** A read runs (or is queued after the one that just ended): the items are not yet the newest. */
@@ -126,6 +129,7 @@ export class WaitingPages<Before = undefined> {
     const mine = ++this.started;
     const before = this.starting?.();
     const epoch = this.epoch;
+    const { signal } = this.readAbort;
     let ok = false;
     try {
       // By id: a card that moved across a page boundary between two requests is listed once.
@@ -135,7 +139,7 @@ export class WaitingPages<Before = undefined> {
         let after: PageToken | undefined;
         let read = 0;
         do {
-          const page = await this.rpc("query_items", { all_boards: true, kind, filter: "waiting:@me", order: "waiting_desc", limit: WAITING_PAGE, ...(after === undefined ? {} : { after }) }, this.abort.signal);
+          const page = await this.rpc("query_items", { all_boards: true, kind, filter: "waiting:@me", order: "waiting_desc", limit: WAITING_PAGE, ...(after === undefined ? {} : { after }) }, signal);
           for (const item of page.items) items.set(item.id, forRecipient(item, this.self));
           after = page.next;
         } while (after !== undefined && epoch === this.epoch && ++read < PAGE_CAP);

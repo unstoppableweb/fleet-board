@@ -599,7 +599,6 @@ export function BoardView(props: {
     const item = props.item();
     if (deleted() || !current) return;
     const { slug, id } = current;
-    props.inbox?.observeBoard?.(id);
     const open = section();
     // An attachment previewed over the item (`…/a/<att_…>`) stays in the address,
     // and so does the search (`?q=`), so a filtered board is linkable.
