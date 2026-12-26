@@ -5890,12 +5890,26 @@ fn snapshot_pg_table(
     };
     client
         .query_one(
-            &format!("SELECT ARRAY(SELECT {expr} FROM {schema}.{table} r ORDER BY r.id)"),
+            &format!(
+                "SELECT ARRAY(SELECT {expr} FROM {schema}.{table} r ORDER BY ({expr}) COLLATE \"C\")"
+            ),
             &[],
         )
         .map_err(safe("snapshot table rows"))?
         .try_get(0)
         .map_err(safe("extract table snapshot"))
+}
+
+fn pg_workspace_tables(client: &mut Client, schema: &str) -> Result<Vec<String>, String> {
+    client
+        .query_one(
+            "SELECT ARRAY(SELECT tablename::text FROM pg_catalog.pg_tables \
+             WHERE schemaname = $1 ORDER BY tablename COLLATE \"C\")",
+            &[&schema],
+        )
+        .map_err(safe("list workspace tables"))?
+        .try_get(0)
+        .map_err(safe("extract workspace tables"))
 }
 
 #[test]
@@ -5916,6 +5930,15 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
         .map_err(safe("extract agent"))?;
     let p_status = board_core::StatusId::new().to_string();
     let t_status = board_core::StatusId::new().to_string();
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.board_members(board_id,agent_id,joined_at,role) \
+                 VALUES($1,$2,1,'admin')"
+            ),
+            &[&board, &agent],
+        )
+        .map_err(safe("seed board_member"))?;
     migrator
         .execute(
             &format!(
@@ -5946,6 +5969,14 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
             )
             .map_err(safe("seed item"))?;
     }
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.item_fields(item,key,value) VALUES($1,'milestone','MVP')"
+            ),
+            &[&t1],
+        )
+        .map_err(safe("seed item_field"))?;
     let comment_id = board_core::CommentId::new().to_string();
     migrator
         .execute(
@@ -5964,11 +5995,35 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
         .map_err(safe("read store_id before upgrade"))?
         .try_get(0)
         .map_err(safe("extract store_id before upgrade"))?;
-    let before_boards = snapshot_pg_table(&mut migrator, schema, "boards", None)?;
-    let before_agents = snapshot_pg_table(&mut migrator, schema, "agents", None)?;
-    let before_statuses = snapshot_pg_table(&mut migrator, schema, "statuses", None)?;
-    let before_items = snapshot_pg_table(&mut migrator, schema, "items", Some("milestone_id"))?;
-    let before_comments = snapshot_pg_table(&mut migrator, schema, "comments", None)?;
+    let v13_tables: Vec<String> = pg_workspace_tables(&mut migrator, schema)?
+        .into_iter()
+        .filter(|table| table != "meta")
+        .collect();
+    assert!(
+        !v13_tables.iter().any(|t| t == "project_milestones"),
+        "real v13 workspace must not have project_milestones"
+    );
+    let seeded_tables = [
+        "agents",
+        "board_aliases",
+        "board_members",
+        "board_slug_locks",
+        "boards",
+        "comments",
+        "item_fields",
+        "items",
+        "settings",
+        "statuses",
+    ];
+    let mut before_rows = BTreeMap::new();
+    for table in &v13_tables {
+        let drop_key = (table == "items").then_some("milestone_id");
+        let rows = snapshot_pg_table(&mut migrator, schema, table, drop_key)?;
+        if seeded_tables.contains(&table.as_str()) {
+            assert!(!rows.is_empty(), "{table} must be populated before upgrade");
+        }
+        before_rows.insert(table.clone(), rows);
+    }
 
     let outcome = migrate(&workspace.migrator_config(), NoTls, schema)?;
     assert_eq!(outcome.from_version, 13);
@@ -5977,29 +6032,25 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
     let runtime_store_id = open_runtime(&mut workspace.runtime()?, schema, None)?;
     assert_eq!(runtime_store_id.to_string(), store_id_before);
     let meta_rows = meta(&mut migrator, schema)?;
+    assert_eq!(meta_rows.len(), 3);
+    assert_eq!(meta_rows["store_id"], store_id_before);
     assert_eq!(meta_rows["postgres_schema"], "14");
     assert_eq!(meta_rows["sqlite_schema"], "51");
 
-    assert_eq!(
-        snapshot_pg_table(&mut migrator, schema, "boards", None)?,
-        before_boards
-    );
-    assert_eq!(
-        snapshot_pg_table(&mut migrator, schema, "agents", None)?,
-        before_agents
-    );
-    assert_eq!(
-        snapshot_pg_table(&mut migrator, schema, "statuses", None)?,
-        before_statuses
-    );
-    assert_eq!(
-        snapshot_pg_table(&mut migrator, schema, "items", Some("milestone_id"))?,
-        before_items
-    );
-    assert_eq!(
-        snapshot_pg_table(&mut migrator, schema, "comments", None)?,
-        before_comments
-    );
+    for table in &v13_tables {
+        let drop_key = (table == "items").then_some("milestone_id");
+        let after = snapshot_pg_table(&mut migrator, schema, table, drop_key)?;
+        assert_eq!(after, before_rows[table], "{table} rows changed on upgrade");
+    }
+    let milestone_rows: i64 = migrator
+        .query_one(
+            &format!("SELECT count(*) FROM {schema}.project_milestones"),
+            &[],
+        )
+        .map_err(safe("count project_milestones"))?
+        .try_get(0)
+        .map_err(safe("extract project_milestones count"))?;
+    assert_eq!(milestone_rows, 0);
     let non_null_milestones: i64 = migrator
         .query_one(
             &format!("SELECT count(*) FROM {schema}.items WHERE milestone_id IS NOT NULL"),

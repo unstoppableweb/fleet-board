@@ -16515,17 +16515,18 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
     })
     .to_string();
 
-    let tables = [
+    let seeded_tables = [
         "meta",
         "agents",
         "boards",
+        "board_aliases",
         "board_members",
         "statuses",
         "items",
         "item_fields",
         "comments",
     ];
-    let (v50_cols, before_rows) = {
+    let (v50_tables, v50_cols, before_rows) = {
         let conn = Connection::open(&path)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.execute(
@@ -16538,6 +16539,10 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
              version,created_by,created_at,updated_at,next_number,data) \
              VALUES(?1,'milestones','Milestones','','',0,1,?2,2,2,5,'{}')",
             params![board_id.to_string(), agent_id.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO board_aliases(slug,board_id) VALUES('old-milestones',?1)",
+            [board_id.to_string()],
         )?;
         conn.execute(
             "INSERT INTO board_members(board_id,agent_id,joined_at,role) VALUES(?1,?2,2,'admin')",
@@ -16610,9 +16615,20 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
                 comment_json,
             ],
         )?;
+        let all_tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(
+            !all_tables.iter().any(|t| t == "project_milestones"),
+            "real v50 database must not have project_milestones"
+        );
         let mut cols_map = std::collections::BTreeMap::new();
         let mut snap = std::collections::BTreeMap::new();
-        for table in tables {
+        for table in &all_tables {
             let cols: Vec<String> = conn
                 .prepare(&format!("PRAGMA table_info(\"{table}\")"))?
                 .query_map([], |row| row.get(1))?
@@ -16621,10 +16637,14 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
                 !(table == "items" && cols.iter().any(|c| c == "milestone_id")),
                 "real v50 items table must not have milestone_id"
             );
-            snap.insert(table, snapshot_sqlite_table(&conn, table, &cols)?);
-            cols_map.insert(table, cols);
+            let rows = snapshot_sqlite_table(&conn, table, &cols)?;
+            if seeded_tables.contains(&table.as_str()) {
+                assert!(!rows.is_empty(), "{table} must be populated before upgrade");
+            }
+            snap.insert(table.clone(), rows);
+            cols_map.insert(table.clone(), cols);
         }
-        (cols_map, snap)
+        (all_tables, cols_map, snap)
     };
 
     let step = runbook_51_to_50()?;
@@ -16658,10 +16678,15 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
 
     let conn = Connection::open(&path)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-    for table in tables {
+    for table in &v50_tables {
         let after = snapshot_sqlite_table(&conn, table, &v50_cols[table])?;
         assert_eq!(after, before_rows[table], "{table} rows changed on upgrade");
     }
+    let milestone_rows: i64 =
+        conn.query_row("SELECT count(*) FROM project_milestones", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(milestone_rows, 0);
     let non_null_milestones: i64 = conn.query_row(
         "SELECT count(*) FROM items WHERE milestone_id IS NOT NULL",
         [],
