@@ -1,5 +1,6 @@
 // The board activity panel (loaded lazily with its feed, `lazy.tsx`): the
 // board's recent activity, newest first, with a kind filter and paging.
+import { boardMark } from "./BoardMark";
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { errorCode } from "../api/client";
 import type { ActivityKind, Agent, BoardSummary, EventEnvelope, ItemKind, Rpc, StatusCategory } from "../api/types";
@@ -72,6 +73,7 @@ function ActivityEntry(p: {
     <li class="history-entry activity-entry" data-testid="activity-entry" data-kind={p.event.kind} data-seq={p.event.seq} data-item={id} data-scope={id === undefined ? "board" : "item"}>
       <div class="activity-item">
         <Show when={p.board}>
+          {boardMark(p.board?.())}
           <span class="board-chip" data-testid="board-chip" title={redactText(p.board?.()?.name ?? "")}>
             {redactText(p.board?.()?.slug ?? "Board")}
           </span>

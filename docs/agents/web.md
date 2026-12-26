@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 168,052 B**: what a typical task open loads (the first load,
+- **Task content ≤ 168,137 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 168,052 B
-  content cap (167,952 B measured, plus 100 B of room).
+  Count all other files against the 168,137 B
+  content cap (168,037 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -196,7 +196,7 @@ Two growth guards follow:
   `index.html` doesn't reference, so no one surface grows too big.
   `ItemPanel.js` has a temporary 41,984 B limit. The planned split brings it back to 40,960 B.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 391,086 B** (about 381.9 KB) covers all JS and CSS in
+- **Total at most 391,893 B** (about 382.7 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -205,8 +205,9 @@ Two growth guards follow:
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
   The sidebar builds before and after the appearance merge measured
   384,275 B and 389,523 B total, with 166,877 B and 167,272 B task content.
-  The measured total is 390,986 B, with 100 B of room in the cap, over
-  main's composition-Escape build (390,676 B total, 167,801 B task content).
+  The lists, inbox and search board marks build measured 391,793 B total,
+  with 100 B of room in the cap. Its stacked base measured 390,986 B total
+  and 167,952 B task content after main's composition-Escape change.
   Main's sign-in link check measured 387,550 B total and 167,400 B task
   content. The bounded board check measured 387,342 B total, following the board
   appearance build (386,480 B) and the

@@ -3,6 +3,7 @@
 // each row the ref, status, title, labels, owner and date (due, else last
 // update). A row is a link, so a click or Enter opens the task's page.
 // Agent-written text is text, never HTML, and shows no sign-in token.
+import { boardMark } from "./BoardMark";
 import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
 import type { ItemCard, Label, StatusCategory } from "../api/types";
 import { dueLabel, todaySignal } from "../due";
@@ -82,7 +83,7 @@ export function GroupedRows<Row>(props: {
   href: (card: ItemCard) => string;
   label: (id: string, card: ItemCard) => Label | undefined;
   now: () => number;
-  board?: (card: ItemCard) => { slug: string; name: string } | undefined;
+  board?: (card: ItemCard) => { slug: string; name: string; icon?: string; color?: string } | undefined;
   status?: (card: ItemCard) => { name: string; color?: string | undefined; note?: string | undefined } | undefined;
   testid?: string;
   closed?: ReadonlySet<string>;
@@ -155,8 +156,8 @@ export function GroupedRows<Row>(props: {
                 <Show when={board()}>
                   {(b) => (
                     <>
-                      <span class="board-chip" data-testid="board-chip" title={redactText(b().name)}>
-                        {fields().boardSlug ?? b().slug}
+                      <span class="board-chip entity-label" data-testid="board-chip" title={redactText(b().name)}>
+                        {boardMark({ id: card().board_id, ...b() })}<span>{fields().boardSlug ?? b().slug}</span>
                       </span>
                       {" "}
                     </>

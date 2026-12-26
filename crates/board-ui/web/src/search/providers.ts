@@ -5,8 +5,9 @@
 // daemon's title search for cards not loaded yet; a later command-palette change adds providers of
 // commands and places. This module is the shell's contract and the card
 // providers' helpers; the palette itself (`Palette.tsx`) is a lazy chunk.
-import { anySignal, type ApiClient } from "../api/client";
+import { anySignal, errorCode, type ApiClient } from "../api/client";
 import type { ItemCard, ItemKind, PageToken, Status, StatusCategory } from "../api/types";
+import { reloadOnAccessEnd } from "../accessEnd";
 import { hasTitleSearch } from "../features";
 import { setHash } from "../egress";
 import { boardHash, UNIFIED_HASH } from "../route";
@@ -31,6 +32,7 @@ export interface PaletteResult {
 }
 
 export interface PaletteItemDetail {
+  boardId: string;
   slug: string;
   number: number;
   status: string;
@@ -95,7 +97,7 @@ function currentStatus(card: ItemCard, status?: Status): Status | undefined {
 function itemDetail(card: ItemCard, slug: string, status: Status | undefined, fallbackStatus?: string): PaletteItemDetail {
   status = currentStatus(card, status);
   return {
-    slug,
+    slug, boardId: card.board_id,
     number: card.number,
     status: status?.name ?? fallbackStatus ?? "",
     category: status?.role === "duplicate" ? "duplicate" : status?.category ?? card.status_category ?? "unknown",
@@ -167,7 +169,7 @@ export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: Abor
           detail: name === board.slug ? "Board" : `Board · ${board.slug}`,
           score: found.score,
           ...(exact ? { pinFirst: true } : {}),
-          run: () => setHash(boardHash(board.slug, "task")),
+          run: () => setHash(boardHash(board.id, "task")),
         });
       }
     }
@@ -314,7 +316,8 @@ export function titleSearch(
       try {
         const result = await client.rpc("get_board", { board }, transport.signal);
         info = { slug: result.board.slug, statuses: result[catalog], fetchedAt: Date.now() };
-      } catch {
+      } catch (error) {
+        if (!transport.signal.aborted && ["not_found", "forbidden"].includes(errorCode(error) ?? "")) reloadOnAccessEnd(client.rpc);
         // Drop the failed lookup so a later query can retry.
       }
       if (!transport.signal.aborted) finish(info);

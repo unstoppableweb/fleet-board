@@ -9,6 +9,7 @@
 // the row's link) and opening it again brings them back; a form whose wait
 // is replaced, answered elsewhere or cleared stays, closed and read-only,
 // with its draft and why, until dismissed.
+import { boardMark } from "./BoardMark";
 import { createMemo, createSignal, For, Show, type Accessor, type JSX } from "solid-js";
 import { recipientIds, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { listAgents } from "../store/agents";
@@ -85,9 +86,9 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
     <li data-questions={count() ? "true" : undefined} data-gone={p.gone ? "true" : undefined}>
       {/* A blank line separates each block in the row text. */}
       {"\n\n"}
-      <a href={itemHash(slug() ?? p.item.board_id, p.item.kind, p.item.number)} class="waiting-entry" data-testid="waiting-entry" data-ref={ref()} onClick={() => p.close()}>
+      <a href={itemHash(p.item.board_id, p.item.kind, p.item.number)} class="waiting-entry" data-testid="waiting-entry" data-ref={ref()} onClick={() => p.close()}>
         <span class="waiting-head">
-          <span class="find-ref">{ref()}</span>{" · "}
+          <span class="find-ref entity-label">{boardMark((p.waiting.tick(), p.waiting.feed.details(p.item.board_id)))}<span>{ref()}</span></span>{" · "}
           <span class="waiting-title">{redactText(p.item.title)}</span>
         </span>
         {"\n\n"}

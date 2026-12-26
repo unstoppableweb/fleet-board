@@ -21,6 +21,7 @@
   border-bottom: 1px solid var(--line-primary);
 }
 
+.page-crumbs > .page-crumb-sep:first-child { display: none; }
 .page-crumbs,
 .page-crumbs > a:first-child,
 .page-nav {

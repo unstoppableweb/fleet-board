@@ -1,3 +1,4 @@
+import type { JSX } from "solid-js";
 import type { ItemCard, ItemKind, Rpc, StatusId } from "../api/types";
 import type { BoardController } from "../store/controller";
 import type { BoardStore } from "../store/board";
@@ -56,7 +57,7 @@ export interface BoardCtx {
   /** A toast in the view (a refused pick). */
   notify(text: string): void;
   /** The unified view: the card's board chip (its slug; the board's name on hover), in place of the ref's slug. */
-  boardChip?: { slug: () => string; name: () => string };
+  boardChip?: { slug: () => string; name: () => string; mark: () => JSX.Element };
   /** The unified view: the card's own status name, when it differs from its column's title. */
   statusNote?: (card: ItemCard) => string | undefined;
   /** The daemon supports title search (manifest feature `item.title_search`). */

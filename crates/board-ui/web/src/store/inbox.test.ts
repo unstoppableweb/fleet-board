@@ -499,8 +499,8 @@ describe("Inbox reference links", () => {
 
   it("links a message about an item to that item's detail panel, in its kind's view", async () => {
     const details = inboxDetails(new InboxController(rpcFor({ tsk_a: { number: 4 }, prj_b: { number: 1 } })));
-    expect(await details.refLink({ board: "brd_x", item: "tsk_a" })).toEqual({ href: "#/b/web/i/4", label: "web#4" });
-    expect(await details.refLink({ board: "brd_x", item: "prj_b" })).toEqual({ href: "#/b/web/projects/i/1", label: "web#1" });
+    expect(await details.refLink({ board: "brd_x", item: "tsk_a" })).toEqual({ href: "#/b/brd_x/i/4", label: "web#4" });
+    expect(await details.refLink({ board: "brd_x", item: "prj_b" })).toEqual({ href: "#/b/brd_x/projects/i/1", label: "web#1" });
   });
 
   it("links a moved task on its current board, never the message's board with the new number", async () => {
@@ -512,13 +512,13 @@ describe("Inbox reference links", () => {
       throw new Error(`unexpected ${method}`);
     }) as Rpc;
     const details = inboxDetails(new InboxController(rpc));
-    expect(await details.refLink({ board: "brd_intake", item: "tsk_a" })).toEqual({ href: "#/b/web/i/42", label: "web#42" });
+    expect(await details.refLink({ board: "brd_intake", item: "tsk_a" })).toEqual({ href: "#/b/brd_web/i/42", label: "web#42" });
   });
 
   it("falls back to the board view when the item is gone, or there is none", async () => {
     const details = inboxDetails(new InboxController(rpcFor({ tsk_gone: null })));
-    expect(await details.refLink({ board: "brd_x", item: "tsk_gone" })).toEqual({ href: "#/b/web", label: "web" });
-    expect(await details.refLink({ board: "brd_x" })).toEqual({ href: "#/b/web", label: "web" });
+    expect(await details.refLink({ board: "brd_x", item: "tsk_gone" })).toEqual({ href: "#/b/brd_x", label: "web" });
+    expect(await details.refLink({ board: "brd_x" })).toEqual({ href: "#/b/brd_x", label: "web" });
   });
 
   it.each([

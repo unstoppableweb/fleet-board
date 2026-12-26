@@ -13,6 +13,8 @@ import { MenuList, type MenuItem, type MenuListApi } from "../ui/Menu";
 import { uid } from "../ui/ids";
 import { SearchIcon } from "../ui/icons";
 import { StatusGlyph } from "../ui/StatusGlyph";
+import { boardMark } from "../views/BoardMark";
+import { useBoardInventory } from "../views/BoardPicker";
 import { HEX, type BoardCtx } from "../views/context";
 import { prepare } from "./fuzzy";
 import { boards, loadedCards, PROVIDER_LIMIT, titleSearch, type KnownCard, type PaletteItemDetail, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
@@ -42,15 +44,15 @@ export function arrange(groups: ReadonlyArray<readonly PaletteResult[]>): Palett
   });
 }
 
-function ItemDetail({ slug, number, status }: PaletteItemDetail): JSX.Element {
-  const board = redactText(slug);
+function ItemDetail(p: PaletteItemDetail & { appearance: () => Parameters<typeof boardMark>[0] }): JSX.Element {
+  const board = () => p.appearance() ? redactText(p.slug) : "";
   return (
     <span class="palette-item-detail">
-      <span class="card-ref" title={`${board}#${number}`}>
-        <span class="ref-slug">{board}</span>
-        <span class="ref-num">#{number}</span>
+      <span class="card-ref" title={`${board()}#${p.number}`}>
+        {boardMark(p.appearance())}<span class="ref-slug">{board()}</span>
+        <span class="ref-num">#{p.number}</span>
       </span>
-      {status && <span class="palette-status">{redactText(status)}</span>}
+      {p.status && <span class="palette-status">{redactText(p.status)}</span>}
     </span>
   );
 }
@@ -71,7 +73,7 @@ export function BoardPalette(props: {
       fallbackStatus: props.categoryNames[card.status_category ?? ""],
       open: () => {
         if (card.board_id === store.board()?.id) props.openItem(card.number);
-        else setHash(itemHash(slug, kind, card.number));
+        else setHash(itemHash(card.board_id, kind, card.number));
       },
     });
     const known = function* (): Iterable<KnownCard> {
@@ -94,6 +96,7 @@ export function BoardPalette(props: {
 
 export function Palette(props: PaletteProps): JSX.Element {
   const id = uid("palette");
+  const board = useBoardInventory();
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
   const [query, setQuery] = createSignal("");
   const [rows, setRows] = createSignal<MenuItem[]>([]);
@@ -139,8 +142,8 @@ export function Palette(props: PaletteProps): JSX.Element {
       // spans index the title as written, so a redacted one shows none.
       const label = redactText(result.label);
       const detail = result.detail;
-      const count = typeof detail === "string" ? redactText(detail) : detail && <ItemDetail {...detail} />;
-      const icon = typeof detail === "object" && detail.status
+      const count = typeof detail === "string" ? redactText(detail) : detail && <ItemDetail {...detail} appearance={() => board().get(detail.boardId)} />;
+      const icon = result.id.startsWith("board:") ? () => boardMark(board().get(result.id.slice(6))) : typeof detail === "object" && detail.status
         ? () => <StatusGlyph category={detail.category} color={detail.color && HEX.test(detail.color) ? detail.color : undefined} />
         : undefined;
       next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, icon, count, group, groupLabel, title: label, testid: "palette-result" });
