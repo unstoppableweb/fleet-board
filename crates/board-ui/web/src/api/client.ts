@@ -6,6 +6,7 @@ import { replaceAddress } from "../egress";
 
 export const PROTOCOL = "4";
 const TOKEN_KEY = "board.token";
+const authHeaders = (token: string) => ({ Authorization: `Bearer ${token}`, "Board-Protocol": PROTOCOL, "Board-Client": "web" });
 
 /** A failed API call: the server's error body, or a transport failure as `unavailable`. */
 export class ApiError extends Error {
@@ -297,11 +298,16 @@ export class ApiClient {
 
   /** Every request's headers; `Board-Client: web` names this client (its writes record `surface: web`). */
   headers(extra?: Record<string, string>): Record<string, string> {
-    return { Authorization: `Bearer ${this.token}`, "Board-Protocol": PROTOCOL, "Board-Client": "web", ...extra };
+    return { ...authHeaders(this.token), ...extra };
+  }
+
+  static async previewAgent(token: string): Promise<Agent | null> {
+    const response = await fetch("/api/v1/hello", { method: "GET", headers: authHeaders(token), cache: "no-store", credentials: "omit" });
+    return response.ok ? (await readJson(response) as Welcome | null)?.agent ?? null : null;
   }
 
   async hello(signal?: AbortSignal): Promise<Welcome> {
-    const welcome = await this.request<Welcome>("/api/v1/hello", { method: "GET", headers: this.headers(), signal }, false);
+    const welcome = await this.#request<Welcome>("/api/v1/hello", { method: "GET", headers: this.headers(), signal }, false);
     this.agent = welcome.agent ?? null;
     this.manifest = welcome.manifest ?? null;
     return welcome;
@@ -316,7 +322,7 @@ export class ApiClient {
     const body = JSON.stringify(meta === undefined ? { method, params } : { method, params, meta });
     const readUnread = method !== "inbox_after" && method !== "events_after";
     const once = (): Promise<ResultOf<M>> =>
-      this.request<ResultOf<M>>("/api/v1/rpc", { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body, signal }, true, readUnread);
+      this.#request<ResultOf<M>>("/api/v1/rpc", { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body, signal }, true, readUnread);
     if (!RETRY_BUSY_METHODS.has(method)) return once();
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -330,11 +336,28 @@ export class ApiClient {
   };
   readonly rpc: Rpc = async <M extends MethodName>(...args: [M, ParamsOf<M>, AbortSignal?, RequestMeta?]): Promise<ResultOf<M>> => {
     const result = await this.#rawRpc(...args);
+    // Record reply boards before display filters so each board name on screen gets an access check.
     if (this.shownBoards && !args[2]?.aborted) observeReply(this.shownBoards, args[0], result);
     return result;
   };
-  readonly compareBoardsPage = (params: ParamsOf<"list_boards">, signal?: AbortSignal) => this.#rawRpc("list_boards", params, signal);
-  readonly waitingFeedRead = <M extends "find_items" | "get_board">(method: M, params: ParamsOf<M>, signal?: AbortSignal) => this.#rawRpc(method, params, signal);
+  readonly boardLabel = (id: string | undefined, name: string): string => {
+    if (id && name && id !== name) this.shownBoards?.add(id);
+    return name;
+  };
+
+  async readableBoardIds(signal: AbortSignal): Promise<Set<string>> {
+    const ids = new Set<string>();
+    for (let after: string | undefined; ;) {
+      signal.throwIfAborted();
+      const result = await this.#rawRpc("list_boards", { limit: 500, after }, signal);
+      for (const { id } of result.items) ids.add(id);
+      if (!result.next) return ids;
+      after = result.next;
+    }
+  }
+
+  readonly waitingItems = (waiting_on: string, limit: number, signal: AbortSignal) => this.#rawRpc("find_items", { waiting_on, limit }, signal);
+  readonly waitingBoardSlug = async (board: string, signal: AbortSignal) => (await this.#rawRpc("get_board", { board }, signal)).board.slug;
 
   /**
    * Uploads one file (`PUT /api/v1/attachments`, the raw bytes as the body)
@@ -347,7 +370,7 @@ export class ApiClient {
   async uploadAttachment(meta: UploadMeta, file: Blob, signal?: AbortSignal, beforeSend?: () => void): Promise<AttachmentWritten> {
     const { uploadRequest } = await import("./attachmentUpload");
     beforeSend?.();
-    return this.request<AttachmentWritten>(PATH_ATTACHMENTS, uploadRequest(this, meta, file, signal), true);
+    return this.#request<AttachmentWritten>(PATH_ATTACHMENTS, uploadRequest(this, meta, file, signal), true);
   }
 
   /**
@@ -355,7 +378,7 @@ export class ApiClient {
    * a URL); the caller makes an object URL of the Blob and revokes it.
    */
   async downloadAttachment(id: string, signal?: AbortSignal, read?: AttachmentReader): Promise<Blob> {
-    const response = await this.send(`${PATH_ATTACHMENTS}/${encodeURIComponent(id)}/content`, { method: "GET", headers: this.headers(), signal });
+    const response = await this.#send(`${PATH_ATTACHMENTS}/${encodeURIComponent(id)}/content`, { method: "GET", headers: this.headers(), signal });
     if (response.ok) {
       try {
         return await (read ? read(response) : response.blob());
@@ -366,7 +389,7 @@ export class ApiClient {
     throw this.failure(response, await readJson(response));
   }
 
-  private async send(path: string, init: RequestInit, readUnread = true): Promise<Response> {
+  async #send(path: string, init: RequestInit, readUnread = true): Promise<Response> {
     this.sentCount += 1;
     const number = this.sentCount;
     let response: Response;
@@ -380,8 +403,8 @@ export class ApiClient {
     return response;
   }
 
-  private async request<T>(path: string, init: RequestInit, envelope: boolean, readUnread = true): Promise<T> {
-    const response = await this.send(path, init, readUnread);
+  async #request<T>(path: string, init: RequestInit, envelope: boolean, readUnread = true): Promise<T> {
+    const response = await this.#send(path, init, readUnread);
     const body = await readJson(response);
     if (envelope && isRecord(body) && body.ok === true) return body.result as T;
     if (!envelope && response.ok && body !== null) return body as T;

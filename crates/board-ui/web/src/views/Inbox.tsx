@@ -25,6 +25,7 @@ export interface InboxUi {
   setOpen(open: boolean): void;
   stream: Accessor<ConnectionState>;
   ready: Accessor<boolean>;
+  retryBoardCheck: Accessor<(() => void) | undefined>;
   /** Subscribes to the private stream's events (after the inbox applied each); returns the unsubscribe. */
   onEvent(fn: (event: InboxEventEnvelope) => void): () => void;
   /** Subscribes to private stream resets; returns the unsubscribe. */
@@ -117,8 +118,10 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
     resetListeners.add(fn);
     return () => resetListeners.delete(fn);
   };
+  const retryBoardCheck = () => { if (controller.boardCheckStopped) void controller.load(true).catch(fail); };
   const inbox: InboxUi = {
     rpc: client.rpc, onUnauthorized, controller, tick: () => void tick(), open, setOpen, stream, ready, onEvent, onReset,
+    retryBoardCheck: () => (tick(), controller.boardCheckStopped ? retryBoardCheck : undefined),
   };
   return inbox;
 }

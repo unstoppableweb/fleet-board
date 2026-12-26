@@ -21,6 +21,7 @@ import { itemHash } from "../route";
 import { cycleDependency, dependencyRef, errorCode, type ItemController } from "../store/itemController";
 import { pickedTaskRef } from "../relations";
 import { allBoards } from "./BoardPicker";
+import { useBoardLabel } from "./Navigation";
 import { redactText } from "../safeLinks";
 import { ItemPicker, looksLikeRef } from "./relationPicker";
 import { capped } from "./capped";
@@ -103,6 +104,7 @@ export function DependenciesSection(p: {
     p.track();
     return dep.board === undefined ? p.controller.status(dep.status_id) : undefined;
   };
+  const boardLabel = useBoardLabel();
   const href = (dep: DependencyRef): string => itemHash(p.addressBoard === undefined ? (dep.board?.slug ?? p.slug()) : (dep.board?.id ?? p.addressBoard), "task", dep.number);
   /** Another board's slug by id (the boards read for the picker), this board's own. */
   const slugOf = (id: string): string | undefined => (id === p.boardId ? p.slug() : boards()?.find((b) => b.id === id)?.slug);
@@ -157,7 +159,7 @@ export function DependenciesSection(p: {
         <StatusGlyph category={status(dep)?.category ?? (dep.done ? "done" : "queued")} />
       </span>
       <a class="dep-link" href={href(dep)} data-testid={link}>
-        {redactText(`${refName(dep)} ${dep.title}`)}
+        {redactText(`${boardLabel(dep.board?.id, dep.board?.slug ?? "")}#${dep.number} ${dep.title}`)}
       </a>
       <Show when={status(dep)} fallback={<span class="muted dep-done-text">{dep.done ? "done" : "open"}</span>}>
         {(s) => (

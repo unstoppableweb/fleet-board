@@ -385,6 +385,44 @@ it("finishes a running board check before one follow-up check after new overflow
   expect(closePage).not.toHaveBeenCalled();
 });
 
+it("pauses after three overflowed checks and opens from a checked cursor after a retry", async () => {
+  const board = { id: crypto.randomUUID() };
+  let seq = 1;
+  let finish!: () => void;
+  const rpc = vi.fn(async (method) => {
+    if (method === "list_inbox") return pageAt(seq);
+    if (method === "list_boards") await new Promise<void>((resolve) => { finish = resolve; });
+    return { items: [board], unread: 0 };
+  });
+  const inbox = mount(rpc as Rpc);
+  await flush();
+  inbox.client.shownBoards?.add(board.id);
+  overflow(++seq);
+  await flush();
+  for (let run = 0; run < 3; run++) {
+    overflow(++seq);
+    finish();
+    await flush();
+  }
+  const checks = () => rpc.mock.calls.filter(([method]) => method === "list_boards").length;
+  expect(checks()).toBe(3);
+  expect(inbox.ready()).toBe(false);
+  expect(inbox.retryBoardCheck()).toBeTypeOf("function");
+  expect(EventStream).toHaveBeenCalledTimes(1);
+  overflow(++seq);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(checks()).toBe(3);
+  inbox.retryBoardCheck()!();
+  await flush();
+  expect(checks()).toBe(4);
+  expect(inbox.ready()).toBe(false);
+  finish();
+  await flush();
+  expect(inbox.ready()).toBe(true);
+  expect(EventStream).toHaveBeenLastCalledWith(expect.objectContaining({ after: cursor(seq) }));
+  expect(closePage).not.toHaveBeenCalled();
+});
+
 it("observes selector boards through wrapped client RPC calls", async () => {
   const moveBoard = { id: crypto.randomUUID(), slug: "move", name: "Move" };
   const depBoard = { id: crypto.randomUUID(), slug: "dep", name: "Dep" };
@@ -435,7 +473,7 @@ it("observes selector boards through wrapped client RPC calls", async () => {
   aborted.abort();
   await client.rpc("list_boards", {}, aborted.signal);
   phase = "bypass";
-  await client.compareBoardsPage({});
+  await client.readableBoardIds(inbox.controller.signal);
   phase = "check1";
   seq = 3;
   overflow(2);

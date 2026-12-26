@@ -78,11 +78,12 @@ export function Unauthorized(): JSX.Element {
   );
 }
 
-function Connecting(props: { retrying?: boolean }): JSX.Element {
+function Connecting(props: { retrying?: boolean; retryBoardCheck?: () => void }): JSX.Element {
   return (
     <div class="app">
       <main class="gate" data-testid="connecting" data-state={props.retrying ? "reconnecting" : "connecting"}>
-        <p class="muted">{props.retrying ? "Reconnecting…" : "Connecting…"}</p>
+        <p class="muted" role={props.retryBoardCheck ? "status" : undefined}>{props.retryBoardCheck ? "The inbox received more updates during three board checks." : props.retrying ? "Reconnecting…" : "Connecting…"}</p>
+        <Show when={props.retryBoardCheck}>{(retry) => <button type="button" class="tool" onClick={retry()}>Try again</button>}</Show>
       </main>
     </div>
   );
@@ -383,9 +384,9 @@ export function App(): JSX.Element {
       if (current !== generation) return;
       setLinkSignIn((held) => (held !== null && held.generation === current ? { ...held, agent } : held));
     };
-    new ApiClient(token).hello().then(
+    ApiClient.previewAgent(token).then(
       // `board web` issues links for human agents only: any other is not valid here.
-      (welcome) => answer(welcome.agent?.kind === "human" ? welcome.agent : false),
+      (agent) => answer(agent?.kind === "human" ? agent : false),
       () => answer(false),
     );
   };
@@ -697,7 +698,7 @@ export function App(): JSX.Element {
           const shared = { client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized };
           const picker = () => BoardPicker(shared);
           return (
-            <Show when={inbox?.ready() ?? true} fallback={<Connecting />}>
+            <Show when={inbox?.ready() ?? true} fallback={<Connecting retryBoardCheck={inbox?.retryBoardCheck()} />}>
             <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()}
               notify={(text) => { if (sessions.client === c) notify(text); }}
               listedItem={!!unifiedItem() && canList(current().view)} isCurrent={isCurrent} onUnauthorized={unauthorized}>

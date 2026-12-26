@@ -19,12 +19,12 @@ const MAX_PAGES = 20;
  * order: the picker, the unified view and the item panel's dependency board
  * select.
  */
-export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal, maxPages = MAX_PAGES, read?: ApiClient["compareBoardsPage"]): Promise<BoardSummary[]> {
+export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal, maxPages = MAX_PAGES): Promise<BoardSummary[]> {
   const boards: BoardSummary[] = [];
   let after: string | undefined;
   for (let page = 0; page < maxPages; page += 1) {
     signal?.throwIfAborted();
-    const result = await (read ? read({ limit: 500, after }, signal) : client.rpc("list_boards", { limit: 500, after }, signal));
+    const result = await client.rpc("list_boards", { limit: 500, after }, signal);
     boards.push(...result.items);
     if (!result.next) break;
     after = result.next;
@@ -33,7 +33,7 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
 }
 
 export async function compareBoardAccess(client: ApiClient, shown: ReadonlySet<BoardId>, signal: AbortSignal): Promise<void> {
-  const readable = new Set((await allBoards(client, signal, Infinity, client.compareBoardsPage)).map((board) => board.id));
+  const readable = await client.readableBoardIds(signal);
   // A rename can move a board across the page boundary. Check omitted IDs directly.
   for (const id of shown) {
     if (signal.aborted) return;

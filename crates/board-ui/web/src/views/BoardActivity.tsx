@@ -8,6 +8,7 @@ import { ACTIVITY_FILTERS, ActivityFeed, eventItemId, itemLink } from "../store/
 import { ActivityActors } from "../store/activityActors";
 import type { MenuItem } from "../ui/Menu";
 import { MoreRows, Row, type PartContext } from "./Activity";
+import { useBoardLabel } from "./Navigation";
 import { ActivityActor } from "./ActivityActor";
 import { BoardActivityFilter, ProjectActivityFilter, toggleChoice } from "./ActivityFilters";
 import { ago } from "./Inbox";
@@ -244,6 +245,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
     if (mine && feed.more) return "No matches on this page.";
     return mine && filtered() ? "No matching activity." : "No activity yet.";
   };
+  const boardLabel = useBoardLabel();
   const slugOf = (id: string): string | undefined => boards().get(id)?.slug;
   const entry = (event: EventEnvelope): JSX.Element => {
     const boardId = props.mine ? event.board ?? "" : props.boardId;
@@ -256,8 +258,8 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
       return {
         ...result,
         rows: result.rows.map((row) => row.map<Part>((part) => {
-          if (part.t === "item") return { t: "text", text: `${part.slug ?? ""}#${part.number} ${part.title}` };
-          if (part.t === "ref") return { t: "text", text: part.slug ? `${part.slug}#${part.number}` : "a board" };
+          if (part.t === "item") return { t: "text", text: `${boardLabel(part.board, part.slug ?? "")}#${part.number} ${part.title}` };
+          if (part.t === "ref") return { t: "text", text: part.slug ? `${boardLabel(part.board, part.slug)}#${part.number}` : "a board" };
           return part;
         })),
       };
