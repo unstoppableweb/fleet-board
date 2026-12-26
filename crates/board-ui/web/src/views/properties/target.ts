@@ -8,6 +8,7 @@ import { isApiError, newIdempotencyKey } from "../../api/client";
 import type { ItemCard, ItemKind, Label, LabelId, Priority, Rpc, Status, StatusId, UpdateItemParams } from "../../api/types";
 import { boardMembershipGuidance } from "../../features";
 import { redactText } from "../../safeLinks";
+import { setPriority } from "../../store/boardWrites";
 import type { BoardCtx } from "../context";
 import { labelByName, type NewLabel } from "./model";
 import type { Prop } from "./queue";
@@ -155,7 +156,7 @@ export function cardTarget(ctx: BoardCtx, id: string): PropertyTarget {
     },
     write: {
       status: (status, ifVersion) => ctx.controller.move(id, status, "top", undefined, ifVersion).then(settled),
-      priority: (level, ifVersion) => ctx.controller.setPriority(id, level, newIdempotencyKey(), ifVersion).then(settled),
+      priority: (level, ifVersion) => setPriority(ctx.controller, id, level, newIdempotencyKey(), ifVersion).then(settled),
       owner: (owner, ifVersion, fresh) => {
         // Guarded by the owner as known at `ifVersion` too: another agent's claim is never
         // taken over from a card (the task's panel asks first).

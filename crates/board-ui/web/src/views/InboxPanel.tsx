@@ -53,7 +53,7 @@ function InboxSubject(props: { message: MessageSummary; activeBoard?: string }):
 /** The inbox panel; same placement as the board's instructions panel. */
 export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null; activeBoard?: string }): JSX.Element {
   const controller = props.inbox.controller;
-  const { senderName } = inboxDetails(controller);
+  const { senderName, markAllRead } = inboxDetails(controller);
   const store = controller.store;
   const [selected, setSelected] = createSignal<string | null>(null);
   const [now, setNow] = createSignal(Date.now());
@@ -106,11 +106,13 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
     return controller.isPaging;
   };
 
+  let closeButton: HTMLButtonElement | undefined;
   const markAll = (): void => {
     if (busy()) return;
     setBusy(true);
     setFailure(null);
-    controller.markAllRead().then(
+    closeButton?.focus();
+    markAllRead().then(
       () => setBusy(false),
       () => {
         setBusy(false);
@@ -140,7 +142,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
           <Button variant="secondary" size="sm" testid="inbox-mark-all" disabled={busy() || unread() === 0} onClick={markAll}>
             Mark all read
           </Button>
-          <button type="button" class="tool" aria-label="Close inbox" ref={(button) => queueMicrotask(() => { if (!document.querySelector('[aria-modal="true"]')) button.focus(); })} onClick={close}>
+          <button type="button" class="tool" aria-label="Close inbox" ref={(button) => { closeButton = button; queueMicrotask(() => { if (!document.querySelector('[aria-modal="true"]')) button.focus(); }); }} onClick={close}>
             Close
           </button>
         </header>
@@ -223,20 +225,21 @@ function MessageView(props: {
   back: () => void;
 }): JSX.Element {
   const controller = props.inbox.controller;
+  const details = inboxDetails(controller);
   const accessEpoch = createMemo(() => {
     props.inbox.tick();
     return controller.accessEpoch;
   });
   const [opened, { refetch }] = createResource(accessEpoch, async (epoch) => {
     try {
-      return await controller.open(props.id) ? epoch : false;
+      return await details.open(props.id) ? epoch : false;
     } catch {
       return false;
     }
   });
   const full = (): Message | undefined => {
     props.inbox.tick();
-    return controller.message(props.id);
+    return details.message(props.id);
   };
   const summary = () => full() ?? controller.store.get(props.id);
   const request = new AbortController();
@@ -248,7 +251,7 @@ function MessageView(props: {
   });
   const [link] = createResource(linkSource, async (source) => ({
     source,
-    target: await inboxDetails(controller).refLink(source.ref, request.signal),
+    target: await details.refLink(source.ref, request.signal),
   }));
   const target = () => {
     const source = linkSource();

@@ -2239,6 +2239,9 @@ test("admins edit the instructions: rendered markdown, a version bump, and a cle
   await expect(section.locator('[data-testid="instructions-newer"]')).toContainText("version 3");
   await section.locator('[data-testid="instructions-save"]').click();
   await expect(section.locator('[data-testid="instructions-conflict"]')).toContainText("Their process");
+  const conflict = section.getByTestId("instructions-conflict");
+  const gap = await conflict.evaluate((node) => getComputedStyle(node).getPropertyValue("--space-inline").trim());
+  await expect(conflict).toHaveCSS("margin-bottom", gap);
   await expect(section.locator('[data-testid="instructions-editor"]')).toHaveValue("My process");
   expect((await rpc(state, "get_board", { board })).board.instructions).toBe("Their process");
   await section.locator('[data-testid="instructions-save"]').click();

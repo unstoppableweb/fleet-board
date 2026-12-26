@@ -6,6 +6,7 @@ import type { FindMemory } from "./FindPr";
 import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
 import { StatusGlyph } from "../ui/StatusGlyph";
+import "../styles/lazy-result-ref.css";
 import "../styles/find-pr-menu.css";
 
 const FIND_PAGE = 50;

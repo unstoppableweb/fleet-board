@@ -1,5 +1,5 @@
 /* fleet-board design tokens: the only place colors, shadows and scale
-   values are written (DESIGN.md; docs/design/colors.md, typography.md,
+   values used by the app are written (DESIGN.md; docs/design/colors.md, typography.md,
    layout.md, motion.md). Everything else uses `var(--…)` of a role or a
    scale step below; stylelint enforces it, with a shrinking baseline for
    today's code (docs/design/lint.md).
@@ -49,17 +49,7 @@
   --radius-row: 10px;
   --radius-lg: 12px;
   --radius-xl: 16px;
-  --radius-2xl: 20px;
-  --radius-3xl: 24px;
   --radius-full: 9999px;
-
-  /* ---- Motion: fast and property-specific (motion.md) ---- */
-  --duration-fast: 100ms;
-  --duration-base: 150ms;
-  --duration-slow: 250ms;
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
-  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
 
   /* ---- Layers: every z-index is one of these (overlays.md) ---- */
   --z-index-raised: 1;
@@ -73,7 +63,6 @@
 
   /* ---- Color roles, light (colors.md) ---- */
   /* Surfaces (backgrounds) */
-  --bg-depth: #ECECEB;
   --bg-base: #F2F2F1;
   --bg-primary: #F7F7F6;
   --bg-secondary: #FFFFFF;
@@ -90,14 +79,11 @@
   --bg-accent-subtle: color-mix(in srgb, #058813 16%, transparent);
   --bg-info: #2664FF;
   --bg-info-subtle: color-mix(in srgb, var(--fg-info) 16%, transparent);
-  --bg-success: #308600;
   --bg-success-subtle: color-mix(in srgb, #308600 16%, transparent);
-  --bg-warning: #B95900;
   --bg-warning-subtle: color-mix(in srgb, #B95900 16%, transparent);
   --bg-destructive: #D80318;
   --bg-destructive-hover: #C70002;
   --bg-destructive-subtle: color-mix(in srgb, #D80318 16%, transparent);
-  --bg-special: #8B44FB;
   --bg-special-subtle: color-mix(in srgb, #7F33EB 16%, transparent);
   --bg-tooltip-inverse: var(--bg-inverse);
   /* Ink (text and icons) */
@@ -106,7 +92,6 @@
   --fg-tertiary: #636362;
   --fg-quaternary: #9E9E9D;
   --fg-disabled: #8C8C8B;
-  --fg-selected: #000000;
   --fg-emphasis: #FFFFFF;
   --fg-accent: #058813;
   --fg-info: #0C45EB;
@@ -120,20 +105,10 @@
   --fg-special-strong: #7224D7;
   --fg-tooltip-inverse: var(--bg-base);
   /* Lines (borders, dividers, selection, focus) */
-  --line-depth: rgba(0, 0, 0, 0.079);
-  --line-base: rgba(0, 0, 0, 0.077);
   --line-primary: rgba(0, 0, 0, 0.071);
   --line-secondary: rgba(0, 0, 0, 0.069);
-  --line-tertiary: rgba(0, 0, 0, 0.065);
-  --line-quaternary: rgba(0, 0, 0, 0.065);
-  --line-disabled: rgba(0, 0, 0, 0.065);
-  --line-selected: #5B5B5A;
   --line-focus: #209424;
-  --line-accent: color-mix(in srgb, #058813 85.1%, transparent);
   --line-destructive: color-mix(in srgb, #D80318 73.1%, transparent);
-  --line-attention: color-mix(in srgb, #B95900 84.6%, transparent);
-  --line-positive: color-mix(in srgb, #308600 86.3%, transparent);
-  --line-special: color-mix(in srgb, #7F33EB 74.2%, transparent);
   /* Overlays (hover, selection and press washes; the scrim behind dialogs) */
   --overlay-hover-subtle: rgba(0, 0, 0, 0.042);
   --overlay-hover: rgba(0, 0, 0, 0.075);
@@ -144,9 +119,7 @@
   /* Effects and shadows (elevation; never write a box-shadow) */
   --effect-ring-base: inset 0 0 0 1px rgba(0, 0, 0, 0.077);
   --effect-ring-focus: 0 0 0 1px rgba(28, 145, 33, 0.851), 0 0 0 5px rgba(28, 145, 33, 0.22);
-  --shadow-surface-xxs: 0 0 0 .5px rgba(119, 119, 113, .16), 0 1px 1px 0 #0000000a;
   --shadow-surface-xs: inset 0 0 0 .5px #fff, 0 0 0 .5px rgba(119, 119, 113, .16), 0px 1px 1px 0px #0000000a, 0px 1px 1px -.5px #0000000a;
-  --shadow-surface-sm: inset 0 0 0 .5px #fff, 0 0 0 .5px rgba(119, 119, 113, .16), 0px 1px 1px 0px #0000000a, 0px 1px 1px -.5px #0000000a, 0px 3px 3px -1.5px #0000000a;
   --shadow-surface-md: inset 0 0 0 .5px #fff, 0 0 0 .5px rgba(119, 119, 113, .16), 0px 1px 1px 0px #0000000a, 0px 1px 1px -.5px #0000000a, 0px 3px 3px -1.5px #0000000a, 0px 6px 6px -3px #0000000a;
   --shadow-surface-lg: inset 0 0 0 .5px #fff, 0 0 0 .5px rgba(119, 119, 113, .16), 0px 1px 1px 0px #0000000a, 0px 1px 1px -.5px #0000000a, 0px 3px 3px -1.5px #0000000a, 0px 6px 6px -3px #0000000a, 0px 12px 12px -6px #0000000a;
   --shadow-surface-xl: inset 0 0 0 .5px #fff, 0 0 0 .5px rgba(119, 119, 113, .16), 0px 1px 1px 0px #0000000a, 0px 1px 1px -.5px #0000000a, 0px 3px 3px -1.5px #0000000a, 0px 6px 6px -3px #0000000a, 0px 12px 12px -6px #0000000a, 0px 24px 24px -12px #0000000a;
@@ -176,21 +149,14 @@
   --priority-none: var(--fg-quaternary);
   --priority-bar-empty: var(--line-primary);
 
-  /* Presence of an agent or human. */
-  --presence-active: var(--fg-success);
-  --presence-inactive: var(--fg-quaternary);
-  --presence-disabled: var(--fg-disabled);
-
   /* Chips: a neutral token for a label, property or filter. */
   --chip-bg: var(--bg-muted);
   --chip-bg-hover: var(--overlay-hover-strong);
   --chip-fg: var(--fg-secondary);
-  --chip-line: var(--line-primary);
 
   /* Segmented chips (`property | operator | value ×`) and segmented controls. */
   --segment-bg: var(--bg-secondary);
   --segment-bg-hover: var(--overlay-hover);
-  --segment-bg-selected: var(--overlay-selected);
   --segment-fg: var(--fg-secondary);
   --segment-fg-value: var(--fg-primary);
   --segment-line: var(--line-secondary);
@@ -225,7 +191,6 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     /* Surfaces (backgrounds) */
-    --bg-depth: #0B0B0B;
     --bg-base: #101010;
     --bg-primary: #161616;
     --bg-secondary: #1E1E1E;
@@ -244,14 +209,11 @@
     --bg-accent-subtle: color-mix(in srgb, #61BB5F 16%, transparent);
     --bg-info: #2664FF;
     --bg-info-subtle: color-mix(in srgb, var(--fg-info) 16%, transparent);
-    --bg-success: #308600;
     --bg-success-subtle: color-mix(in srgb, #70BA55 16%, transparent);
-    --bg-warning: #B95900;
     --bg-warning-subtle: color-mix(in srgb, #E28530 16%, transparent);
     --bg-destructive: #D80318;
     --bg-destructive-hover: #C70002;
     --bg-destructive-subtle: color-mix(in srgb, #FF7367 16%, transparent);
-    --bg-special: #8B44FB;
     --bg-special-subtle: color-mix(in srgb, #AC82FF 16%, transparent);
     --bg-tooltip-inverse: var(--bg-quaternary);
     /* Ink (text and icons) */
@@ -260,7 +222,6 @@
     --fg-tertiary: #8C8C8B;
     --fg-quaternary: #636362;
     --fg-disabled: #5E5E5D;
-    --fg-selected: #CECECE;
     /* White stays on the solid intent fills (4.6:1 on the accent). */
     --fg-emphasis: #FFFFFF;
     --fg-accent: #61BB5F;
@@ -275,20 +236,10 @@
     --fg-special-strong: var(--fg-special);
     --fg-tooltip-inverse: var(--fg-primary);
     /* Lines (borders, dividers, selection, focus) */
-    --line-depth: rgba(255, 255, 255, 0.166);
-    --line-base: rgba(255, 255, 255, 0.138);
     --line-primary: rgba(255, 255, 255, 0.134);
     --line-secondary: rgba(255, 255, 255, 0.128);
-    --line-tertiary: rgba(255, 255, 255, 0.12);
-    --line-quaternary: rgba(255, 255, 255, 0.112);
-    --line-disabled: rgba(255, 255, 255, 0.112);
-    --line-selected: #939392;
     --line-focus: #65BD63;
-    --line-accent: color-mix(in srgb, #61BB5F 64%, transparent);
     --line-destructive: color-mix(in srgb, #FF7367 64%, transparent);
-    --line-attention: color-mix(in srgb, #E28530 64%, transparent);
-    --line-positive: color-mix(in srgb, #70BA55 64%, transparent);
-    --line-special: color-mix(in srgb, #AC82FF 65.2%, transparent);
     /* Overlays (hover, selection and press washes; the scrim behind dialogs) */
     --overlay-hover-subtle: rgba(255, 255, 255, 0.042);
     --overlay-hover: rgba(255, 255, 255, 0.075);
@@ -299,9 +250,7 @@
     /* Effects and shadows (elevation; never write a box-shadow) */
     --effect-ring-base: inset 0 0 0 1px rgba(255, 255, 255, 0.138);
     --effect-ring-focus: 0 0 0 1px rgba(76, 174, 75, 0.64), 0 0 0 5px rgba(76, 174, 75, 0.22);
-    --shadow-surface-xxs: 0 0 0 .5px rgba(119, 119, 113, .18) inset, 0 0 0 .5px #00000029, 0 1px 0 0 #00000014;
     --shadow-surface-xs: inset 0 0 0 .5px #ffffff1a;
-    --shadow-surface-sm: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014;
     --shadow-surface-md: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014, 0px 6px 6px -3px #00000014;
     --shadow-surface-lg: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014, 0px 6px 6px -3px #00000014, 0px 12px 12px -6px #00000014;
     --shadow-surface-xl: inset 0 .5px 0 0 #ffffff38, inset 0 0 0 .5px #ffffff1a, 0 0 0 .5px #00000099, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014, 0px 6px 6px -3px #00000014, 0px 12px 12px -6px #00000014, 0px 24px 24px -12px #00000014;

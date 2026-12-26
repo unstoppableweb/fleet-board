@@ -694,6 +694,13 @@ test("a board peek keeps focus when membership removes the comment composer", as
   await card(page, `${board}#${item.number}`).press("Space");
   const panel = page.getByTestId("item-panel");
   await expect(panel).toHaveAttribute("data-layout", "peek");
+  // The create form hands focus back to the peek that opened it.
+  await panel.focus();
+  await page.keyboard.press("c");
+  await expect(page.getByTestId("create-item")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("create-item")).toHaveCount(0);
+  await expect(panel).toBeFocused();
   const comment = panel.getByTestId("comment-text");
   await comment.fill("Keep this draft");
   await expect(comment).toBeFocused();
@@ -1404,12 +1411,25 @@ test("board roles: a member sees no instructions editor, and a drag the owner po
 test("create: a task from the board view lands in its column and opens; a project from the projects view", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "create-ui");
+  let releaseForm!: () => void;
+  const held = new Promise<void>((resolve) => { releaseForm = resolve; });
+  await page.route(/\/assets\/CreateItemForm-[^/]+\.js$/, async (route) => {
+    await held;
+    await route.continue();
+  });
   await openBoard(page, state, board);
   const dialog = page.locator('[data-testid="create-item"]');
   const panel = page.locator('[data-testid="item-panel"]');
 
-  // "New task": the first queued column by default; the new card opens in the panel.
-  await page.locator('[data-testid="new-item"]').click();
+  // The first shortcut opens the form even while its code is pending.
+  await page.locator("main.board").click({ position: { x: 5, y: 5 } });
+  try {
+    await page.keyboard.press("c");
+    await expect(page.getByTestId("lazy-loading")).toContainText("the form");
+    await page.getByTestId("new-item").click();
+  } finally {
+    releaseForm();
+  }
   await expect(dialog).toBeVisible();
   await expect(dialog.locator('[data-testid="create-title"]')).toBeFocused();
   await dialog.locator('[data-testid="create-title"]').fill("Write the brief");
@@ -1860,10 +1880,12 @@ test("lazy panels load their code and stylesheet on demand, styled, with Retry o
   await expect(page.getByTestId("inbox-panel")).toBeVisible();
   // `.inbox-list { list-style: none }` lives only in inbox-panel.css.
   await expect(page.getByTestId("inbox-panel").locator(".inbox-list, [data-testid=inbox-empty]").first()).toBeVisible();
+  await expect(page.locator('link[rel="modulepreload"][href*="/InboxPanel-"]')).toHaveCount(0);
   expect(await page.evaluate(() => document.querySelector(".inbox-body")?.getBoundingClientRect().width ?? 0)).toBeGreaterThan(0);
   expect(await page.evaluate(() => getComputedStyle(document.querySelector(".inbox-body")!).paddingTop)).toBe("0px");
-  await page.locator('[data-testid="inbox-toggle"]').click();
+  await page.keyboard.press("Escape");
   await expect(page.getByTestId("inbox-panel")).toHaveCount(0);
+  await expect(page.getByTestId("inbox-toggle")).toBeFocused();
 
   // Find PR: Esc closes the menu while its chunk
   // loads; the menu then loads on open and keeps its text while closed.
