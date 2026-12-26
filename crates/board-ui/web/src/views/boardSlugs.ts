@@ -6,21 +6,20 @@
 // id (the route accepts it, and the board view then shows the current slug).
 // Reactive: a Solid computation reading a slug re-runs when it arrives.
 import { createSignal } from "solid-js";
-import type { Rpc } from "../api/types";
+import type { BoardSummary, Rpc } from "../api/types";
 
-export type BoardSlugs = (board: string, field?: "slug" | "name") => string | undefined;
+export type BoardSlugs = ((board: string, field?: "slug" | "name") => string | undefined) & { identity?: (id: string) => Pick<BoardSummary, "id" | "slug" | "name" | "icon" | "color"> | undefined };
 
 export function createBoardSlugs(rpc: Rpc, own: () => { id: string; slug: string; name?: string } | null): BoardSlugs {
   const [tick, setTick] = createSignal(0);
-  const slugs = new Map<string, { slug: string; name: string }>();
-  const asked = new Set<string>();
-  return (board, field = "slug") => {
+  const slugs = new Map<string, BoardSummary | undefined>();
+  const slugOf: BoardSlugs = (board, field = "slug") => {
     const current = own();
     if (current?.id === board) return current[field];
     tick();
     const slug = slugs.get(board)?.[field];
-    if (field === "slug" && slug === undefined && !asked.has(board)) {
-      asked.add(board);
+    if (field === "slug" && !slugs.has(board)) {
+      slugs.set(board, undefined);
       rpc("get_board", { board }).then(
         (info) => {
           slugs.set(board, info.board);
@@ -31,4 +30,5 @@ export function createBoardSlugs(rpc: Rpc, own: () => { id: string; slug: string
     }
     return slug;
   };
+  return Object.assign(slugOf, { identity: (id: string) => (slugOf(id), slugs.get(id)) });
 }

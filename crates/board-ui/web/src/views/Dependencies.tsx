@@ -22,13 +22,13 @@ import type { BoardSummary, DependencyRef, Rpc } from "../api/types";
 import { itemHash } from "../route";
 import { cycleDependency, dependencyRef, errorCode, type ItemController } from "../store/itemController";
 import { pickedTaskRef } from "../relations";
-import { useBoardLabel } from "./Activity";
-import { allBoards, knownBoardName } from "./BoardPicker";
+import { allBoards, knownBoard } from "./BoardPicker";
 import { redactText } from "../safeLinks";
 import { ItemPicker, looksLikeRef } from "./relationPicker";
 import { capped } from "./capped";
 import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import "./panelStyles";
+import type { BoardSlugs } from "./boardSlugs";
 import { TaskReference } from "./TaskReference";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
@@ -44,9 +44,6 @@ function refusal(error: unknown, typed: string, self: boolean, here: boolean): s
   return undefined;
 }
 
-/** A dependency or dependent as named here: `#12` on this board, `ops#12` on another. */
-const refName = (dep: DependencyRef): string => (dep.board ? `${dep.board.slug}#${dep.number}` : `#${dep.number}`);
-
 export function DependenciesSection(p: {
   controller: ItemController;
   track: () => void;
@@ -55,7 +52,7 @@ export function DependenciesSection(p: {
   slug: () => string;
   addressBoard?: string;
   boardId: string;
-  boardSlug: (board: string, field?: "slug" | "name") => string | undefined;
+  boardSlug: BoardSlugs;
   number: number;
   /** The daemon has `task.cross_board_dependencies`: other boards' tasks in the picker, and "Blocks". */
   crossBoard?: boolean;
@@ -107,8 +104,9 @@ export function DependenciesSection(p: {
     p.track();
     return dep.board === undefined ? p.controller.status(dep.status_id) : undefined;
   };
-  const boardLabel = useBoardLabel();
-  const href = (dep: DependencyRef): string => itemHash(p.addressBoard === undefined ? (dep.board?.slug ?? p.slug()) : (dep.board?.id ?? p.addressBoard), "task", dep.number);
+  const otherBoard = (id: string) => knownBoard(p.rpc, id) ?? p.boardSlug.identity?.(id) ?? boards()?.find((b) => b.id === id);
+  const refName = (dep: DependencyRef) => `${dep.board?.slug ?? ""}#${dep.number}`;
+  const href = (dep: DependencyRef) => itemHash(dep.board?.id ?? p.boardId, "task", dep.number);
   /** Another board's slug by id (the boards read for the picker), this board's own. */
   const slugOf = (id: string): string | undefined => (id === p.boardId ? p.slug() : boards()?.find((b) => b.id === id)?.slug);
   const add = (e: SubmitEvent): void => {
@@ -154,9 +152,6 @@ export function DependenciesSection(p: {
     setInvalid(null);
     void p.write("remove the dependency", setBusy, () => p.controller.removeDependency(dep.id)).then(() => restoreItemFocus(addButton));
   };
-  const otherBoard = (board: NonNullable<DependencyRef["board"]>): string =>
-    boardLabel(board.id, knownBoardName(p.rpc, board.id) ?? p.boardSlug(board.id, "name")
-      ?? boards()?.find((item) => item.id === board.id)?.name ?? board.slug);
   const row = (dep: DependencyRef, blocker: boolean): JSX.Element => (
     <ColumnRow testid={blocker ? "dep-entry" : "blocks-entry"}
       data={{ dep: dep.number, ref: refName(dep), done: dep.done }}
@@ -164,7 +159,7 @@ export function DependenciesSection(p: {
       label: redactText(`Remove dependency ${refName(dep)}`), testid: "dep-remove", click: () => remove(dep),
     } : undefined}>
       <TaskReference href={href(dep)} reference={dep.board ? refName(dep) : p.slug() + refName(dep)}
-        title={dep.title} board={dep.board && otherBoard(dep.board)} category={status(dep)?.category ?? (dep.done ? "done" : "unknown")}
+        title={dep.title} board={dep.board ? otherBoard(dep.board.id) ?? null : undefined} category={status(dep)?.category ?? (dep.done ? "done" : "unknown")}
         status={status(dep)?.name ?? (dep.done ? "Done" : "Open")} testid={blocker ? "dep-link" : "blocks-link"} />
     </ColumnRow>
   );

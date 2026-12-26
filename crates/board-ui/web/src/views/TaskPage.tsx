@@ -3,14 +3,15 @@
 // rides in the item panel's lazy chunk; the page and the peek share every
 // section below it (ItemPanel.tsx), only the layout differs.
 import { createEffect, createMemo, createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
-import type { ItemKind } from "../api/types";
+import type { BoardSummary, ItemKind } from "../api/types";
 import type { Openable, PageWalk } from "./itemOpener";
 import { itemHash, parseRoute } from "../route";
 import { panelItemRefs } from "../relations";
 import { redactText } from "../safeLinks";
 import { registerShortcut } from "../ui/shortcuts";
 import { IconButton } from "../ui/Button";
-import { BoardsIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, MoreIcon } from "../ui/icons";
+import { boardMark } from "./BoardMark";
+import { ChevronDownIcon, ChevronUpIcon, CloseIcon, MoreIcon } from "../ui/icons";
 import { dismissPending, type ItemAction } from "./itemActions";
 import "../styles/task-page.css";
 import { writeClipboard } from "../egress";
@@ -95,7 +96,7 @@ type ActionProps = {
 export interface PageHeaderProps {
   /** The board's slug (the first crumb). */
   slug: string;
-  boardName: string;
+  board: BoardSummary | null;
   addressBoard?: string;
   /** The board view's address (the first crumb's link). */
   boardHref: string;
@@ -192,9 +193,9 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
   return (
     <header class="panel-head page-head" data-testid="page-head">
       <nav class="page-crumbs" aria-label="Breadcrumbs">
-        <a href={props.boardHref} data-testid="page-crumb-board">
-          <BoardsIcon /><span>{props.boardName}</span>
-        </a>
+        <Show when={props.board}>{(board) => <a href={props.boardHref} data-testid="page-crumb-board">
+          {boardMark(board())}<span>{redactText(board().name)}</span>
+        </a>}</Show>
         <Show when={props.middle}>
           {(middle) => (
             <>

@@ -1,6 +1,7 @@
-import { Show, type JSX } from "solid-js";
+import type { JSX } from "solid-js";
 import { redactText } from "../safeLinks";
-import { BoardsIcon } from "../ui/icons";
+import type { BoardSummary } from "../api/types";
+import { boardMark } from "./BoardMark";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { Tooltip } from "../ui/Tooltip";
 
@@ -8,7 +9,7 @@ export function TaskReference(p: {
   href: string;
   reference: string;
   title?: string;
-  board?: string;
+  board?: Pick<BoardSummary, "id" | "name" | "icon" | "color"> | null;
   category?: string;
   status?: string;
   testid: string;
@@ -19,8 +20,8 @@ export function TaskReference(p: {
       target !== anchor && target instanceof Element && !!target.closest("[data-ui-layer], [role=dialog], [role=alertdialog], [data-draft], [aria-expanded=true], input, textarea, select, [contenteditable]")}>
       <a class="task-reference" href={p.href} data-testid={p.testid} aria-label={name()}>
         <StatusGlyph category={p.category ?? "unknown"} />
-        <Show when={p.board}><BoardsIcon /></Show>
-        <span class="column-text">{redactText((p.board ? `${p.board} · ` : "") + (p.title || p.reference))}</span>
+        {boardMark(p.board)}
+        <span class="column-text">{redactText((p.board !== undefined ? `${p.board?.name ?? "Another board"} · ` : "") + (p.title || p.reference))}</span>
       </a>
     </Tooltip>
   );

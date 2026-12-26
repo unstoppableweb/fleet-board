@@ -12,7 +12,7 @@
 // - an open board's event changes a wait on the agent, or touches an item
 //   in the list (cleared, re-asked of someone else, renamed, deleted).
 // Who asked is on the card (`waiting_by`), so the view reads nothing else.
-import { recipientIds, type EventEnvelope, type InboxEventEnvelope, type ItemCard, type Rpc } from "../api/types";
+import { recipientIds, type BoardSummary, type EventEnvelope, type InboxEventEnvelope, type ItemCard, type Rpc } from "../api/types";
 import type { ApiClient } from "../api/client";
 
 export const WAITING_PAGE = 50;
@@ -38,7 +38,7 @@ export class WaitingFeed {
   error: unknown = null;
   private refresh: "idle" | "running" | "again" = "idle";
   private disposed = false;
-  private readonly slugs = new Map<string, { slug: string; name: string } | undefined>();
+  private readonly slugs = new Map<string, Pick<BoardSummary, "id" | "slug" | "name" | "icon" | "color"> | undefined>();
   private abort = new AbortController();
 
   constructor(
@@ -65,6 +65,8 @@ export class WaitingFeed {
     this.slugs.clear();
     this.notify();
   }
+
+  details(board: string) { return this.slugs.get(board); }
 
   /** A board's slug, once read (the link to the item's panel needs it). */
   slug(board: string, field: "slug" | "name" = "slug"): string | undefined {
@@ -137,7 +139,7 @@ export class WaitingFeed {
     void this.read.waitingBoardDetails(board, signal).then(
       (details) => {
         if (signal.aborted) return;
-        this.slugs.set(board, details);
+        this.slugs.set(board, { ...details, id: board });
         this.notify();
       },
       // Unreadable: the row links by board id (the route accepts it).
