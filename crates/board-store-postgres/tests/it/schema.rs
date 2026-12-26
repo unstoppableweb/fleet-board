@@ -6102,7 +6102,6 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
             )
             .is_err()
     );
-    // Reparent test must not collide with p2's name or position so only immutability fires.
     let m3 = board_core::MilestoneId::new().to_string();
     migrator
         .execute(&insert_ms, &[&m3, &p1, &"Phase 2", &"phase 2", &1_i64])

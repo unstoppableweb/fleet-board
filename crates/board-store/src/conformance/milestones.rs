@@ -236,12 +236,40 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
         Err(StoreError::NotFound { what: "milestone" })
     ));
 
-    // Reorder: stale if_order, invalid permutations, valid reorder with matching if_order, no-op.
     let ids = vec![m0.value.id, m1.value.id, m2.value.id, first.value.id];
-    let want = vec![first.value.id, m2.value.id, m0.value.id, m1.value.id];
+    let race_a = vec![first.value.id, m2.value.id, m0.value.id, m1.value.id];
+    let race_b = vec![m2.value.id, first.value.id, m1.value.id, m0.value.id];
+    let (res_a, res_b) = tokio::join!(
+        store.reorder_project_milestones(&owner, p1, race_a.clone(), Some(ids.clone())),
+        store.reorder_project_milestones(&owner, p1, race_b.clone(), Some(ids.clone())),
+    );
+    let (won, winner_order) = match (res_a, res_b) {
+        (Ok(w), Err(StoreError::Conflict(ConflictReason::MilestoneOrderChanged))) => (w, race_a),
+        (Err(StoreError::Conflict(ConflictReason::MilestoneOrderChanged)), Ok(w)) => (w, race_b),
+        (a, b) => {
+            panic!("expected one winner and one MilestoneOrderChanged, got ({a:?}, {b:?})")
+        }
+    };
+    assert_eq!(won.events.len(), 1);
+    assert!(matches!(
+        &won.events[0].body,
+        EventBody::ProjectMilestonesReordered { project_id, order }
+            if *project_id == p1 && *order == winner_order
+    ));
+    let stored: Vec<_> = store
+        .list_project_milestones(p1, Some(owner_id))
+        .await?
+        .value
+        .milestones
+        .into_iter()
+        .map(|row| row.milestone.id)
+        .collect();
+    assert_eq!(stored, winner_order);
+
+    let want = vec![m1.value.id, m0.value.id, m2.value.id, first.value.id];
     assert!(matches!(
         store
-            .reorder_project_milestones(&owner, p1, want.clone(), Some(want.clone()))
+            .reorder_project_milestones(&owner, p1, want.clone(), Some(ids))
             .await,
         Err(StoreError::Conflict(ConflictReason::MilestoneOrderChanged))
     ));
@@ -263,7 +291,7 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
         Err(StoreError::Invalid(_))
     ));
     let reordered = store
-        .reorder_project_milestones(&owner, p1, want.clone(), Some(ids))
+        .reorder_project_milestones(&owner, p1, want.clone(), Some(winner_order))
         .await?;
     assert_eq!(reordered.events.len(), 1);
     assert!(matches!(
@@ -275,10 +303,10 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(
         got_ids,
         vec![
-            (first.value.id, 0),
-            (m2.value.id, 1),
-            (m0.value.id, 2),
-            (m1.value.id, 3),
+            (m1.value.id, 0),
+            (m0.value.id, 1),
+            (m2.value.id, 2),
+            (first.value.id, 3),
         ]
     );
     let reorder_noop = store

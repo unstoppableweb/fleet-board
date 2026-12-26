@@ -16735,7 +16735,6 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
         )
         .is_err()
     );
-    // Reparent test must not collide with p2's name or position so only immutability fires.
     let m3 = board_core::MilestoneId::new().to_string();
     conn.execute(
         "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'Phase 2','phase 2',1)",
@@ -24836,7 +24835,6 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
         .close()
         .await?;
 
-    // Assign milestone directly to exercise card projection before assignment writes exist.
     {
         let conn = Connection::open(&path)?;
         conn.execute(
