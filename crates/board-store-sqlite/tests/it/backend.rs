@@ -16420,7 +16420,10 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
     assert_eq!(upgraded.get_item(t2.id).await?.value.card, t2);
     upgraded.close().await?;
     assert!(dir.path().join("milestones-upgrade.db.pre-51.bak").exists());
-    let post_count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    let post_copy = dir.path().join("milestones-post.db");
+    Connection::open(&path)?.execute("VACUUM INTO ?", [post_copy.to_str().ok_or("copy path")?])?;
+    let post_count =
+        board_store_sqlite::token_pass::count(&post_copy, &std::fs::metadata(&post_copy)?)?;
     assert_eq!(post_count.schema_version, SCHEMA_VERSION);
 
     let conn = Connection::open(&path)?;
