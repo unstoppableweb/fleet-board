@@ -694,6 +694,13 @@ test("a board peek keeps focus when membership removes the comment composer", as
   await card(page, `${board}#${item.number}`).press("Space");
   const panel = page.getByTestId("item-panel");
   await expect(panel).toHaveAttribute("data-layout", "peek");
+  // The create form hands focus back to the peek that opened it.
+  await panel.focus();
+  await page.keyboard.press("c");
+  await expect(page.getByTestId("create-item")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("create-item")).toHaveCount(0);
+  await expect(panel).toBeFocused();
   const comment = panel.getByTestId("comment-text");
   await comment.fill("Keep this draft");
   await expect(comment).toBeFocused();
