@@ -107,6 +107,7 @@
   /* Lines (borders, dividers, selection, focus) */
   --line-primary: rgba(0, 0, 0, 0.071);
   --line-secondary: rgba(0, 0, 0, 0.069);
+  --line-swatch: color-mix(in srgb, currentColor 50%, transparent);
   --line-focus: #209424;
   --line-destructive: color-mix(in srgb, #D80318 73.1%, transparent);
   /* Overlays (hover, selection and press washes; the scrim behind dialogs) */
@@ -172,12 +173,12 @@
      adjustment near the hue boundaries, neutral colors, and lighter tones. */
   --entity-night: hsl(from var(--entity-color) h s calc(l + clamp(0, min(s, h - 120, 203 - h, 64 - l), 9)));
   --entity-shade: min(1, 0.21 / max(y, 0.001));
-  --entity-tint: max(0, (0.175 - y) / max(0.001, 0.617 - y));
+  --entity-tint: max(0, (var(--entity-floor, .175) - y) / max(0.001, 0.617 - y));
   color: var(--fg-primary);
   color: light-dark(
     color(from var(--entity-color) xyz-d65 calc(x * var(--entity-shade)) min(y, 0.21) calc(z * var(--entity-shade))),
     color(from var(--entity-night) xyz-d65
-      calc(x + (0.587 - x) * var(--entity-tint)) max(y, 0.175) calc(z + (0.672 - z) * var(--entity-tint)))
+      calc(x + (0.587 - x) * var(--entity-tint)) max(y, var(--entity-floor, .175)) calc(z + (0.672 - z) * var(--entity-tint)))
   );
 }
 

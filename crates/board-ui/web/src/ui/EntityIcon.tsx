@@ -44,3 +44,6 @@ export function EntityIcon(props: {
     {paths().map((path) => <path d={path} />)}
   </svg>;
 }
+
+// The lazy picker shares the board glyph inventory.
+EntityIcon.choices = { iconNames, presets, setDrawings };

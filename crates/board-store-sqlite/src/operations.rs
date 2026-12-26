@@ -4850,6 +4850,7 @@ impl Store for SqliteStore {
                 db::member(m.conn, m.ctx, id)?;
             }
             patch.validate().map_err(db::invalid)?;
+            patch.check_appearance(&old)?;
             if let Some(expected) = patch.if_instructions_version
                 && expected != old.instructions_version
             {

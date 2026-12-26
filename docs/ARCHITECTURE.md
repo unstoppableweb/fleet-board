@@ -450,7 +450,14 @@ messages and enforces ownership.
   `estimate_scale`. Only admins may supply `icon` or `color` in an update.
   Omit either field to keep its value. Set it to JSON `null` to clear it.
   Creation accepts optional initial values and keeps the existing provisioning rules.
-  Colors accept `#rgb` and `#rrggbb`. The store expands the short form.
+  With `board.appearance_guard`, `update_board { if_appearance }` compares the
+  expected icon and color in the write transaction. An absent member of the
+  expected pair means that the corresponding field has no stored value.
+  A mismatch returns `conflict/board_appearance_mismatch`. The patch,
+  including any other settings, writes nothing. The editor reads the board
+  again before offering the current appearance.
+  Colors accept `#rgb` and `#rrggbb`. Appearance writes and their guards
+  use the expanded form.
   An effective update writes one `board_updated` event with the changed fields
   and their previous and new values, and increments only the board version.
   An unchanged patch writes no event. Admins also manage statuses, membership roles, board deletion and
@@ -6933,23 +6940,27 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 166,667 B together
-  (166,567 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 167,025 B together
+  (166,925 B measured with the header link, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 381,475 B (about 372.5 KB)
+  and the total JS and CSS stays at or below 386,580 B (about 377.5 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The one-client board check build measures 381,375 B, with 100 B of room
-  in the cap. The hosted inbox and board check build measured 381,285 B.
-  The hosted inbox recovery build measured 380,460 B.
-  The board identity build measured 376,698 B and used a cap of
-  376,798 B. Before board identity, main measured 371,832 B.
-  Earlier caps used 371,867 B with multiple waits and 370,395 B with
-  deferred drag and the move-message dialog, with 100 B of room in each.
+  The cap uses the measured total with the board picker (386,480 B), plus
+  100 B of room, over main's one-client board check build (381,375 B,
+  with 166,567 B task content), main's hosted inbox and board check build
+  (381,285 B, with 166,210 B task content), main's first-load trim build
+  (380,609 B, +149 B split overhead), and hosted inbox recovery (380,460 B
+  and 167,053 B task content). The earlier access-end signal build
+  measured 380,082 B total and 166,775 B for task content. The shared right
+  column measured 379,945 B. The board identity build measured 376,698 B and
+  used a cap of 376,798 B. Before board identity, main measured 371,832 B.
+  Earlier caps used 371,867 B with multiple waits and 370,395 B with deferred
+  drag and the move-message dialog, with 100 B of room in each.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,

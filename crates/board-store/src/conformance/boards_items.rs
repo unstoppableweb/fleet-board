@@ -1565,6 +1565,25 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
     assert_eq!(unchanged.events, []);
     assert_eq!(unchanged.value.board.icon.as_deref(), Some("folder"));
     assert_eq!(unchanged.value.board.color, Some(normalized));
+    let guarded_noop = store
+        .update_board(
+            &admin,
+            board_id,
+            BoardPatch {
+                icon: Some(Some("folder".into())),
+                if_appearance: Some(board_core::appearance::BoardAppearance {
+                    icon: Some("folder".into()),
+                    color: Some(board_core::Color::parse("#ABC")?),
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(guarded_noop.events, []);
+    assert_eq!(
+        guarded_noop.value.board.version,
+        unchanged.value.board.version
+    );
     assert_eq!(
         unchanged.value.board.version,
         updated.value.board.version + 2
@@ -1601,6 +1620,30 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
         cleared.value.board.version,
         unchanged.value.board.version + 1
     );
+
+    // Editors that read the same appearance cannot both replace it.
+    let guarded = |icon: &str| BoardPatch {
+        icon: Some(Some(icon.into())),
+        if_appearance: Some(board_core::appearance::BoardAppearance::default()),
+        ..Default::default()
+    };
+    let (first, second) = tokio::join!(
+        store.update_board(&admin, board_id, guarded("rocket")),
+        store.update_board(&admin, board_id, guarded("gem")),
+    );
+    let (winner, refusal) = if first.is_ok() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let winner = winner?;
+    assert_eq!(winner.events.len(), 1);
+    assert!(matches!(
+        refusal,
+        Err(StoreError::Conflict(
+            ConflictReason::BoardAppearanceMismatch
+        ))
+    ));
 
     assert_eq!(
         store

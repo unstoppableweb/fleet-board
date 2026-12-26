@@ -24,6 +24,9 @@ pub enum ConflictReason {
         /// Current instructions version.
         current_version: u64,
     },
+    /// The icon or color changed since the caller read the board.
+    #[error("the board icon or color changed")]
+    BoardAppearanceMismatch,
     /// An optimistic status check did not match.
     #[error("status mismatch: the item is in {current_status}")]
     StatusMismatch {

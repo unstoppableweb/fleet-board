@@ -39,6 +39,7 @@ import { rowHeight, type BoardCtx } from "./context";
 import type { BoardFilterController } from "../store/boardFilter";
 import { redactText } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
+import type { AppearanceEditor } from "./BoardSettings";
 
 const BoardPalette = lazyPanel(() => import("../search/Palette").then((m) => m.BoardPalette), "quick open");
 const ListView = lazyPanel(() => import("./ListView").then((m) => m.default), "the list");
@@ -906,15 +907,29 @@ export function BoardView(props: {
   const moreSelect = (item: MenuItem): void | "keep" => {
     if (item.id === "instructions" || item.id === "activity" || item.id === "members") toggleDrawer(item.id);
   };
-  const heading = () => {
-    const current = board();
-    return (
-      <span class="entity-label">
-        {current && <EntityIcon icon={current.icon} color={current.color} size={20} fallback={current.id} />}
-        <span>{boardName()}</span>
-      </span>
-    );
-  };
+  const appearance = props.client.manifest?.features.includes("board.appearance_guard");
+  const [appearanceEditor, setOpenAppearance] = createSignal<AppearanceEditor>();
+  const heading = (
+    <span class="entity-label">
+      <Show when={board()}>{(current) => {
+        const shown = () => appearanceEditor()?.preview() ?? current();
+        return <a class="entity-label"
+          href={appearance && admin() ? settingsHash(current().slug, (appearanceEditor() && section()) ?? "appearance") : undefined}
+          aria-label={appearance && admin() ? "Change board icon and color" : undefined}
+          onFocusOut={() => { if (section() === "appearance") relocate(settingsHash(current().slug, "general")); }}
+          onKeyDown={(event) => { if (event.key === "Escape" && section() === "appearance") relocate(settingsHash(current().slug, "general")); }}
+          onClick={(event) => {
+            const open = appearanceEditor()?.open;
+            if (!open || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            open(event.currentTarget);
+          }}>
+          <EntityIcon icon={shown().icon} color={shown().color} size={20} fallback={current().id} />
+        </a>;
+      }}</Show>
+      <span>{boardName()}</span>
+    </span>
+  );
 
   return (
     <div class="app">
@@ -924,7 +939,7 @@ export function BoardView(props: {
         drawer={drawer}
         itemExit={itemExit}
         pageOpen={pageOpen}
-        title={heading()}
+        title={heading}
         titleTooltip={boardName()}
         afterTitle={
           <Show when={board()}>
@@ -1185,6 +1200,7 @@ export function BoardView(props: {
         <BoardSettings
           refs={refs}
           section={section}
+          setOpenAppearance={setOpenAppearance}
           hidden={unavailable()}
           client={props.client}
           controller={controller}

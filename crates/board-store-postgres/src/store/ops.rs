@@ -621,6 +621,7 @@ pub(crate) fn update_board(
         member(m, id)?;
     }
     patch.validate().map_err(invalid)?;
+    patch.check_appearance(&old)?;
     if let Some(expected) = patch.if_instructions_version
         && expected != old.instructions_version
     {

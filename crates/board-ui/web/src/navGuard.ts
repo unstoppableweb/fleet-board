@@ -21,6 +21,7 @@ interface Draft {
   dirty: () => boolean;
   /** Kept for the page's life wherever the viewer goes (a structured answer's draft): only a reload or closing the tab loses it. */
   unloadOnly: boolean;
+  onDiscard?: () => void;
 }
 
 /** Every mounted editor's draft, in the order they registered. */
@@ -35,13 +36,18 @@ export const notifyDraftsChanged = (): void => {
  * `scope` "unload": a draft the page keeps wherever the viewer goes, which only a reload or closing the tab loses
  * (the browser's warning, never the in-app question). Returns its removal.
  */
-export function registerDraft(place: string, dirty: () => boolean, scope: "leave" | "unload" = "leave"): () => void {
-  const draft = { place, dirty, unloadOnly: scope === "unload" };
+export function registerDraft(place: string, dirty: () => boolean, scope: "leave" | "unload" = "leave", onDiscard?: () => void): () => void {
+  const draft = { place, dirty, unloadOnly: scope === "unload", onDiscard };
   drafts.add(draft);
   notifyDraftsChanged();
   return () => {
     if (drafts.delete(draft)) notifyDraftsChanged();
   };
+}
+
+/** Cancels pending work for drafts the viewer agreed to leave. */
+export function discardDrafts(): void {
+  for (const draft of drafts) if (!draft.unloadOnly && draft.dirty()) draft.onDiscard?.();
 }
 
 /** Calls `watch` when draft places need to be re-checked; returns the unsubscribe. */
