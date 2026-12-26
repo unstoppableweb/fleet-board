@@ -494,7 +494,11 @@ impl<'a> HostedGate<'a> {
             Some(project) if !self.visible(project.into())? => None,
             project => project,
         };
-        card.milestone = card.project_id.and(live.milestone);
+        card.milestone = if card.project_id.is_some() && card.project_id == live.project_id {
+            live.milestone
+        } else {
+            None
+        };
         card.duplicate_of = live.duplicate_of;
         card.dep_count = live.dep_count;
         card.open_deps = live.open_deps;

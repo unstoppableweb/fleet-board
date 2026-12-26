@@ -309,29 +309,35 @@ pub(crate) fn delete(
         return Err(StoreError::NotFound { what: "milestone" });
     }
     if detach {
-        let tasks: Vec<ItemDetail> = db::rows(
-            m.conn,
-            "SELECT data FROM items WHERE milestone_id=?1 ORDER BY id",
-            vec![mid.clone().into()],
-        )?;
-        for mut task in tasks {
-            m.conn
-                .execute(
-                    "UPDATE items SET milestone_id=NULL WHERE id=?1",
-                    [task.card.id.to_string()],
-                )
-                .map_err(db::error)?;
-            changed_without_activity(m, &mut task)?;
-            let body = EventBody::ItemUpdated {
-                item: task.card.clone(),
-                fields: vec!["milestone".into()],
-                changes: Some(vec![ItemChange::MilestoneId {
-                    from: Some(id),
-                    to: None,
-                }]),
-                dependency_recount_boards: Vec::new(),
-            };
-            m.emit(task.card.board_id, Some(task.card.id), body)?;
+        const DETACH_BATCH: i64 = 128;
+        loop {
+            let tasks: Vec<ItemDetail> = db::rows(
+                m.conn,
+                "SELECT data FROM items WHERE milestone_id=?1 ORDER BY id LIMIT ?2",
+                vec![mid.clone().into(), DETACH_BATCH.into()],
+            )?;
+            if tasks.is_empty() {
+                break;
+            }
+            for mut task in tasks {
+                m.conn
+                    .execute(
+                        "UPDATE items SET milestone_id=NULL WHERE id=?1",
+                        [task.card.id.to_string()],
+                    )
+                    .map_err(db::error)?;
+                changed_without_activity(m, &mut task)?;
+                let body = EventBody::ItemUpdated {
+                    item: task.card.clone(),
+                    fields: vec!["milestone".into()],
+                    changes: Some(vec![ItemChange::MilestoneId {
+                        from: Some(id),
+                        to: None,
+                    }]),
+                    dependency_recount_boards: Vec::new(),
+                };
+                m.emit(task.card.board_id, Some(task.card.id), body)?;
+            }
         }
     } else {
         let count: u64 = m

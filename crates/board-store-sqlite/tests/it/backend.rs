@@ -24958,7 +24958,7 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
         .await?;
     check_name(&updated.value.item, "Beta")?;
     Arc::try_unwrap(store)
-        .map_err(|_| "store arc still held")?
+        .map_err(|_| "store Arc has multiple owners")?
         .close()
         .await?;
 
@@ -25129,5 +25129,71 @@ async fn sqlite_milestone_delete_redacts_raw_events_and_hosted_replays() -> Test
     )?;
     assert_eq!(leaked_events, 0);
     assert_eq!(leaked_idem, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_milestone_detach_spans_multiple_batches_in_id_order() -> TestResult {
+    let dir = tempfile::TempDir::new()?;
+    let path = dir.path().join("ms-batches.sqlite");
+    let store = SqliteStore::open(&path)?;
+    let agent = named_actor(&store, "ms-batch", 92).await?;
+    let ctx = WriteCtx {
+        actor: agent,
+        now: Timestamp(100),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(&ctx, board_input("ms-batch")?)
+        .await?
+        .value
+        .board
+        .id;
+    let mut pin = task_input(board, "BatchProj")?;
+    pin.kind = ItemKind::Project;
+    let project = match store.create_item(&ctx, pin, None).await?.value.item.id {
+        board_core::ItemId::Project(id) => id,
+        board_core::ItemId::Task(_) => return Err("expected project".into()),
+    };
+    let ms = store
+        .create_project_milestone(&ctx, project, board_core::MilestoneName::parse("BatchMs")?)
+        .await?
+        .value;
+    let mut task_ids = Vec::with_capacity(135);
+    for idx in 0..135 {
+        let mut tin = task_input(board, &format!("BatchTask {idx}"))?;
+        tin.project = Some(project);
+        let id = match store.create_item(&ctx, tin, None).await?.value.item.id {
+            board_core::ItemId::Task(id) => id,
+            board_core::ItemId::Project(_) => return Err("expected task".into()),
+        };
+        store
+            .set_task_milestone(&ctx, id, project, Some(ms.id), Precondition::default())
+            .await?;
+        task_ids.push(board_core::ItemId::Task(id));
+    }
+    task_ids.sort_by_key(ToString::to_string);
+
+    let deleted = store
+        .delete_project_milestone(&ctx, project, ms.id, true)
+        .await?;
+    assert_eq!(deleted.value, ms.id);
+    assert_eq!(deleted.events.len(), 136);
+    let emitted_ids: Vec<_> = deleted.events[..135]
+        .iter()
+        .map(|ev| match &ev.body {
+            board_core::EventBody::ItemUpdated { item, .. } => item.id,
+            other => panic!("expected ItemUpdated, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(emitted_ids, task_ids);
+    assert!(matches!(
+        &deleted.events[135].body,
+        board_core::EventBody::ProjectMilestoneDeleted { milestone_id, .. }
+            if *milestone_id == ms.id
+    ));
+    store.close().await?;
     Ok(())
 }
