@@ -96,7 +96,8 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   let dialog: HTMLFormElement | undefined;
   let titleInput: HTMLInputElement | undefined;
   let joinButton: HTMLButtonElement | undefined;
-  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const active = document.activeElement;
+  const opener = active instanceof HTMLElement && active !== document.body && active !== document.documentElement ? active : null;
   // A form closed while its create is in flight (the view navigated away)
   // ignores the answer: it must not close a later form or open the panel.
   let alive = true;

@@ -106,10 +106,12 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
     return controller.isPaging;
   };
 
+  let closeButton: HTMLButtonElement | undefined;
   const markAll = (): void => {
     if (busy()) return;
     setBusy(true);
     setFailure(null);
+    closeButton?.focus();
     markAllRead().then(
       () => setBusy(false),
       () => {
@@ -140,7 +142,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
           <Button variant="secondary" size="sm" testid="inbox-mark-all" disabled={busy() || unread() === 0} onClick={markAll}>
             Mark all read
           </Button>
-          <button type="button" class="tool" aria-label="Close inbox" ref={(button) => queueMicrotask(() => { if (!document.querySelector('[aria-modal="true"]')) button.focus(); })} onClick={close}>
+          <button type="button" class="tool" aria-label="Close inbox" ref={(button) => { closeButton = button; queueMicrotask(() => { if (!document.querySelector('[aria-modal="true"]')) button.focus(); }); }} onClick={close}>
             Close
           </button>
         </header>
