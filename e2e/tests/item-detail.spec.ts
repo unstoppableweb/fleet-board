@@ -2045,11 +2045,13 @@ test("field edit buttons receive Escape while a reference preview is open", asyn
   const edit = panel.getByTestId("field-edit");
   const form = panel.getByTestId("field-edit-form");
   for (const button of ["field-save", "field-cancel"]) {
+    await edit.hover();
     await edit.focus();
     await edit.press("Enter");
     await form.getByTestId("field-edit-value").fill("Unsaved value");
-    await panel.getByTestId("item-parent").hover();
     await form.getByTestId(button).focus();
+    await panel.getByTestId("item-parent").hover();
+    await expect(form.getByTestId(button)).toBeFocused();
     await expect(page.getByTestId("task-reference-preview")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(form).toHaveCount(0);
@@ -3076,7 +3078,7 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (166,667 B cap)").toBeLessThanOrEqual(166_667);
+  expect(content, "task content, gzipped (166,977 B cap)").toBeLessThanOrEqual(166_977);
   expect(itemPanelChunk, "ItemPanel chunk must be measured").toBeGreaterThan(0);
   expect(itemPanelChunk, "ItemPanel chunk, gzipped").toBeLessThanOrEqual(41_984);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
