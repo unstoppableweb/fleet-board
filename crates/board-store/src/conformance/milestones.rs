@@ -56,9 +56,9 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     .enumerate()
     {
         let status = created_board
-            .statuses
+            .task_statuses
             .iter()
-            .find(|s| s.kind == ItemKind::Task && s.category == cat)
+            .find(|s| s.category == cat)
             .map(|s| s.id);
         let mut t = item_input(
             board,
@@ -68,7 +68,7 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
             None,
             None,
         )?;
-        t.project_id = Some(p1);
+        t.project = Some(p1);
         store.create_item(&owner, t, None).await?;
     }
 
@@ -179,14 +179,14 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let first = run(
         owner_id,
         "create_project_milestone",
-        Target::Item(ItemRef::Id(ItemId::Project(p1))),
+        Target::Item(ItemRef::Id(ItemId::Project(p1)), None),
         store.create_project_milestone(&keyed, p1, MilestoneName::parse("Replay")?),
     )
     .await?;
     let second = run(
         owner_id,
         "create_project_milestone",
-        Target::Item(ItemRef::Id(ItemId::Project(p1))),
+        Target::Item(ItemRef::Id(ItemId::Project(p1)), None),
         store.create_project_milestone(&keyed, p1, MilestoneName::parse("Replay")?),
     )
     .await?;
@@ -198,7 +198,7 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let scoped = run(
         owner_id,
         "create_project_milestone",
-        Target::Item(ItemRef::Id(ItemId::Project(p1))),
+        Target::Item(ItemRef::Id(ItemId::Project(p1)), None),
         store.lookup_scoped_idempotency(&keyed),
     )
     .await?;

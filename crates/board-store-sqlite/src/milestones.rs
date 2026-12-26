@@ -178,7 +178,7 @@ pub(crate) fn rename(
     }
     let upd = "UPDATE project_milestones SET name=?1,name_fold=?2 WHERE id=?3 AND project_id=?4";
     m.conn
-        .execute(upd, [ms.name.as_str(), &ms.name.fold(), &mid, &pid])
+        .execute(upd, params![ms.name.as_str(), ms.name.fold(), &mid, &pid])
         .map_err(name_err)?;
     let body = EventBody::ProjectMilestoneRenamed {
         project_id: p,

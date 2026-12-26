@@ -24798,21 +24798,21 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
         .value;
     let board = created.board.id;
     let active_st = created
-        .statuses
+        .task_statuses
         .iter()
-        .find(|s| s.kind == ItemKind::Task && s.category == StatusCategory::Active)
+        .find(|s| s.category == StatusCategory::Active)
         .ok_or("active status")?
         .id;
     let done_st = created
-        .statuses
+        .task_statuses
         .iter()
-        .find(|s| s.kind == ItemKind::Task && s.category == StatusCategory::Done)
+        .find(|s| s.category == StatusCategory::Done)
         .ok_or("done status")?
         .id;
     let queued_st = created
-        .statuses
+        .task_statuses
         .iter()
-        .find(|s| s.kind == ItemKind::Task && s.category == StatusCategory::Queued)
+        .find(|s| s.category == StatusCategory::Queued)
         .ok_or("queued status")?
         .id;
 
@@ -24827,7 +24827,7 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
         .await?
         .value;
     let mut tin = task_input(board, "Mentioned milestone task")?;
-    tin.project_id = Some(project);
+    tin.project = Some(project);
     tin.description = board_core::Description::parse("Ping @ms-proj for milestone")?;
     let task_id = store.create_item(&ctx, tin, None).await?.value.item.id;
     Arc::try_unwrap(store)
