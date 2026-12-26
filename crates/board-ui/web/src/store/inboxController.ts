@@ -127,7 +127,7 @@ export class InboxController {
    * stream `reset`, a 410 or an event from another store.
    */
   async load(retry = false): Promise<void> {
-    if (this.disposed || (this.boardCheckStopped && !retry)) return;
+    if (this.disposed || this.boardCheckStopped !== retry) return;
     if (retry) this.overflowRuns = 0;
     const compare = this.options.compareBoards;
     if (compare && this.loading) {

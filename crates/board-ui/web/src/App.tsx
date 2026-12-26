@@ -78,12 +78,11 @@ export function Unauthorized(): JSX.Element {
   );
 }
 
-function Connecting(props: { retrying?: boolean; retryBoardCheck?: () => void }): JSX.Element {
+function Connecting(props: { retrying?: boolean; retry?: () => void }): JSX.Element {
   return (
     <div class="app">
       <main class="gate" data-testid="connecting" data-state={props.retrying ? "reconnecting" : "connecting"}>
-        <p class="muted" role={props.retryBoardCheck ? "status" : undefined}>{props.retryBoardCheck ? "The inbox received more updates during three board checks." : props.retrying ? "Reconnecting…" : "Connecting…"}</p>
-        <Show when={props.retryBoardCheck}>{(retry) => <button type="button" class="tool" onClick={retry()}>Try again</button>}</Show>
+        {props.retry ? <BoardPicker retry={props.retry} /> : <p class="muted">{props.retrying ? "Reconnecting…" : "Connecting…"}</p>}
       </main>
     </div>
   );
@@ -384,9 +383,9 @@ export function App(): JSX.Element {
       if (current !== generation) return;
       setLinkSignIn((held) => (held !== null && held.generation === current ? { ...held, agent } : held));
     };
-    ApiClient.previewAgent(token).then(
+    import("./views/SignInHelp").then(({ previewAgent }) => previewAgent(token)).then(
       // `board web` issues links for human agents only: any other is not valid here.
-      (agent) => answer(agent?.kind === "human" ? agent : false),
+      answer,
       () => answer(false),
     );
   };
@@ -698,7 +697,7 @@ export function App(): JSX.Element {
           const shared = { client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized };
           const picker = () => BoardPicker(shared);
           return (
-            <Show when={inbox?.ready() ?? true} fallback={<Connecting retryBoardCheck={inbox?.retryBoardCheck()} />}>
+            <Show when={inbox?.ready() ?? true} fallback={<Connecting retry={inbox?.retryBoardCheck()} />}>
             <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()}
               notify={(text) => { if (sessions.client === c) notify(text); }}
               listedItem={!!unifiedItem() && canList(current().view)} isCurrent={isCurrent} onUnauthorized={unauthorized}>

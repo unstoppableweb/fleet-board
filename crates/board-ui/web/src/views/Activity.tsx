@@ -6,13 +6,13 @@
 // (`lazy.tsx`). Every agent-written value is a text node, never HTML, and
 // shows no sign-in token (`redactText`); label colors are CSS
 // hex only, set through the CSSOM.
-import { For, Show, type Accessor, type JSX } from "solid-js";
+import { For, Show, useContext, type Accessor, type JSX } from "solid-js";
 import { type Described, type Part } from "../history";
 import { itemHash, panelItemHash } from "../route";
 import { redactText } from "../safeLinks";
 import { formatBytes } from "../store/attachments";
 import { HEX } from "./context";
-import { useBoardLabel } from "./Navigation";
+import { Navigation } from "./Navigation";
 import { PrChip } from "./PullRequests";
 import { lazyPanel } from "./lazy";
 import "./panelStyles";
@@ -42,6 +42,7 @@ export interface PartContext {
   openRevision?: Accessor<number | null>;
 }
 
+export const useBoardLabel = () => useContext(Navigation)?.client.boardLabel ?? ((_id: string | undefined, name: string) => name);
 function PartView(props: { part: Part; ctx: PartContext }): JSX.Element {
   const boardLabel = useBoardLabel();
   const part = props.part;

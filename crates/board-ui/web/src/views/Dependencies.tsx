@@ -21,7 +21,7 @@ import { itemHash } from "../route";
 import { cycleDependency, dependencyRef, errorCode, type ItemController } from "../store/itemController";
 import { pickedTaskRef } from "../relations";
 import { allBoards } from "./BoardPicker";
-import { useBoardLabel } from "./Navigation";
+import { useBoardLabel } from "./Activity";
 import { redactText } from "../safeLinks";
 import { ItemPicker, looksLikeRef } from "./relationPicker";
 import { capped } from "./capped";

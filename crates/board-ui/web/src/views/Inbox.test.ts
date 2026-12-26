@@ -473,7 +473,7 @@ it("observes selector boards through wrapped client RPC calls", async () => {
   aborted.abort();
   await client.rpc("list_boards", {}, aborted.signal);
   phase = "bypass";
-  await client.readableBoardIds(inbox.controller.signal);
+  await client.compareBoardsPage(undefined, inbox.controller.signal);
   phase = "check1";
   seq = 3;
   overflow(2);

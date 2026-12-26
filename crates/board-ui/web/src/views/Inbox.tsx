@@ -118,10 +118,9 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
     resetListeners.add(fn);
     return () => resetListeners.delete(fn);
   };
-  const retryBoardCheck = () => { if (controller.boardCheckStopped) void controller.load(true).catch(fail); };
   const inbox: InboxUi = {
     rpc: client.rpc, onUnauthorized, controller, tick: () => void tick(), open, setOpen, stream, ready, onEvent, onReset,
-    retryBoardCheck: () => (tick(), controller.boardCheckStopped ? retryBoardCheck : undefined),
+    retryBoardCheck: () => (tick(), controller.boardCheckStopped ? () => void controller.load(true).catch(fail) : undefined),
   };
   return inbox;
 }

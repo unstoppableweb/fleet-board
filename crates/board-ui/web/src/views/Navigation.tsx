@@ -29,7 +29,7 @@ interface Account {
 }
 
 export const Navigation = createContext<{
-  boardLabel: ApiClient["boardLabel"];
+  client: ApiClient;
   favoritesInbox: InboxUi | null;
   loadBoards(): void;
   notify(text: string): void;
@@ -37,7 +37,6 @@ export const Navigation = createContext<{
 }>();
 
 export const loadBoardsOnFailure = () => useContext(Navigation)?.loadBoards();
-export const useBoardLabel = (): ApiClient["boardLabel"] => useContext(Navigation)?.boardLabel ?? ((_id, name) => name);
 
 const STATE_LABEL: Record<ConnectionState, string> = {
   connecting: "Connecting…",
@@ -155,7 +154,7 @@ export function Shell(props: {
   onCleanup(() => document.removeEventListener("keydown", keyboard));
   return (
     <Navigation.Provider value={{
-      boardLabel: client.boardLabel,
+      client,
       favoritesInbox: agent && hasFavorites(manifest) ? inbox : null,
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
       loadBoards,

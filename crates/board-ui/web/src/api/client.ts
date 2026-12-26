@@ -6,7 +6,6 @@ import { replaceAddress } from "../egress";
 
 export const PROTOCOL = "4";
 const TOKEN_KEY = "board.token";
-const authHeaders = (token: string) => ({ Authorization: `Bearer ${token}`, "Board-Protocol": PROTOCOL, "Board-Client": "web" });
 
 /** A failed API call: the server's error body, or a transport failure as `unavailable`. */
 export class ApiError extends Error {
@@ -298,12 +297,7 @@ export class ApiClient {
 
   /** Every request's headers; `Board-Client: web` names this client (its writes record `surface: web`). */
   headers(extra?: Record<string, string>): Record<string, string> {
-    return { ...authHeaders(this.token), ...extra };
-  }
-
-  static async previewAgent(token: string): Promise<Agent | null> {
-    const response = await fetch("/api/v1/hello", { method: "GET", headers: authHeaders(token), cache: "no-store", credentials: "omit" });
-    return response.ok ? (await readJson(response) as Welcome | null)?.agent ?? null : null;
+    return { Authorization: `Bearer ${this.token}`, "Board-Protocol": PROTOCOL, "Board-Client": "web", ...extra };
   }
 
   async hello(signal?: AbortSignal): Promise<Welcome> {
@@ -344,17 +338,8 @@ export class ApiClient {
     if (id && name && id !== name) this.shownBoards?.add(id);
     return name;
   };
-
-  async readableBoardIds(signal: AbortSignal): Promise<Set<string>> {
-    const ids = new Set<string>();
-    for (let after: string | undefined; ;) {
-      signal.throwIfAborted();
-      const result = await this.#rawRpc("list_boards", { limit: 500, after }, signal);
-      for (const { id } of result.items) ids.add(id);
-      if (!result.next) return ids;
-      after = result.next;
-    }
-  }
+  readonly compareBoardsPage = (after: string | undefined, signal: AbortSignal) =>
+    this.#rawRpc("list_boards", { limit: 500, after }, signal).then(({ items, next }) => ({ items: items.map(({ id }) => id), next }));
 
   readonly waitingItems = (waiting_on: string, limit: number, signal: AbortSignal) => this.#rawRpc("find_items", { waiting_on, limit }, signal);
   readonly waitingBoardSlug = async (board: string, signal: AbortSignal) => (await this.#rawRpc("get_board", { board }, signal)).board.slug;

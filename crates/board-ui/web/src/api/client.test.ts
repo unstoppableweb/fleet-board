@@ -451,7 +451,7 @@ describe("ApiClient board observation", () => {
     // @ts-expect-error rawRpc is private to ApiClient
     void api.rawRpc;
     const { signal } = new AbortController();
-    expect(await api.readableBoardIds(signal)).toEqual(new Set(["brd_bg"]));
+    expect(await api.compareBoardsPage(undefined, signal)).toEqual({ items: ["brd_bg"] });
     expect(await api.waitingBoardSlug("brd_wait", signal)).toBe("wait");
     const feed = new WaitingFeed(api.rpc, "agt_me", () => {}, api);
     await feed.load();

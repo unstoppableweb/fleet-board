@@ -7,8 +7,7 @@ import { describeEvent, withoutSubscriberPairs, type Described, type Part } from
 import { ACTIVITY_FILTERS, ActivityFeed, eventItemId, itemLink } from "../store/activity";
 import { ActivityActors } from "../store/activityActors";
 import type { MenuItem } from "../ui/Menu";
-import { MoreRows, Row, type PartContext } from "./Activity";
-import { useBoardLabel } from "./Navigation";
+import { MoreRows, Row, useBoardLabel, type PartContext } from "./Activity";
 import { ActivityActor } from "./ActivityActor";
 import { BoardActivityFilter, ProjectActivityFilter, toggleChoice } from "./ActivityFilters";
 import { ago } from "./Inbox";

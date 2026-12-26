@@ -6869,17 +6869,17 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 167,220 B together
-  (167,120 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 167,021 B together
+  (166,921 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 382,016 B (about 373.1 KB)
+  and the total JS and CSS stays at or below 382,102 B (about 373.1 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The bounded board check build measures 381,916 B, with 100 B of room in
+  The bounded board check build measures 382,002 B, with 100 B of room in
   the cap. The one-client board check build measured 381,375 B.
   The hosted inbox and board check build measured 381,285 B.
   The hosted inbox recovery build measured 380,460 B.

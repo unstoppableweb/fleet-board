@@ -19,12 +19,14 @@ const MAX_PAGES = 20;
  * order: the picker, the unified view and the item panel's dependency board
  * select.
  */
-export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal, maxPages = MAX_PAGES): Promise<BoardSummary[]> {
-  const boards: BoardSummary[] = [];
+export const allBoards = (client: Pick<ApiClient, "rpc">, signal?: AbortSignal, maxPages = MAX_PAGES): Promise<BoardSummary[]> =>
+  boardPages((after) => client.rpc("list_boards", { limit: 500, after }, signal), signal, maxPages);
+async function boardPages<T>(read: (after?: string) => Promise<{ items: T[]; next?: string }>, signal: AbortSignal | undefined, maxPages: number): Promise<T[]> {
+  const boards: T[] = [];
   let after: string | undefined;
   for (let page = 0; page < maxPages; page += 1) {
     signal?.throwIfAborted();
-    const result = await client.rpc("list_boards", { limit: 500, after }, signal);
+    const result = await read(after);
     boards.push(...result.items);
     if (!result.next) break;
     after = result.next;
@@ -33,7 +35,7 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
 }
 
 export async function compareBoardAccess(client: ApiClient, shown: ReadonlySet<BoardId>, signal: AbortSignal): Promise<void> {
-  const readable = await client.readableBoardIds(signal);
+  const readable = new Set(await boardPages((after) => client.compareBoardsPage(after, signal), signal, Infinity));
   // A rename can move a board across the page boundary. Check omitted IDs directly.
   for (const id of shown) {
     if (signal.aborted) return;
@@ -137,7 +139,8 @@ export function boardRows(boards: Resource<BoardSummary[]>) {
   return { list, byId, ids };
 }
 
-export function BoardPicker(props: { client: ApiClient; identity: Identity; inbox: InboxUi | null; onUnauthorized: () => void }): JSX.Element {
+export function BoardPicker(props: { client: ApiClient; identity: Identity; inbox: InboxUi | null; onUnauthorized: () => void } | { retry: () => void }): JSX.Element {
+  if ("retry" in props) return <><p class="muted" role="status">Too many inbox updates. The board check is paused.</p><button type="button" class="tool" onClick={props.retry}>Try again</button></>;
   const { boards } = boardResource(props);
   const { list, byId, ids } = boardRows(boards);
   return (
