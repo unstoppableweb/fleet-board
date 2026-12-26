@@ -24987,8 +24987,8 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
                 _ => (queued_st.to_string(), None),
             };
             tx.execute(
-                "INSERT INTO items(id,board_id,kind,status_id,number,title,description,priority,rank,project_id,milestone_id,version,comment_count,created_by,created_by_name,created_at,updated_at,status_changed_at,card,data,title_fold) \
-                 VALUES(?1,?2,'task',?3,?4,'Bulk','',0,'z0',?5,?6,1,0,?7,'ms-proj',1,1,1,'{}','{}','bulk')",
+                "INSERT INTO items(id,board_id,kind,status_id,number,title,description,priority,rank,project_id,milestone_id,version,comment_count,created_by,created_by_name,created_at,updated_at,status_changed_at,card,data) \
+                 VALUES(?1,?2,'task',?3,?4,'Bulk','',0,'z0',?5,?6,1,0,?7,'ms-proj',1,1,1,'{}','{}')",
                 params![
                     tid,
                     board.to_string(),
