@@ -641,13 +641,14 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
             },
         ),
     );
-    let moved_card = move_res?.value.item;
-    assert_eq!(moved_card.status_id, done_st);
+    let move_ok = move_res?;
+    assert_eq!(move_ok.value.item.status_id, done_st);
     let final_status_card = store.get_item(ItemId::Task(t_status)).await?.value.card;
     assert_eq!(final_status_card.status_id, done_st);
     match status_set_res {
         Ok(set_ok) => {
             assert_eq!(set_ok.events.len(), 1);
+            assert!(set_ok.events[0].seq < move_ok.events[0].seq);
             assert_eq!(
                 final_status_card.milestone.as_deref().map(|m| m.id),
                 Some(m0.id)
@@ -660,6 +661,59 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         }
         other => panic!("unexpected status-guard outcome: {other:?}"),
     }
+
+    let t_status_stale = match store
+        .create_item(
+            &owner,
+            make_task("TStatusStale", Some(active_st), Some(p1))?,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id
+    {
+        ItemId::Task(id) => id,
+        ItemId::Project(_) => return Err(StoreError::Invalid("expected task".into())),
+    };
+    store
+        .move_item(
+            &owner,
+            ItemId::Task(t_status_stale),
+            MoveTo {
+                status: done_st,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert!(matches!(
+        store
+            .set_task_milestone(
+                &member,
+                t_status_stale,
+                p1,
+                Some(m0.id),
+                Precondition {
+                    if_status: Some(active_st),
+                    ..Precondition::default()
+                },
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::StatusMismatch {
+            current_status,
+        })) if current_status == done_st
+    ));
+    assert!(
+        store
+            .get_item(ItemId::Task(t_status_stale))
+            .await?
+            .value
+            .card
+            .milestone
+            .is_none()
+    );
 
     // Owner-guarded assignment either commits before an owner change or returns OwnerMismatch.
     let t_owner = match store
@@ -698,10 +752,8 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
             },
         ),
     );
-    assert_eq!(
-        owner_res?.value.owner.as_ref().map(|a| a.id),
-        Some(owner_id)
-    );
+    let owner_ok = owner_res?;
+    assert_eq!(owner_ok.value.owner.as_ref().map(|a| a.id), Some(owner_id));
     let final_owner_card = store.get_item(ItemId::Task(t_owner)).await?.value.card;
     assert_eq!(
         final_owner_card.owner.as_ref().map(|a| a.id),
@@ -710,6 +762,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     match owner_set_res {
         Ok(set_ok) => {
             assert_eq!(set_ok.events.len(), 1);
+            assert!(set_ok.events[0].seq < owner_ok.events[0].seq);
             assert_eq!(
                 final_owner_card.milestone.as_deref().map(|m| m.id),
                 Some(m0.id)
@@ -722,6 +775,59 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         }
         other => panic!("unexpected owner-guard outcome: {other:?}"),
     }
+
+    let t_owner_stale = match store
+        .create_item(
+            &owner,
+            make_task("TOwnerStale", Some(active_st), Some(p1))?,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id
+    {
+        ItemId::Task(id) => id,
+        ItemId::Project(_) => return Err(StoreError::Invalid("expected task".into())),
+    };
+    store
+        .set_owner(
+            &owner,
+            ItemId::Task(t_owner_stale),
+            SetOwner {
+                owner: Some(owner_id),
+                steal: false,
+                message: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert!(matches!(
+        store
+            .set_task_milestone(
+                &member,
+                t_owner_stale,
+                p1,
+                Some(m0.id),
+                Precondition {
+                    if_owner: Some(None),
+                    ..Precondition::default()
+                },
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::OwnerMismatch {
+            owner: Some(cur),
+        })) if cur.id == owner_id
+    ));
+    assert!(
+        store
+            .get_item(ItemId::Task(t_owner_stale))
+            .await?
+            .value
+            .card
+            .milestone
+            .is_none()
+    );
 
     // Project-guarded assignment either commits before a project change or returns TaskProjectChanged.
     let t_proj = match store
@@ -759,6 +865,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     match proj_set_res {
         Ok(set_ok) => {
             assert_eq!(set_ok.events.len(), 1);
+            assert!(set_ok.events[0].seq < proj_upd.events[0].seq);
             assert!(matches!(
                 &proj_upd.events[0].body,
                 EventBody::ItemUpdated { fields, changes: Some(changes), .. }
@@ -776,7 +883,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     }
 
     // Clear guard-test tasks from p1 before counting and detach checks.
-    for extra in [t_status, t_owner] {
+    for extra in [t_status, t_status_stale, t_owner, t_owner_stale] {
         store
             .delete_item(
                 &owner,
@@ -1030,7 +1137,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         Some("GammaRenamed")
     );
 
-    // Hosted replay clears the live milestone after the task moves to another project on the same board.
+    // Hosted replay keeps the saved milestone ID and refreshes its name in the saved project.
     store.set_admin_grants_only(false);
     let t_moved_replay = match store
         .create_item(
@@ -1046,7 +1153,91 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         ItemId::Task(id) => id,
         ItemId::Project(_) => return Err(StoreError::Invalid("expected task".into())),
     };
+    let t_clear_replay = match store
+        .create_item(
+            &owner,
+            make_task("TReplayClear", Some(active_st), Some(p1))?,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id
+    {
+        ItemId::Task(id) => id,
+        ItemId::Project(_) => return Err(StoreError::Invalid("expected task".into())),
+    };
     store.set_admin_grants_only(true);
+    let clear_target = Target::Relation(
+        ItemRef::Id(ItemId::Task(t_clear_replay)),
+        ItemRef::Id(ItemId::Project(p1)),
+    );
+    run(
+        member_id,
+        "set_task_milestone",
+        clear_target.clone(),
+        store.set_task_milestone(
+            &member,
+            t_clear_replay,
+            p1,
+            Some(m2.id),
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    let clear_key = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: IdempotencyKey::parse("ms-clear-hosted")?,
+            method: "set_task_milestone".into(),
+            fingerprint: Fingerprint::from_bytes([22; 32]),
+        }),
+        ..member.clone()
+    };
+    let clear_first = run(
+        member_id,
+        "set_task_milestone",
+        clear_target.clone(),
+        store.set_task_milestone(
+            &clear_key,
+            t_clear_replay,
+            p1,
+            None,
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert!(!clear_first.replayed);
+    assert!(clear_first.value.milestone.is_none());
+    run(
+        member_id,
+        "set_task_milestone",
+        clear_target.clone(),
+        store.set_task_milestone(
+            &member,
+            t_clear_replay,
+            p1,
+            Some(m2.id),
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    let clear_replayed = run(
+        member_id,
+        "set_task_milestone",
+        clear_target,
+        store.set_task_milestone(
+            &clear_key,
+            t_clear_replay,
+            p1,
+            None,
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert!(clear_replayed.replayed);
+    assert_eq!(clear_replayed.value.project_id, Some(p1));
+    assert!(clear_replayed.value.milestone.is_none());
+
     let move_replay_key = WriteCtx {
         idempotency: Some(Idempotency {
             key: IdempotencyKey::parse("ms-set-moved-project")?,
@@ -1106,7 +1297,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     let moved_replay = run(
         member_id,
         "set_task_milestone",
-        move_replay_target,
+        move_replay_target.clone(),
         store.set_task_milestone(
             &move_replay_key,
             t_moved_replay,
@@ -1118,7 +1309,14 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     .await?;
     assert!(moved_replay.replayed);
     assert_eq!(moved_replay.value.project_id, Some(p1));
-    assert!(moved_replay.value.milestone.is_none());
+    assert_eq!(
+        moved_replay
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "GammaRenamed"))
+    );
 
     let del_key = WriteCtx {
         idempotency: Some(Idempotency {
@@ -1138,6 +1336,22 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     .await?;
     assert!(!del_first.replayed);
     assert_eq!(del_first.value, m2.id);
+    let moved_after_del = run(
+        member_id,
+        "set_task_milestone",
+        move_replay_target,
+        store.set_task_milestone(
+            &move_replay_key,
+            t_moved_replay,
+            p1,
+            Some(m2.id),
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert!(moved_after_del.replayed);
+    assert_eq!(moved_after_del.value.project_id, Some(p1));
+    assert!(moved_after_del.value.milestone.is_none());
     let del_replay = run(
         member_id,
         "delete_project_milestone",

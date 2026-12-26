@@ -494,10 +494,25 @@ impl<'a> HostedGate<'a> {
             Some(project) if !self.visible(project.into())? => None,
             project => project,
         };
-        card.milestone = if card.project_id.is_some() && card.project_id == live.project_id {
-            live.milestone
-        } else {
-            None
+        card.milestone = match (card.project_id, card.milestone.take()) {
+            (Some(project), Some(mut saved)) => {
+                let name: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT name FROM project_milestones WHERE id=?1 AND project_id=?2",
+                        [saved.id.to_string(), project.to_string()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db::error)?;
+                if let Some(name) = name {
+                    saved.name = board_core::MilestoneName::parse(&name).map_err(db::invalid)?;
+                    Some(saved)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
         card.duplicate_of = live.duplicate_of;
         card.dep_count = live.dep_count;

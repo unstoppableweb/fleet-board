@@ -309,16 +309,24 @@ pub(crate) fn delete(
         return Err(StoreError::NotFound { what: "milestone" });
     }
     if detach {
-        const DETACH_BATCH: i64 = 128;
-        loop {
+        const DETACH_BATCH: usize = 128;
+        let mut task_ids = Vec::new();
+        {
+            let mut stmt = m
+                .conn
+                .prepare_cached("SELECT id FROM items WHERE milestone_id=?1 ORDER BY id")
+                .map_err(db::error)?;
+            let mut rows = stmt.query([&mid]).map_err(db::error)?;
+            while let Some(r) = rows.next().map_err(db::error)? {
+                task_ids.push(r.get::<_, String>(0).map_err(db::error)?);
+            }
+        }
+        for chunk in task_ids.chunks(DETACH_BATCH) {
             let tasks: Vec<ItemDetail> = db::rows(
                 m.conn,
-                "SELECT data FROM items WHERE milestone_id=?1 ORDER BY id LIMIT ?2",
-                vec![mid.clone().into(), DETACH_BATCH.into()],
+                "SELECT i.data FROM json_each(?1) ids JOIN items i ON i.id=ids.value ORDER BY i.id",
+                vec![db::encode(&chunk)?.into()],
             )?;
-            if tasks.is_empty() {
-                break;
-            }
             for mut task in tasks {
                 m.conn
                     .execute(
