@@ -4,6 +4,7 @@
 // docs/ARCHITECTURE.md) from what the target board's reads say; the daemon decides on submit, and
 // its refusal is shown when the board changed between the preview and the
 // move. Imported only by the lazy dialog, so none of it is in the first load.
+import { observeBoards } from "./store/observeBoards";
 import { MAX_BOARD_MEMBERS, type AgentRef, type BoardSummary, type ItemCard, type Label, type LabelId, type Rpc, type Status, type StatusCategory } from "./api/types";
 
 /** Where the task's status goes on the target. */
@@ -231,7 +232,8 @@ export async function moveBoards(rpc: Rpc, exclude: string, member: boolean, sig
     if (result.next === undefined) break;
     after = result.next;
   }
-  return boards;
+  signal.throwIfAborted();
+  return observeBoards(rpc, boards);
 }
 
 /** Pages of a board's projects read for the picker (500 each): far past any real board. */
