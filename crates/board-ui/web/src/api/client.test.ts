@@ -433,7 +433,6 @@ describe("ApiClient board observation", () => {
     // @ts-expect-error rawRpc is private to ApiClient
     void api.rawRpc;
     await api.compareBoardsPage({});
-    await api.grantInventoryPage({});
     await api.waitingFeedRead("find_items", { waiting_on: "agt_me", limit: 10 });
     await api.waitingFeedRead("get_board", { board: "brd_wait" });
     const feed = new WaitingFeed(api.rpc, "agt_me", () => {}, api.waitingFeedRead);

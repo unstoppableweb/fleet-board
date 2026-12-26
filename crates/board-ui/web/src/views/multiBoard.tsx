@@ -285,7 +285,7 @@ export class MultiBoardStream<E extends BoardEntry> {
   private scheduleGrantCheck(): void {
     this.grantCheck ??= setTimeout(async () => {
       const check = this.grantCheck;
-      const boards = await allBoards(this.opts.client, undefined, undefined, this.opts.client.grantInventoryPage).catch(() => undefined);
+      const boards = await allBoards(this.opts.client).catch(() => undefined);
       if (this.grantCheck !== check) return;
       this.grantCheck = undefined;
       this.scheduleGrantCheck();

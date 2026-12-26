@@ -334,7 +334,6 @@ export class ApiClient {
     return result;
   };
   readonly compareBoardsPage = (params: ParamsOf<"list_boards">, signal?: AbortSignal) => this.#rawRpc("list_boards", params, signal);
-  readonly grantInventoryPage = (params: ParamsOf<"list_boards">, signal?: AbortSignal) => this.#rawRpc("list_boards", params, signal);
   readonly waitingFeedRead = <M extends "find_items" | "get_board">(method: M, params: ParamsOf<M>, signal?: AbortSignal) => this.#rawRpc(method, params, signal);
 
   /**
