@@ -1165,6 +1165,62 @@ test("an overflow re-list and a delayed first inbox cursor clear boards and relo
   }
 });
 
+test("a hosted board access event clears private content before the scheduled reload", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "access-event");
+  const { item } = await createTask(state, board, "Private task");
+  await authorize(page, state);
+  await page.clock.install();
+  await page.addInitScript(() => { Math.random = () => 0.9; });
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    json.manifest.events.push("board_access_ended");
+    await route.fulfill({ response, json });
+  });
+  let publish!: () => void;
+  const ready = new Promise<void>((resolve) => { publish = resolve; });
+  let subscribed = false;
+  await page.route("**/api/v1/inbox/events*", async (route) => {
+    const [store, seq] = route.request().headers()["last-event-id"].split(".");
+    subscribed = true;
+    await ready;
+    const event = {
+      cursor: `${store}.${Number(seq) + 1}.00000001`, seq: Number(seq) + 1, at: 1,
+      kind: "board_access_ended", data: {},
+    };
+    await route.fulfill({
+      contentType: "text/event-stream",
+      body: `id: ${event.cursor}\nevent: ${event.kind}\ndata: ${JSON.stringify(event)}\n\n`,
+    });
+  });
+  try {
+    await page.goto(boardUrl(state, board));
+    const task = card(page, `${board}#${item.number}`);
+    await expect(task).toBeVisible();
+    await expect.poll(() => subscribed).toBe(true);
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+    let navigations = 0;
+    page.on("request", (request) => {
+      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+    });
+    publish();
+    const notice = page.getByRole("alert");
+    await expect(notice).toHaveText("A board is no longer available to you. Reload the page to continue.");
+    await expect(task).toHaveCount(0);
+    await expect(page.getByTestId("left-nav")).toHaveCount(0);
+    expect(navigations).toBe(0);
+    const reload = page.waitForEvent("load");
+    await page.clock.runFor(3_000);
+    await reload;
+    await expect(notice).toBeVisible();
+    expect(navigations).toBe(1);
+  } finally {
+    publish();
+  }
+});
+
 test("another person's member removal reloads the page and removes the board from the rail and picker", async ({ page }) => {
   const state = readState();
   const name = "Board with a grant";

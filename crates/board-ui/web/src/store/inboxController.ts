@@ -23,7 +23,8 @@ export interface InboxOptions {
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
-  compareBoards?: (signal: AbortSignal, active: () => boolean) => Promise<void> | undefined;
+  compareBoards?: (signal: AbortSignal) => Promise<void>;
+  onGateChange?: (open: boolean) => void;
 }
 
 type InboxMethod = "list_inbox" | "inbox_counts" | "read_messages" | "mark_read" | "get_agent" | "get_item" | "get_board";
@@ -31,6 +32,8 @@ type Phase = "unread" | "all" | "done";
 
 const RELOAD_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
+const READ_LIMIT_MS = 5_000;
+const CHECK_LIMIT_MS = 60_000;
 
 export class InboxController {
   readonly store = new InboxStore();
@@ -44,6 +47,7 @@ export class InboxController {
   private accessGeneration = 0;
   private disposed = false;
   private readonly abort = new AbortController();
+  private loadAbort?: AbortController;
   readonly signal = this.abort.signal;
   private phase: Phase = "unread";
   private next: string | undefined;
@@ -52,6 +56,7 @@ export class InboxController {
   private loading = false;
   private reloadFailures = 0;
   private reloadTimer: unknown = null;
+  private accessTimer: unknown = null;
   private confirmTimer: unknown = null;
   /** `sent()` when the last event was applied: a count from a request sent before it is stale. */
   private eventMark = 0;
@@ -96,11 +101,6 @@ export class InboxController {
     return this.pageError;
   }
 
-  failList(): void {
-    this.pageError = true;
-    this.store.changed();
-  }
-
   /** Called with the list's cursor after every (re)load: (re)open the private stream from it. */
   onReloaded(fn: (cursor: Cursor) => void): () => void {
     this.reloadListeners.add(fn);
@@ -112,6 +112,8 @@ export class InboxController {
     this.disposed = true;
     this.epoch += 1;
     this.abort.abort();
+    this.loadAbort?.abort();
+    if (this.accessTimer !== null) this.clearTimer(this.accessTimer);
     if (this.reloadTimer !== null) this.clearTimer(this.reloadTimer);
     if (this.confirmTimer !== null) this.clearTimer(this.confirmTimer);
     this.reloadListeners.clear();
@@ -125,6 +127,11 @@ export class InboxController {
   async load(): Promise<void> {
     if (this.disposed) return;
     const epoch = ++this.epoch;
+    const compare = this.options.compareBoards;
+    this.loadAbort?.abort();
+    const request = compare ? new AbortController() : undefined;
+    this.loadAbort = request;
+    if (request && this.store.cursor) this.startAccessCheck();
     this.loading = true;
     // A page in flight belongs to the old epoch, and its `finally` leaves
     // `paging` alone; the new epoch starts with no page loading.
@@ -137,11 +144,17 @@ export class InboxController {
     this.invalidateAccess();
     this.store.changed();
     try {
-      const page = await this.call("list_inbox", { unread_only: true, limit: this.pageSize });
+      const read = (signal?: AbortSignal) => this.call("list_inbox", { unread_only: true, limit: this.pageSize }, signal);
+      const limit = this.store.cursor || this.reloadFailures ? CHECK_LIMIT_MS : READ_LIMIT_MS;
+      const page = await (request ? this.withDeadline(request, read, limit) : read());
       if (epoch !== this.epoch) return;
-      const comparison = this.options.compareBoards?.(this.signal, () => epoch === this.epoch);
-      if (comparison) await comparison;
+      if (request && compare) {
+        this.startAccessCheck();
+        await this.withDeadline(request, compare, CHECK_LIMIT_MS);
+      }
       if (epoch !== this.epoch) return;
+      if (this.accessTimer !== null) this.clearTimer(this.accessTimer);
+      this.accessTimer = null;
       this.phase = page.next ? "unread" : "all";
       this.next = page.next;
       this.pageError = false;
@@ -157,13 +170,36 @@ export class InboxController {
       if (epoch !== this.epoch || this.disposed) return;
       this.loading = false;
       if (errorCode(error) === "unauthorized") throw error;
-      if (this.options.compareBoards && !this.store.cursor) this.failList();
+      if (request && !this.store.cursor) {
+        this.options.onGateChange?.(true);
+        this.pageError = true;
+        this.store.changed();
+      }
       this.reloadFailures += 1;
       const delay = Math.min(MAX_BACKOFF_MS, RELOAD_BACKOFF_MS * 2 ** (this.reloadFailures - 1));
       this.reloadTimer = this.setTimer(() => {
         this.reloadTimer = null;
         void this.load().catch(() => undefined);
       }, delay);
+    }
+  }
+
+  private startAccessCheck(): void {
+    this.accessTimer ??= this.setTimer(() => this.options.onGateChange?.(false), READ_LIMIT_MS);
+  }
+
+  private async withDeadline<T>(request: AbortController, read: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+    const { signal } = request;
+    signal.throwIfAborted();
+    const timer = this.setTimer(() => request.abort(), ms);
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        signal.onabort = () => reject(signal.reason);
+        read(signal).then(resolve, reject);
+      });
+    } finally {
+      this.clearTimer(timer);
+      signal.onabort = null;
     }
   }
 

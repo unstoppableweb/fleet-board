@@ -6,6 +6,7 @@
 // slugs are resolved before the rows are named (`board#n`, never an id).
 // Framework-agnostic.
 import type { ItemCard, ItemKind, PageToken, Rpc } from "../api/types";
+import { observeItems } from "../store/observeBoards";
 
 export interface ItemSearchOptions {
   /** The board whose matches come first (its id or slug). */
@@ -52,5 +53,6 @@ export async function searchItems(rpc: Rpc, text: string, o: ItemSearchOptions):
       ),
     ),
   );
+  if (!o.stale?.()) observeItems(rpc, items);
   return { items, more: after !== undefined && items.length < o.want, slugs };
 }

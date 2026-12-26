@@ -4,6 +4,7 @@ import type { ItemCard, PageToken, Rpc, Status } from "../api/types";
 import { itemHash } from "../route";
 import type { FindMemory } from "./FindPr";
 import { redactText } from "../safeLinks";
+import { observeItems } from "../store/observeBoards";
 import { Button } from "../ui/Button";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import "../styles/lazy-result-ref.css";
@@ -97,6 +98,7 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
         return [id, { read, fromPage }] as const;
       }),
     ));
+    if (!signal.aborted) observeItems(props.rpc, items);
     return items.map((item) => {
       const board = byBoard.get(item.board_id);
       const display = board && displayStatus(item, board.read, board.fromPage);

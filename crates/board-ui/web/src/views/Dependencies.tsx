@@ -15,7 +15,8 @@
 //
 // The section loads when the task has a dependency or a dependent, or when
 // the viewer chooses Add dependency.
-import { createMemo, createResource, createSignal, For, Show, type JSX } from "solid-js";
+import { createMemo, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { observeBoards } from "../store/observeBoards";
 import { Button } from "../ui/Button";
 import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
 import type { BoardSummary, DependencyRef, Rpc } from "../api/types";
@@ -70,12 +71,16 @@ export function DependenciesSection(p: {
   let addButton: HTMLButtonElement | undefined;
   onItemAction(p.action, "deps", p.frozen, adder.openPolitely);
   const [invalid, setInvalid] = createSignal<string | null>(null);
+  const request = new AbortController();
+  onCleanup(() => request.abort());
   // The other boards for the select, read once per panel; on failure only this board is offered (`ops#12` still works).
   const [boards] = createResource(
     () => p.crossBoard === true && adder.open(),
     async (): Promise<BoardSummary[]> => {
       try {
-        return (await allBoards({ rpc: p.rpc })).filter((b) => b.id !== p.boardId).sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+        const list = await allBoards(p, request.signal);
+        if (request.signal.aborted) return [];
+        return observeBoards(p.rpc, list.filter((b) => b.id !== p.boardId)).sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
       } catch {
         return [];
       }

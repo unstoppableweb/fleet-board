@@ -1,6 +1,6 @@
 import { createComputed, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX, type Resource } from "solid-js";
 import { reloadOnAccessEnd } from "../accessEnd";
-import { isApiError, type ApiClient } from "../api/client";
+import { errorCode, isApiError, type ApiClient } from "../api/client";
 import type { BoardId, BoardSummary, Rpc } from "../api/types";
 import "../styles/picker.css";
 import { allowsBoardSelfJoin } from "../features";
@@ -32,13 +32,19 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
   return boards;
 }
 
-export async function compareBoardAccess(client: ApiClient, shown: ReadonlySet<BoardId>, signal: AbortSignal, active: () => boolean): Promise<void> {
-  while (active()) {
-    const count = shown.size;
-    const readable = new Set((await allBoards(client, signal, Infinity)).map((board) => board.id));
-    if (shown.size !== count) continue;
-    if (active() && [...shown].some((id) => !readable.has(id))) reloadOnAccessEnd(client.rpc);
-    return;
+export async function compareBoardAccess(client: ApiClient, shown: ReadonlySet<BoardId>, signal: AbortSignal): Promise<void> {
+  const readable = new Set((await allBoards(client, signal, Infinity)).map((board) => board.id));
+  // A rename can move a board across the page boundary. Check omitted IDs directly.
+  for (const id of shown) {
+    if (signal.aborted) return;
+    if (readable.has(id)) continue;
+    try {
+      await client.rpc("get_board", { board: id }, signal);
+    } catch (error) {
+      if (errorCode(error) !== "not_found") throw error;
+      if (!signal.aborted) reloadOnAccessEnd(client.rpc);
+      return;
+    }
   }
 }
 
