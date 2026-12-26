@@ -3,14 +3,18 @@
 use std::collections::HashMap;
 
 use board_core::{
-    AgentId, BoardId, ConflictReason, EventBody, ItemCard, ItemId, ItemKind, MilestoneCatalog,
-    MilestoneCounts, MilestoneId, MilestoneName, MilestoneRef, MilestoneRow, ProjectId,
-    ProjectMilestone, StoreId, limits,
+    AgentId, BoardId, ConflictReason, EventBody, ItemCard, ItemChange, ItemDetail, ItemId,
+    ItemKind, MilestoneCatalog, MilestoneCounts, MilestoneId, MilestoneName, MilestoneRef,
+    MilestoneRow, ProjectId, ProjectMilestone, StoreId, TaskId, input::Precondition, limits,
 };
 use board_store::{Snapshot, StoreError};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::{Result, db, operations::item_member, queries};
+use crate::{
+    Result, db,
+    operations::{changed, changed_without_activity, item_member, precondition},
+    queries,
+};
 
 fn s(r: &Row<'_>, i: usize) -> Result<String> {
     r.get(i).map_err(db::error)
@@ -266,4 +270,156 @@ pub(crate) fn project_milestones<'a>(
         c.milestone = by_item.get(&c.id).cloned().map(Box::new);
     }
     Ok(())
+}
+
+pub(crate) fn clear_task_milestone(conn: &Connection, id: ItemId) -> Result<Option<MilestoneId>> {
+    let tid = id.to_string();
+    let cur: Option<String> = conn
+        .query_row("SELECT milestone_id FROM items WHERE id=?1", [&tid], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(db::error)?
+        .flatten();
+    let Some(raw) = cur else {
+        return Ok(None);
+    };
+    conn.execute("UPDATE items SET milestone_id=NULL WHERE id=?1", [&tid])
+        .map_err(db::error)?;
+    Ok(Some(raw.parse().map_err(db::invalid)?))
+}
+
+pub(crate) fn delete(
+    m: &mut db::Mutation<'_>,
+    p: ProjectId,
+    id: MilestoneId,
+    detach: bool,
+) -> Result<MilestoneId> {
+    let board = check_write(m, p, None)?;
+    let (mid, pid) = (id.to_string(), p.to_string());
+    let exists: bool = m
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_milestones WHERE id=?1 AND project_id=?2)",
+            [&mid, &pid],
+            |r| r.get(0),
+        )
+        .map_err(db::error)?;
+    if !exists {
+        return Err(StoreError::NotFound { what: "milestone" });
+    }
+    if detach {
+        let tasks: Vec<ItemDetail> = db::rows(
+            m.conn,
+            "SELECT data FROM items WHERE milestone_id=?1 ORDER BY id",
+            vec![mid.clone().into()],
+        )?;
+        for mut task in tasks {
+            m.conn
+                .execute(
+                    "UPDATE items SET milestone_id=NULL WHERE id=?1",
+                    [task.card.id.to_string()],
+                )
+                .map_err(db::error)?;
+            changed_without_activity(m, &mut task)?;
+            let body = EventBody::ItemUpdated {
+                item: task.card.clone(),
+                fields: vec!["milestone".into()],
+                changes: Some(vec![ItemChange::MilestoneId {
+                    from: Some(id),
+                    to: None,
+                }]),
+                dependency_recount_boards: Vec::new(),
+            };
+            m.emit(task.card.board_id, Some(task.card.id), body)?;
+        }
+    } else {
+        let count: u64 = m
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE milestone_id=?1",
+                [&mid],
+                |r| db::unsigned(r, 0),
+            )
+            .map_err(db::error)?;
+        if count > 0 {
+            return Err(StoreError::Conflict(ConflictReason::MilestoneInUse {
+                count,
+            }));
+        }
+    }
+    m.conn
+        .execute(
+            "DELETE FROM project_milestones WHERE id=?1 AND project_id=?2",
+            [&mid, &pid],
+        )
+        .map_err(db::error)?;
+    let body = EventBody::ProjectMilestoneDeleted {
+        project_id: p,
+        milestone_id: id,
+    };
+    m.emit_with_project(board, Some(ItemId::Project(p)), body, Some(p))?;
+    Ok(id)
+}
+
+pub(crate) fn set_task(
+    m: &mut db::Mutation<'_>,
+    task: TaskId,
+    project: ProjectId,
+    milestone: Option<MilestoneId>,
+    pre: Precondition,
+) -> Result<ItemCard> {
+    let tid = ItemId::Task(task);
+    let mut detail: ItemDetail = db::one(m.conn, "items", tid, "item")?;
+    item_member(m, detail.card.board_id)?;
+    precondition(&detail.card, pre)?;
+    if detail.card.project_id != Some(project) {
+        return Err(StoreError::Conflict(ConflictReason::TaskProjectChanged));
+    }
+    if let Some(mid) = milestone {
+        let exists: bool = m
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_milestones WHERE id=?1 AND project_id=?2)",
+                [mid.to_string(), project.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(db::error)?;
+        if !exists {
+            return Err(StoreError::NotFound { what: "milestone" });
+        }
+    }
+    let id_str = tid.to_string();
+    let current: Option<MilestoneId> = m
+        .conn
+        .query_row(
+            "SELECT milestone_id FROM items WHERE id=?1",
+            [&id_str],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .map_err(db::error)?
+        .map(|raw| raw.parse().map_err(db::invalid))
+        .transpose()?;
+    if current == milestone {
+        db::project_item_detail(m.conn, &mut detail)?;
+        return Ok(detail.card);
+    }
+    m.conn
+        .execute(
+            "UPDATE items SET milestone_id=?1 WHERE id=?2",
+            params![milestone.map(|id| id.to_string()), &id_str],
+        )
+        .map_err(db::error)?;
+    changed(m, &mut detail)?;
+    let body = EventBody::ItemUpdated {
+        item: detail.card.clone(),
+        fields: vec!["milestone".into()],
+        changes: Some(vec![ItemChange::MilestoneId {
+            from: current,
+            to: milestone,
+        }]),
+        dependency_recount_boards: Vec::new(),
+    };
+    m.emit(detail.card.board_id, Some(tid), body)?;
+    Ok(detail.card)
 }

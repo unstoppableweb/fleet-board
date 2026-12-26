@@ -90,7 +90,10 @@ pub use item_redaction::{
 mod favorites;
 pub use favorites::{board_delete_favorites_contract, favorites_contract};
 mod milestones;
-pub use milestones::milestone_catalog_contract;
+pub use milestones::{
+    milestone_assignment_and_delete_contract, milestone_catalog_contract,
+    milestone_exit_and_redaction_contract,
+};
 mod inbox;
 pub use inbox::{
     comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
@@ -3828,6 +3831,9 @@ where
     Box::pin(wiki_append_contract(factory().await)).await?;
     wiki_revision_byte_limits_contract(factory().await).await?;
     Box::pin(wiki_revision_keyed_replay_contract(factory().await)).await?;
+    milestone_catalog_contract(factory().await).await?;
+    Box::pin(milestone_assignment_and_delete_contract(factory().await)).await?;
+    Box::pin(milestone_exit_and_redaction_contract(factory().await)).await?;
     Ok(())
 }
 
@@ -5496,6 +5502,27 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 Box::pin($crate::conformance::wiki_revision_keyed_replay_contract($store)).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn milestone_catalog_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::milestone_catalog_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn milestone_assignment_and_delete_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::milestone_assignment_and_delete_contract($store)).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn milestone_exit_and_redaction_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::milestone_exit_and_redaction_contract($store)).await
             }
         }
     };

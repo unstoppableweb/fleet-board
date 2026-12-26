@@ -222,6 +222,7 @@ impl<'a> HostedGate<'a> {
                 | "delete_item"
                 | "delete_attachment"
                 | "delete_board"
+                | "delete_project_milestone"
                 | "release_board_alias"
         );
         let current = if !matched || !removed_target {
@@ -343,6 +344,7 @@ impl<'a> HostedGate<'a> {
             | "add_subscribers"
             | "remove_subscribers"
             | "set_subscription_level"
+            | "set_task_milestone"
             | "heartbeat_item" => project(value, |card: &mut ItemCard| self.card(card)),
             "answer_wait" => project(value, |reply: &mut board_store::WaitAnswered| {
                 self.comment(&mut reply.comment)?;
@@ -428,6 +430,7 @@ impl<'a> HostedGate<'a> {
                         .try_for_each(|m| self.item(&ItemRef::Id(m.project_id.into())).map(drop))
                 })
             }
+            "delete_project_milestone" => checked::<board_core::MilestoneId>(value),
             "watch_board" => project(value, |reply: &mut board_core::BoardWatch| {
                 self.board(reply.board_id)
             }),
@@ -719,7 +722,7 @@ fn checked<T: Serialize + DeserializeOwned>(value: Value) -> Result<Value> {
 /// with the placeholder metadata.
 fn data_free_result(method: &str, payload: &Value) -> bool {
     match method {
-        "delete_item" | "delete_board" => true,
+        "delete_item" | "delete_board" | "delete_project_milestone" => true,
         "delete_comment" => serde_json::from_value::<board_store::CommentDeleted>(payload.clone())
             .is_ok_and(|reply| {
                 let comment = &reply.comment;

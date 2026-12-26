@@ -748,7 +748,7 @@ fn relocate(
     }
     Ok(())
 }
-fn changed(m: &Mutation<'_>, t: &mut ItemDetail) -> Result<()> {
+pub(crate) fn changed(m: &Mutation<'_>, t: &mut ItemDetail) -> Result<()> {
     refresh_owner_activity_for_actor(m, &mut t.card);
     changed_without_activity(m, t)
 }
@@ -3268,6 +3268,7 @@ fn move_item_board(
     } else {
         None
     };
+    let cleared_milestone = milestones::clear_task_milestone(m.conn, id)?;
     changed(m, &mut detail)?;
     if let ItemId::Task(task) = id
         && old_open != new_open
@@ -3302,6 +3303,14 @@ fn move_item_board(
             from: old_project_on_target,
             to: target_project_on_target,
         });
+    }
+    if let Some(from) = cleared_milestone {
+        let change = ItemChange::MilestoneId {
+            from: Some(from),
+            to: None,
+        };
+        departure_changes.push(change.clone());
+        arrival_changes.push(change);
     }
     if before.card.parent_id.is_some() {
         departure_changes.push(ItemChange::ParentId {
@@ -3675,6 +3684,9 @@ impl Store for SqliteStore {
         self.favorite_page(actor, members_only, item, page).await
     }
 
+    fn supports_milestones(&self) -> bool {
+        true
+    }
     async fn list_project_milestones(
         &self,
         p: ProjectId,
@@ -3710,6 +3722,29 @@ impl Store for SqliteStore {
     ) -> Result<Written<Vec<ProjectMilestone>>> {
         self.write(ctx, move |m| {
             milestones::reorder(m, p, order, if_order.as_deref())
+        })
+        .await
+    }
+    async fn delete_project_milestone(
+        &self,
+        ctx: &WriteCtx,
+        p: ProjectId,
+        id: MilestoneId,
+        detach: bool,
+    ) -> Result<Written<MilestoneId>> {
+        self.write(ctx, move |m| milestones::delete(m, p, id, detach))
+            .await
+    }
+    async fn set_task_milestone(
+        &self,
+        ctx: &WriteCtx,
+        task: TaskId,
+        project: ProjectId,
+        milestone: Option<MilestoneId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>> {
+        self.write(ctx, move |m| {
+            milestones::set_task(m, task, project, milestone, pre)
         })
         .await
     }
@@ -5154,7 +5189,7 @@ impl Store for SqliteStore {
             // Remove leaves first to preserve parent foreign-key integrity.
             m.conn
                 .execute(
-                    "UPDATE items SET parent_id=NULL WHERE board_id=?",
+                    "UPDATE items SET parent_id=NULL, milestone_id=NULL WHERE board_id=?",
                     [id.to_string()],
                 )
                 .map_err(db::error)?;
@@ -6837,6 +6872,7 @@ impl Store for SqliteStore {
             if old.card.dep_count.unwrap_or(0) != t.card.dep_count.unwrap_or(0) {
                 fields.push("dep_count".into());
             }
+            let mut cleared_milestone = None;
             if let Some(project) = patch.project {
                 if t.card.kind != ItemKind::Task {
                     return Err(StoreError::Invalid("project is task-only".into()));
@@ -6845,6 +6881,10 @@ impl Store for SqliteStore {
                 t.card.project_id = project;
                 if t.card.project_id != old.card.project_id {
                     fields.push("project".into());
+                    cleared_milestone = milestones::clear_task_milestone(m.conn, id)?;
+                    if cleared_milestone.is_some() {
+                        fields.push("milestone".into());
+                    }
                 }
             }
             let mut mention_outcome = board_core::MentionOutcome::default();
@@ -6924,6 +6964,12 @@ impl Store for SqliteStore {
                 };
                 // `item_changes` already records the subscriber changes.
                 let mut changes = item_changes(m.conn, &old, &t, description_revision)?;
+                if let Some(from) = cleared_milestone {
+                    changes.push(ItemChange::MilestoneId {
+                        from: Some(from),
+                        to: None,
+                    });
+                }
                 changes.extend(mention_changes);
                 if changed_dependencies {
                     changes.push(ItemChange::Dependencies {
@@ -7272,14 +7318,22 @@ impl Store for SqliteStore {
                     detached.push(task.card.id.to_string());
                     let before = task.clone();
                     task.card.project_id = None;
-                    let changes = item_changes(m.conn, &before, &task, None)?;
+                    let mut fields = vec!["project".into()];
+                    let mut changes = item_changes(m.conn, &before, &task, None)?;
+                    if let Some(from) = milestones::clear_task_milestone(m.conn, task.card.id)? {
+                        fields.push("milestone".into());
+                        changes.push(ItemChange::MilestoneId {
+                            from: Some(from),
+                            to: None,
+                        });
+                    }
                     changed_without_activity(m, &mut task)?;
                     m.emit(
                         task.card.board_id,
                         Some(task.card.id),
                         EventBody::ItemUpdated {
                             item: task.card.clone(),
-                            fields: vec!["project".into()],
+                            fields,
                             changes: Some(changes),
                             dependency_recount_boards: Vec::new(),
                         },
