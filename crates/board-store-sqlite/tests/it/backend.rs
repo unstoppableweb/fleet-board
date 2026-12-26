@@ -16379,8 +16379,8 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
     p2_in.kind = ItemKind::Project;
     let p2 = store.create_item(&ctx(3), p2_in, None).await?.value.item;
     let p1_id = match p1.id {
-        ItemId::Project(id) => id,
-        ItemId::Task(_) => return Err("expected project".into()),
+        board_core::ItemId::Project(id) => id,
+        board_core::ItemId::Task(_) => return Err("expected project".into()),
     };
     let mut t1_in = task_input(board, "Alpha task")?;
     t1_in.project = Some(p1_id);
