@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use board_core::{
     AgentId, BoardId, ConflictReason, EventBody, ItemCard, ItemId, ItemKind, MilestoneCatalog,
     MilestoneCounts, MilestoneId, MilestoneName, MilestoneRef, MilestoneRow, ProjectId,
-    ProjectMilestone, Snapshot, StoreId, limits,
+    ProjectMilestone, StoreId, limits,
 };
+use board_store::{Snapshot, StoreError};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::{Result, StoreError, db, operations::item_member, queries};
+use crate::{Result, db, operations::item_member, queries};
 
 fn s(r: &Row<'_>, i: usize) -> Result<String> {
     r.get(i).map_err(db::error)

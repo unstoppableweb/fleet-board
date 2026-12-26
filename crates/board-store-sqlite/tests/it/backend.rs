@@ -24755,7 +24755,7 @@ async fn hosted_replay_refuses_rows_without_scope() -> TestResult {
 
 #[tokio::test]
 async fn sqlite_partial_schema_51_refuses_upgrade() -> TestResult {
-    let dir = TempDir::new()?;
+    let dir = tempfile::TempDir::new()?;
     let path = dir.path().join("partial51.sqlite");
     let store = SqliteStore::open(&path)?;
     store.close().await?;
@@ -24777,7 +24777,7 @@ async fn sqlite_partial_schema_51_refuses_upgrade() -> TestResult {
 
 #[tokio::test]
 async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
-    let dir = TempDir::new()?;
+    let dir = tempfile::TempDir::new()?;
     let path = dir.path().join("milestones.sqlite");
     let store = Arc::new(SqliteStore::open(&path)?);
     assert!(!store.supports_milestones());
@@ -24820,8 +24820,8 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
     let mut pin = task_input(board, "Project Live")?;
     pin.kind = ItemKind::Project;
     let project = match store.create_item(&ctx, pin, None).await?.value.item.id {
-        ItemId::Project(id) => id,
-        ItemId::Task(_) => return Err("expected project".into()),
+        board_core::ItemId::Project(id) => id,
+        board_core::ItemId::Task(_) => return Err("expected project".into()),
     };
     let ms = store
         .create_project_milestone(&ctx, project, board_core::MilestoneName::parse("Alpha")?)
@@ -24855,11 +24855,11 @@ async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
     check_name(&store.get_item(task_id).await?.value.card, "Alpha")?;
     let listed = store
         .list_items(
-            ItemQuery {
+            board_core::input::ItemQuery {
                 board,
                 kind: ItemKind::Task,
                 status: None,
-                owner: OwnerFilter::Any,
+                owner: board_core::OwnerFilter::Any,
                 subscriber: None,
                 project: Some(project),
                 label: None,
