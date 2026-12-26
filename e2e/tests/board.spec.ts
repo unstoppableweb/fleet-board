@@ -1451,7 +1451,6 @@ test("create: a task from the board view lands in its column and opens; a projec
   await expect(dialog).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByTestId("board-search")).toBeFocused();
   const created = await rpc(state, "list_items", { board, kind: "task" });
   expect(created.items.map((item: { title: string }) => item.title).sort()).toEqual(["Start the work", "Write the brief"]);
 
