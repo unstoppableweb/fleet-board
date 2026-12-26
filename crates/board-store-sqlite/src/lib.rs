@@ -16,6 +16,7 @@ mod group;
 mod hosted;
 mod inbox;
 mod item_redaction;
+mod milestones;
 mod operations;
 mod queries;
 mod query;

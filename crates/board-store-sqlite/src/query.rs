@@ -977,6 +977,7 @@ pub(crate) fn cards(
         (None, Some(driver)) => small_segments(conn, query, boards, page, deadline, driver),
         (None, None) => segments(conn, query, boards, page, deadline),
     }?;
+    crate::milestones::project_milestones(conn, &mut items)?;
     if let Some(member) = boards.member {
         crate::queries::redact_card_links(conn, &mut items, member)?;
         deadline.check(Step::Segment, conn)?;

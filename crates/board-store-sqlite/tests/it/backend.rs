@@ -16735,13 +16735,25 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
         )
         .is_err()
     );
-    assert!(
-        conn.execute(
+    let m3 = board_core::MilestoneId::new().to_string();
+    conn.execute(
+        "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'Phase 2','phase 2',1)",
+        params![&m3, p1_id.to_string()],
+    )?;
+    let reparent_err = conn
+        .execute(
             "UPDATE project_milestones SET project_id=?1 WHERE id=?2",
-            params![p2_id.to_string(), &m1],
+            params![p2_id.to_string(), &m3],
         )
-        .is_err()
+        .err()
+        .ok_or("reparenting a milestone must fail")?;
+    assert!(
+        reparent_err
+            .to_string()
+            .contains("milestone_project_immutable"),
+        "expected milestone_project_immutable, got {reparent_err}"
     );
+    conn.execute("DELETE FROM project_milestones WHERE id=?1", params![&m3])?;
     assert!(
         conn.execute(
             "UPDATE items SET milestone_id=?1 WHERE id=?2",
@@ -24736,6 +24748,281 @@ async fn hosted_replay_refuses_rows_without_scope() -> TestResult {
             "{method}"
         );
     }
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_partial_schema_51_refuses_upgrade() -> TestResult {
+    let dir = tempfile::TempDir::new()?;
+    let path = dir.path().join("partial51.sqlite");
+    let store = SqliteStore::open(&path)?;
+    store.close().await?;
+    {
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(
+            "DROP TRIGGER project_milestones_project_update; PRAGMA user_version = 50;",
+        )?;
+    }
+    let err = SqliteStore::open(&path)
+        .err()
+        .ok_or("expected partial schema 51 refusal")?;
+    assert!(
+        matches!(err, StoreError::Unavailable(ref msg) if msg.contains("incomplete schema 51")),
+        "expected Unavailable for partial schema 51, got {err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_milestone_catalog_and_live_projections() -> TestResult {
+    let dir = tempfile::TempDir::new()?;
+    let path = dir.path().join("milestones.sqlite");
+    let store = Arc::new(SqliteStore::open(&path)?);
+    assert!(!store.supports_milestones());
+    board_store::conformance::milestone_catalog_contract(store.clone()).await?;
+
+    // Live ItemCard.milestone projection across all read/emit paths + >2,000-task counts.
+    let agent = named_actor(&store, "ms-proj", 88).await?;
+    let aid = agent.id().ok_or("agent id")?;
+    let ctx = WriteCtx {
+        actor: agent,
+        now: Timestamp(100),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let created = store
+        .create_board(&ctx, board_input("ms-live")?)
+        .await?
+        .value;
+    let board = created.board.id;
+    let active_st = created
+        .task_statuses
+        .iter()
+        .find(|s| s.category == StatusCategory::Active)
+        .ok_or("active status")?
+        .id;
+    let done_st = created
+        .task_statuses
+        .iter()
+        .find(|s| s.category == StatusCategory::Done)
+        .ok_or("done status")?
+        .id;
+    let queued_st = created
+        .task_statuses
+        .iter()
+        .find(|s| s.category == StatusCategory::Queued)
+        .ok_or("queued status")?
+        .id;
+
+    let mut pin = task_input(board, "Project Live")?;
+    pin.kind = ItemKind::Project;
+    let project = match store.create_item(&ctx, pin, None).await?.value.item.id {
+        board_core::ItemId::Project(id) => id,
+        board_core::ItemId::Task(_) => return Err("expected project".into()),
+    };
+    let ms = store
+        .create_project_milestone(&ctx, project, board_core::MilestoneName::parse("Alpha")?)
+        .await?
+        .value;
+    let mut tin = task_input(board, "Mentioned milestone task")?;
+    tin.project = Some(project);
+    tin.description = board_core::Description::parse("Ping @ms-proj for milestone")?;
+    let task_id = store.create_item(&ctx, tin, None).await?.value.item.id;
+    Arc::try_unwrap(store)
+        .map_err(|_| "store arc still held")?
+        .close()
+        .await?;
+
+    {
+        let conn = Connection::open(&path)?;
+        conn.execute(
+            "UPDATE items SET milestone_id=?1 WHERE id=?2",
+            params![ms.id.to_string(), task_id.to_string()],
+        )?;
+    }
+
+    let store = SqliteStore::open(&path)?;
+    let check_name = |card: &board_core::ItemCard, want: &str| -> TestResult {
+        let m = card.milestone.as_deref().ok_or("projected milestone")?;
+        assert_eq!(m.id, ms.id);
+        assert_eq!(m.name.as_str(), want);
+        Ok(())
+    };
+    check_name(&store.get_item(task_id).await?.value.card, "Alpha")?;
+    let listed = store
+        .list_items(
+            board_core::input::ItemQuery {
+                board,
+                kind: ItemKind::Task,
+                status: None,
+                owner: board_core::OwnerFilter::Any,
+                subscriber: None,
+                project: Some(project),
+                label: None,
+                parent: None,
+                blocked: None,
+                pull_request: None,
+                repo: None,
+                active_before: None,
+                owner_state: None,
+                sort: board_core::ItemSort::Rank,
+                fields: Vec::new(),
+            },
+            PageRequest {
+                limit: 10,
+                after: None,
+            },
+        )
+        .await?;
+    let found_list = listed
+        .items
+        .iter()
+        .find(|c| c.id == task_id)
+        .ok_or("list card")?;
+    check_name(found_list, "Alpha")?;
+    let view = store
+        .get_board_view(board, ItemKind::Task, 50, Some(aid))
+        .await?;
+    let found_view = view
+        .columns
+        .iter()
+        .flat_map(|c| &c.items)
+        .find(|c| c.id == task_id)
+        .ok_or("board view card")?;
+    check_name(found_view, "Alpha")?;
+    let queried = store
+        .query_items(
+            board_store::FilterQuery {
+                boards: vec![board],
+                kind: ItemKind::Task,
+                filter: board_core::filter::ResolvedFilter::default(),
+                order: board_core::filter::QueryOrder::Rank,
+                now: Timestamp(100),
+            },
+            PageRequest {
+                limit: 10,
+                after: None,
+            },
+        )
+        .await?;
+    let found_query = queried
+        .items
+        .iter()
+        .find(|c| c.id == task_id)
+        .ok_or("query card")?;
+    check_name(found_query, "Alpha")?;
+    let found = store
+        .find_items(
+            board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+                title: Some(board_core::TitleQuery::parse("Mentioned milestone")?),
+                ..Default::default()
+            }),
+            PageRequest::first(),
+        )
+        .await?;
+    let found_find = found
+        .items
+        .iter()
+        .find(|c| c.id == task_id)
+        .ok_or("find card")?;
+    check_name(found_find, "Alpha")?;
+    let mentions = store.mentions_of(aid, PageRequest::first()).await?;
+    let found_mention = mentions
+        .items
+        .iter()
+        .find(|m| m.item.id == task_id)
+        .ok_or("mention")?;
+    check_name(&found_mention.item, "Alpha")?;
+
+    // Live rename updates card projection immediately; update_item emits projected milestone and never persists it in JSON.
+    store
+        .rename_project_milestone(
+            &ctx,
+            project,
+            ms.id,
+            board_core::MilestoneName::parse("Beta")?,
+        )
+        .await?;
+    check_name(&store.get_item(task_id).await?.value.card, "Beta")?;
+    let updated = store
+        .update_item(
+            &ctx,
+            task_id,
+            board_core::input::ItemPatch {
+                title: Some(board_core::ItemTitle::parse("Mentioned milestone task v2")?),
+                ..Default::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    check_name(&updated.value.item, "Beta")?;
+    store.close().await?;
+
+    // Verify raw JSON never stores "milestone", then seed 2,050 extra tasks for >2,000 exact count check.
+    {
+        let conn = Connection::open(&path)?;
+        let (card_json, data_json): (String, String) = conn.query_row(
+            "SELECT card, data FROM items WHERE id=?1",
+            params![task_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert!(
+            !card_json.contains("\"milestone\""),
+            "card JSON leaked milestone: {card_json}"
+        );
+        assert!(
+            !data_json.contains("\"milestone\""),
+            "data JSON leaked milestone: {data_json}"
+        );
+        let tx = conn.unchecked_transaction()?;
+        for i in 0_i64..2050 {
+            let tid = board_core::TaskId::new().to_string();
+            let (st, mid) = match i {
+                0..=1199 => (done_st.to_string(), Some(ms.id.to_string())),
+                1200..=1699 => (active_st.to_string(), Some(ms.id.to_string())),
+                _ => (queued_st.to_string(), None),
+            };
+            tx.execute(
+                "INSERT INTO items(id,board_id,kind,status_id,number,title,description,priority,rank,project_id,milestone_id,version,comment_count,created_by,created_by_name,created_at,updated_at,status_changed_at,card,data) \
+                 VALUES(?1,?2,'task',?3,?4,'Bulk','',0,'z0',?5,?6,1,0,?7,'ms-proj',1,1,1,'{}','{}')",
+                params![
+                    tid,
+                    board.to_string(),
+                    st,
+                    i + 100,
+                    project.to_string(),
+                    mid,
+                    aid.to_string()
+                ],
+            )?;
+        }
+        tx.commit()?;
+    }
+
+    let store = SqliteStore::open(&path)?;
+    let catalog = store
+        .list_project_milestones(project, Some(aid))
+        .await?
+        .value;
+    assert_eq!(catalog.milestones.len(), 1);
+    assert_eq!(
+        catalog.milestones[0].counts,
+        board_core::MilestoneCounts {
+            scope: 1701,
+            started: 500,
+            completed: 1200,
+        }
+    );
+    assert_eq!(
+        catalog.unassigned,
+        board_core::MilestoneCounts {
+            scope: 350,
+            started: 0,
+            completed: 0,
+        }
+    );
     store.close().await?;
     Ok(())
 }

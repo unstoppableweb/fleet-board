@@ -287,6 +287,46 @@ if the check returns the same store ID.
 After a TLS failure, a second line names the class: the certificate is not
 trusted, not valid for the host, or expired.
 
+### Downgrade from version 14 to version 13
+
+Stop all workspace daemons and migration jobs. Keep a verified version 13
+backup. Replace `__workspace__` with the workspace schema in this script.
+Run the script as the migrator with `psql -X -v ON_ERROR_STOP=1 -f FILE`.
+The script requires PostgreSQL schema 14 and SQLite format 51. It aborts
+if any milestone row or any task milestone assignment exists. Start the
+version 13 binaries after a successful commit.
+
+```sql
+BEGIN;
+SET LOCAL search_path TO pg_catalog, pg_temp;
+SELECT "__workspace__".acquire_workspace_write_lock();
+LOCK TABLE "__workspace__".meta, "__workspace__".items IN SHARE ROW EXCLUSIVE MODE;
+DO $$
+BEGIN
+    IF (SELECT value FROM "__workspace__".meta WHERE key = 'postgres_schema') IS DISTINCT FROM '14'
+       OR (SELECT value FROM "__workspace__".meta WHERE key = 'sqlite_schema') IS DISTINCT FROM '51' THEN
+        RAISE EXCEPTION 'this step needs postgres_schema 14 and sqlite_schema 51';
+    END IF;
+    LOCK TABLE "__workspace__".project_milestones IN SHARE ROW EXCLUSIVE MODE;
+    IF EXISTS (SELECT 1 FROM "__workspace__".project_milestones)
+       OR EXISTS (SELECT 1 FROM "__workspace__".items WHERE milestone_id IS NOT NULL) THEN
+        RAISE EXCEPTION 'project milestone data must be absent';
+    END IF;
+END $$;
+DROP TRIGGER items_milestone_guard_insert ON "__workspace__".items;
+DROP TRIGGER items_milestone_guard_update ON "__workspace__".items;
+DROP TRIGGER project_milestones_project_insert ON "__workspace__".project_milestones;
+DROP TRIGGER project_milestones_project_update ON "__workspace__".project_milestones;
+DROP FUNCTION "__workspace__".guard_milestone();
+DROP INDEX "__workspace__".items_milestone;
+DROP INDEX "__workspace__".items_project_milestone_status;
+ALTER TABLE "__workspace__".items DROP COLUMN milestone_id;
+DROP TABLE "__workspace__".project_milestones;
+UPDATE "__workspace__".meta SET value = '13' WHERE key = 'postgres_schema';
+UPDATE "__workspace__".meta SET value = '50' WHERE key = 'sqlite_schema';
+COMMIT;
+```
+
 ### Downgrade from version 13 to version 12
 
 Stop all workspace daemons and migration jobs. Keep a verified version 12
