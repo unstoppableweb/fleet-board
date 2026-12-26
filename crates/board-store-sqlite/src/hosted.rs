@@ -417,6 +417,17 @@ impl<'a> HostedGate<'a> {
             "create_label" | "update_label" => project(value, |reply: &mut board_core::Label| {
                 self.board(reply.board_id)
             }),
+            "create_project_milestone" | "rename_project_milestone" => {
+                project(value, |r: &mut board_core::ProjectMilestone| {
+                    self.item(&ItemRef::Id(r.project_id.into())).map(drop)
+                })
+            }
+            "reorder_project_milestones" => {
+                project(value, |r: &mut Vec<board_core::ProjectMilestone>| {
+                    r.iter()
+                        .try_for_each(|m| self.item(&ItemRef::Id(m.project_id.into())).map(drop))
+                })
+            }
             "watch_board" => project(value, |reply: &mut board_core::BoardWatch| {
                 self.board(reply.board_id)
             }),
@@ -480,6 +491,7 @@ impl<'a> HostedGate<'a> {
             Some(project) if !self.visible(project.into())? => None,
             project => project,
         };
+        card.milestone = card.project_id.and(live.milestone);
         card.duplicate_of = live.duplicate_of;
         card.dep_count = live.dep_count;
         card.open_deps = live.open_deps;

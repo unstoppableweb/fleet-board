@@ -6102,14 +6102,29 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
             )
             .is_err()
     );
-    assert!(
-        migrator
-            .execute(
-                &format!("UPDATE {schema}.project_milestones SET project_id=$1 WHERE id=$2"),
-                &[&p2, &m1],
-            )
-            .is_err()
+    // Reparent test must not collide with p2's name or position so only immutability fires.
+    let m3 = board_core::MilestoneId::new().to_string();
+    migrator
+        .execute(&insert_ms, &[&m3, &p1, &"Phase 2", &"phase 2", &1_i64])
+        .map_err(safe("insert m3"))?;
+    let reparent_err = migrator
+        .execute(
+            &format!("UPDATE {schema}.project_milestones SET project_id=$1 WHERE id=$2"),
+            &[&p2, &m3],
+        )
+        .expect_err("reparenting a milestone must fail");
+    assert_eq!(
+        reparent_err
+            .as_db_error()
+            .map(postgres::error::DbError::message),
+        Some("milestone_project_immutable")
     );
+    migrator
+        .execute(
+            &format!("DELETE FROM {schema}.project_milestones WHERE id=$1"),
+            &[&m3],
+        )
+        .map_err(safe("delete m3"))?;
     assert!(migrator.execute(&set_ms, &[&m1, &p1]).is_err());
     assert!(migrator.execute(&set_ms, &[&m1, &t2]).is_err());
     assert!(migrator.execute(&set_ms, &[&m2, &t1]).is_err());
@@ -6134,6 +6149,129 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
         open_runtime(&mut workspace.runtime()?, schema, None),
         Err(RuntimeOpenError::SchemaCorrupt)
     );
+    Ok(())
+}
+
+#[test]
+fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    seed_slug_owner(&mut migrator, schema)?;
+    let board: String = migrator
+        .query_one(&format!("SELECT id FROM {schema}.boards LIMIT 1"), &[])
+        .map_err(safe("read board"))?
+        .try_get(0)
+        .map_err(safe("extract board"))?;
+    let agent: String = migrator
+        .query_one(&format!("SELECT id FROM {schema}.agents LIMIT 1"), &[])
+        .map_err(safe("read agent"))?
+        .try_get(0)
+        .map_err(safe("extract agent"))?;
+    let p_status = board_core::StatusId::new().to_string();
+    let t_status = board_core::StatusId::new().to_string();
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.statuses(id,board_id,kind,name,category,position,data)
+                 VALUES ($1,$3,'project','Active','active',0,'{{}}'),
+                        ($2,$3,'task','Todo','queued',0,'{{}}')"
+            ),
+            &[&p_status, &t_status, &board],
+        )
+        .map_err(safe("seed statuses"))?;
+    let p1 = board_core::ProjectId::new().to_string();
+    let t1 = board_core::TaskId::new().to_string();
+    for (id, kind, st, num, proj) in [
+        (&p1, "project", &p_status, 1_i64, None::<&str>),
+        (&t1, "task", &t_status, 2, Some(p1.as_str())),
+    ] {
+        migrator
+            .execute(
+                &format!(
+                    "INSERT INTO {schema}.items(id,board_id,kind,status_id,number,title,description,priority,rank,project_id,version,comment_count,created_by,created_by_name,created_at,updated_at,status_changed_at,card,data,title_fold)
+                     VALUES($1,$2,$3,$4,$5,'T','',0,'a0',$6,1,0,$7,'A',1,1,1,'{{}}','{{}}','t')"
+                ),
+                &[id, &board, &kind, st, &num, &proj, &agent],
+            )
+            .map_err(safe("seed item"))?;
+    }
+    let step = include_str!("../../../../docs/postgres.md")
+        .split_once("### Downgrade from version 14 to version 13")
+        .and_then(|(_, after)| after.split_once("```sql\n"))
+        .and_then(|(_, after)| after.split_once("```"))
+        .ok_or("documented downgrade 14 to 13 SQL")?
+        .0
+        .replace(r#""__workspace__""#, &format!(r#""{schema}""#));
+    let before = meta(&mut migrator, schema)?;
+    assert_eq!(before["postgres_schema"], "14");
+    assert_eq!(before["sqlite_schema"], "51");
+
+    // Refuses when a milestone row exists, and when a task carries a milestone.
+    let m1 = board_core::MilestoneId::new().to_string();
+    let inner = step
+        .trim_start()
+        .strip_prefix("BEGIN;")
+        .ok_or("BEGIN prefix")?;
+    for seed in [
+        format!(
+            "INSERT INTO {schema}.project_milestones(id,project_id,name,name_fold,position) \
+             VALUES('{m1}','{p1}','MVP','mvp',0)"
+        ),
+        format!(
+            "INSERT INTO {schema}.project_milestones(id,project_id,name,name_fold,position) \
+             VALUES('{m1}','{p1}','MVP','mvp',0); \
+             UPDATE {schema}.items SET milestone_id='{m1}' WHERE id='{t1}'"
+        ),
+    ] {
+        migrator
+            .batch_execute(&format!("BEGIN; {seed}"))
+            .map_err(safe("seed milestone data"))?;
+        let err = migrator
+            .batch_execute(inner)
+            .err()
+            .ok_or("downgrade accepted milestone data")?;
+        assert_eq!(
+            err.as_db_error().map(postgres::error::DbError::message),
+            Some("project milestone data must be absent")
+        );
+        migrator
+            .batch_execute("ROLLBACK")
+            .map_err(safe("roll back refused downgrade"))?;
+        assert_eq!(meta(&mut migrator, schema)?, before);
+    }
+
+    // Succeeds when milestone data is absent, lands on (13, 50), refuses rerun at 13, and re-upgrades cleanly.
+    migrator
+        .batch_execute(&step)
+        .map_err(safe("downgrade 14 to 13"))?;
+    let down = meta(&mut migrator, schema)?;
+    assert_eq!(down["postgres_schema"], "13");
+    assert_eq!(down["sqlite_schema"], "50");
+    assert_eq!(down["store_id"], before["store_id"]);
+    let rerun_err = migrator
+        .batch_execute(&step)
+        .err()
+        .ok_or("downgrade accepted version 13")?;
+    assert_eq!(
+        rerun_err
+            .as_db_error()
+            .map(postgres::error::DbError::message),
+        Some("this step needs postgres_schema 14 and sqlite_schema 51")
+    );
+    migrator
+        .batch_execute("ROLLBACK")
+        .map_err(safe("roll back wrong-version downgrade"))?;
+
+    let outcome = migrate(&workspace.migrator_config(), NoTls, schema)?;
+    assert_eq!(outcome.from_version, 13);
+    assert_eq!(outcome.store_id.to_string(), before["store_id"]);
+    workspace.grant_runtime_access()?;
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, schema, None)?.to_string(),
+        before["store_id"]
+    );
+    assert_eq!(meta(&mut migrator, schema)?, before);
     Ok(())
 }
 

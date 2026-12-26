@@ -1081,17 +1081,18 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
             .map_err(error)?;
     }
     if from < PROJECT_MILESTONES_SCHEMA_VERSION {
-        // Skip if already present (older upgrade tests lower user_version by hand).
-        let present: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name='milestone_id')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(error)?;
-        if !present {
+        let sql = "SELECT (SELECT COUNT(*) FROM pragma_table_info('items') WHERE name='milestone_id') \
+            + (SELECT COUNT(*) FROM sqlite_master WHERE (type='table' AND name='project_milestones') \
+            OR (type='index' AND name IN ('project_milestones_order','items_milestone','items_project_milestone_status')) \
+            OR (type='trigger' AND name IN ('items_milestone_guard_insert','items_milestone_guard_update','project_milestones_project_insert','project_milestones_project_update')))";
+        let found: i64 = conn.query_row(sql, [], |r| r.get(0)).map_err(error)?;
+        if found == 0 {
             conn.execute_batch(include_str!("../migrations/0051_project_milestones.sql"))
                 .map_err(error)?;
+        } else if found != 9 {
+            return Err(StoreError::Unavailable(
+                "incomplete schema 51: repair or restore a backup".into(),
+            ));
         }
         conn.pragma_update(None, "user_version", PROJECT_MILESTONES_SCHEMA_VERSION)
             .map_err(error)?;
@@ -1397,9 +1398,11 @@ pub(crate) fn save_item(
     board_core::field::validate_fields(&c.fields).map_err(invalid)?;
     let mut stored_card = c.clone();
     stored_card.status_category = None;
+    stored_card.milestone = None;
     let card_data = encode(&stored_card)?;
     let mut stored_detail = t.clone();
     stored_detail.card.status_category = None;
+    stored_detail.card.milestone = None;
     // Occurrences live in `mentions`; every read fills them from there.
     stored_detail.mentions.clear();
     stored_detail.dependencies.clear();
@@ -1529,6 +1532,7 @@ pub(crate) fn project_status_category(conn: &Connection, card: &mut ItemCard) ->
         .map_err(error)?;
     card.status_category =
         Some(serde_json::from_value(serde_json::Value::String(category)).map_err(json_error)?);
+    crate::milestones::project_milestones(conn, [card])?;
     Ok(())
 }
 
@@ -1537,6 +1541,11 @@ pub(crate) fn project_item_detail(conn: &Connection, detail: &mut ItemDetail) ->
 }
 
 pub(crate) fn cards(conn: &Connection, sql: &str, values: Vec<Value>) -> Result<Vec<ItemCard>> {
+    let mut out = raw_cards(conn, sql, values)?;
+    crate::milestones::project_milestones(conn, &mut out)?;
+    Ok(out)
+}
+fn raw_cards(conn: &Connection, sql: &str, values: Vec<Value>) -> Result<Vec<ItemCard>> {
     let mut statement = conn.prepare(sql).map_err(error)?;
     let rows = statement
         .query_map(rusqlite::params_from_iter(values), |row| {

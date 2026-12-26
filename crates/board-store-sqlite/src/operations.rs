@@ -1,7 +1,7 @@
 use crate::{
     Result, SqliteStore, attachments,
     db::{self, Mutation},
-    queries,
+    milestones, queries,
 };
 use async_trait::async_trait;
 use board_core::{
@@ -24,6 +24,7 @@ use board_core::{
     },
     render_wait_answers, resolve_wait_answers,
 };
+use board_core::{MilestoneCatalog, MilestoneId, MilestoneName, ProjectMilestone};
 use board_store::{
     AgentListQuery, BoardView, BoardWithStatuses, CommentAdded, DeliveryReader, EventFeed,
     EventFilter, ForbiddenReason, HostedActivityRequest, ItemCreated, ItemTransition, ItemUpdated,
@@ -3672,6 +3673,43 @@ impl Store for SqliteStore {
         page: Option<PageRequest>,
     ) -> Result<board_store::FavoritesPage> {
         self.favorite_page(actor, members_only, item, page).await
+    }
+
+    async fn list_project_milestones(
+        &self,
+        p: ProjectId,
+        m: Option<AgentId>,
+    ) -> Result<Snapshot<MilestoneCatalog>> {
+        self.read(move |c, s| milestones::list(c, s, p, m)).await
+    }
+    async fn create_project_milestone(
+        &self,
+        ctx: &WriteCtx,
+        p: ProjectId,
+        name: MilestoneName,
+    ) -> Result<Written<ProjectMilestone>> {
+        self.write(ctx, move |m| milestones::create(m, p, name))
+            .await
+    }
+    async fn rename_project_milestone(
+        &self,
+        ctx: &WriteCtx,
+        p: ProjectId,
+        id: MilestoneId,
+        name: MilestoneName,
+    ) -> Result<Written<ProjectMilestone>> {
+        self.write(ctx, move |m| milestones::rename(m, p, id, name))
+            .await
+    }
+    async fn reorder_project_milestones(
+        &self,
+        ctx: &WriteCtx,
+        p: ProjectId,
+        order: Vec<MilestoneId>,
+        if_order: Option<Vec<MilestoneId>>,
+    ) -> Result<Written<Vec<ProjectMilestone>>> {
+        self.write(ctx, move |m| milestones::reorder(m, p, order, if_order))
+            .await
     }
 
     fn set_admin_grants_only(&self, enabled: bool) {

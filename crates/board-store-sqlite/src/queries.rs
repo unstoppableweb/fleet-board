@@ -3904,6 +3904,7 @@ pub(crate) fn find_items(
         .transpose()?
         .map(PageToken);
     let mut items: Vec<_> = cards.into_iter().map(|(card, _, _)| card).collect();
+    crate::milestones::project_milestones(conn, &mut items)?;
     if let Some(member) = member {
         redact_card_links(conn, &mut items, member)?;
     }
@@ -4153,6 +4154,7 @@ pub(crate) fn mentions_of(
             at: Timestamp(at),
         });
     }
+    crate::milestones::project_milestones(conn, items.iter_mut().map(|row| &mut row.item))?;
     if let Some(member) = member {
         redact_card_links(conn, items.iter_mut().map(|row| &mut row.item), member)?;
     }

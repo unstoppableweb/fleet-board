@@ -89,6 +89,8 @@ pub use item_redaction::{
 };
 mod favorites;
 pub use favorites::{board_delete_favorites_contract, favorites_contract};
+mod milestones;
+pub use milestones::milestone_catalog_contract;
 mod inbox;
 pub use inbox::{
     comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
