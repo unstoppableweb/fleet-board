@@ -1,12 +1,14 @@
 import { createRoot } from "solid-js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setAccessEndView, setHostedRpc } from "../accessEnd";
-import { ApiError, type ApiClient } from "../api/client";
+import { ApiClient, ApiError } from "../api/client";
 import { EventStream, type StreamOptions } from "../api/sse";
-import type { InboxEventEnvelope } from "../api/types";
+import type { InboxEventEnvelope, Rpc } from "../api/types";
 import { moveBoards } from "../moveBoard";
+import { allBoards } from "./BoardPicker";
 import { createInbox } from "./Inbox";
 import { searchItems } from "./itemSearch";
+import { favoritePanel } from "./UnifiedView";
 
 vi.mock("solid-js/web", async (importOriginal) => ({
   ...await importOriginal<typeof import("solid-js/web")>(),
@@ -35,12 +37,26 @@ const flush = async () => {
 };
 
 function mount(rpc: ApiClient["rpc"], accessSignals = true) {
-  const client = { rpc, manifest: { events: accessSignals ? ["board_access_ended"] : [] } } as ApiClient;
-  setHostedRpc(rpc, accessSignals);
-  return createRoot((dispose) => {
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    const { method, params } = JSON.parse(String(init?.body)) as { method: Parameters<Rpc>[0]; params: Parameters<Rpc>[1] };
+    try {
+      const result = await rpc(method, params as never, init?.signal ?? undefined);
+      return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+    } catch (error) {
+      if (error instanceof ApiError) {
+        return new Response(JSON.stringify({ ok: false, error: { code: error.code, message: error.message, retryable: error.retryable } }), { status: error.status });
+      }
+      throw error;
+    }
+  }));
+  const client = new ApiClient("bat_test");
+  client.manifest = { events: accessSignals ? ["board_access_ended"] : [] } as ApiClient["manifest"];
+  setHostedRpc(client.rpc, accessSignals);
+  const inbox = createRoot((dispose) => {
     disposers.push(dispose);
     return createInbox(client, vi.fn());
   });
+  return Object.assign(inbox, { client });
 }
 
 beforeEach(() => {
@@ -82,7 +98,7 @@ it("compares the board list after an overflow re-list and clears a page with a r
   });
   const inbox = mount(rpc as ApiClient["rpc"]);
   await flush();
-  inbox.observeBoard?.(shown.id);
+  inbox.client.shownBoards?.add(shown.id);
   for (const snapshot of [3, 5]) {
     seq = snapshot;
     overflow(seq - 1);
@@ -113,7 +129,7 @@ it("opens hosted views on the first inbox error or after five seconds and compar
     await vi.advanceTimersByTimeAsync(outcome === "delay" ? 1 : 0);
     expect(inbox.ready()).toBe(true);
     expect(inbox.controller.pageFailed).toBe(true);
-    inbox.observeBoard?.(crypto.randomUUID());
+    inbox.client.shownBoards?.add(crypto.randomUUID());
     if (outcome === "error") void inbox.controller.loadMore();
     else await vi.advanceTimersByTimeAsync(1_000);
     answer({ items: [], cursor: cursor(3), next: "next" });
@@ -158,7 +174,7 @@ it.each(["error", "slow", "timeout"])("protects views and recovers after a board
   });
   const inbox = mount(rpc as ApiClient["rpc"]);
   await flush();
-  inbox.observeBoard?.(board.id);
+  inbox.client.shownBoards?.add(board.id);
   seq = 3;
   overflow(2);
   await flush();
@@ -187,7 +203,7 @@ it("keeps the first privacy deadline across overflow digests", async () => {
   });
   const inbox = mount(rpc as ApiClient["rpc"]);
   await flush();
-  inbox.observeBoard?.(crypto.randomUUID());
+  inbox.client.shownBoards?.add(crypto.randomUUID());
   seq = 3;
   overflow(2);
   await flush();
@@ -210,7 +226,7 @@ it("starts the first private stream after a six-second board check", async () =>
     return new Promise((resolve) => setTimeout(() => resolve({ items: [board] }), 6_000));
   });
   const inbox = mount(rpc as ApiClient["rpc"], false);
-  inbox.observeBoard?.(board.id);
+  inbox.client.shownBoards?.add(board.id);
   await flush();
   await vi.advanceTimersByTimeAsync(5_000);
   expect(inbox.ready()).toBe(false);
@@ -231,9 +247,9 @@ it("checks the board of a task selector result during an inbox re-list", async (
     if (method === "get_board") throw missing();
     return { unread: 0 };
   }) as unknown as ApiClient["rpc"];
-  mount(rpc);
+  const inbox = mount(rpc);
   await flush();
-  expect((await searchItems(rpc, "task", { preferBoard: "board", want: 1, maxPages: 1, slugOf: () => "tasks" })).items).toEqual([card]);
+  expect((await searchItems(inbox.client.rpc, "task", { preferBoard: "board", want: 1, maxPages: 1, slugOf: () => "tasks" })).items).toEqual([card]);
   seq = 3;
   overflow(2);
   await flush();
@@ -251,7 +267,7 @@ it("checks a destination from the move selector during an inbox re-list", async 
   }) as unknown as ApiClient["rpc"];
   const inbox = mount(rpc);
   await flush();
-  expect(await moveBoards(rpc, "source", true, inbox.controller.signal)).toEqual([board]);
+  expect(await moveBoards(inbox.client.rpc, "source", true, inbox.controller.signal)).toEqual([board]);
   seq = 3;
   overflow(2);
   await flush();
@@ -277,7 +293,7 @@ it("checks the ID of a board renamed across list pages and starts the stream", a
   });
   const inbox = mount(rpc as ApiClient["rpc"]);
   await flush();
-  inbox.observeBoard?.(board.id);
+  inbox.client.shownBoards?.add(board.id);
   seq = 3;
   overflow(2);
   await flush();
@@ -297,8 +313,141 @@ it("checks boards shown before the first cursor on a hosted daemon without acces
   });
   const inbox = mount(rpc as ApiClient["rpc"], false);
   expect(inbox.ready()).toBe(true);
-  inbox.observeBoard?.(crypto.randomUUID());
+  inbox.client.shownBoards?.add(crypto.randomUUID());
   reply(pageAt(1));
   await flush();
   expect(closePage).toHaveBeenCalledTimes(1);
+});
+
+it("finishes a running board check before one follow-up check after new overflows", async () => {
+  const board = { id: crypto.randomUUID() };
+  let seq = 1;
+  let active = 0;
+  let maxActive = 0;
+  let started = 0;
+  let aborted = 0;
+  let completed = 0;
+  const rpc = vi.fn(async (method, _params, signal) => {
+    if (method === "list_inbox") return pageAt(seq);
+    if (method !== "list_boards") return { unread: 0 };
+    started += 1;
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    return new Promise((resolve, reject) => {
+      const done = () => {
+        active -= 1;
+        aborted += 1;
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", done);
+      setTimeout(() => {
+        signal.removeEventListener("abort", done);
+        active -= 1;
+        completed += 1;
+        resolve({ items: [board] });
+      }, 6_000);
+    });
+  });
+  const inbox = mount(rpc as ApiClient["rpc"]);
+  await flush();
+  inbox.client.shownBoards?.add(board.id);
+  seq = 3;
+  overflow(2);
+  await flush();
+  await vi.advanceTimersByTimeAsync(2_000);
+  seq = 5;
+  overflow(4);
+  await flush();
+  await vi.advanceTimersByTimeAsync(1_000);
+  seq = 7;
+  overflow(6);
+  await flush();
+  expect(aborted).toBe(0);
+  expect(started).toBe(1);
+  expect(maxActive).toBe(1);
+  await vi.advanceTimersByTimeAsync(1_999);
+  expect(inbox.ready()).toBe(true);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(inbox.ready()).toBe(false);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(completed).toBe(1);
+  expect(started).toBe(2);
+  expect(maxActive).toBe(1);
+  expect(inbox.ready()).toBe(false);
+  expect(EventStream).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(6_000);
+  expect(completed).toBe(2);
+  expect(started).toBe(2);
+  expect(aborted).toBe(0);
+  expect(maxActive).toBe(1);
+  expect(inbox.ready()).toBe(true);
+  expect(EventStream).toHaveBeenLastCalledWith(expect.objectContaining({ after: cursor(7) }));
+  expect(closePage).not.toHaveBeenCalled();
+});
+
+it("observes selector boards through wrapped client RPC calls", async () => {
+  const moveBoard = { id: crypto.randomUUID(), slug: "move", name: "Move" };
+  const depBoard = { id: crypto.randomUUID(), slug: "dep", name: "Dep" };
+  const taskCard = { id: "tsk_1", board_id: crypto.randomUUID(), number: 1, title: "Task" };
+  const unshownBoard = { id: crypto.randomUUID(), slug: "unshown", name: "Unshown" };
+  const cancelledBoard = { id: crypto.randomUUID(), slug: "cancelled", name: "Cancelled" };
+  const bypassedBoard = { id: crypto.randomUUID(), slug: "bypassed", name: "Bypassed" };
+  let seq = 1;
+  let phase: "selectors" | "cancelled" | "bypass" | "check1" | "check2" = "selectors";
+  const checkedIds: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    const { method, params } = JSON.parse(String(init?.body)) as { method: string; params: Record<string, unknown> };
+    const ok = (result: unknown) => new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+    if (method === "list_inbox") return ok(pageAt(seq));
+    if (method === "inbox_counts") return ok({ unread: 0 });
+    if (method === "find_items") return ok({ items: [taskCard] });
+    if (method === "list_boards") {
+      if (phase === "cancelled") return ok({ items: [cancelledBoard] });
+      if (phase === "bypass") return ok({ items: [bypassedBoard] });
+      if (phase === "check1") return ok({ items: [unshownBoard] });
+      if (phase === "check2") return ok({ items: [] });
+      return ok({ items: params.member ? [moveBoard] : [depBoard] });
+    }
+    if (method === "get_board") {
+      checkedIds.push(String(params.board));
+      if (phase === "check1" && params.board === taskCard.board_id) {
+        return new Response(JSON.stringify({ ok: false, error: { code: "not_found", message: "Board not found", retryable: false } }), { status: 404 });
+      }
+      return ok({ board: { id: params.board, slug: "kept" } });
+    }
+    return ok({});
+  }));
+  const client = new ApiClient("bat_test");
+  client.manifest = { events: ["board_access_ended"] } as ApiClient["manifest"];
+  setHostedRpc(client.rpc, true);
+  const inbox = createRoot((dispose) => {
+    disposers.push(dispose);
+    return createInbox(client, vi.fn());
+  });
+  await flush();
+  const paneRpc: Rpc = (method, params, signal, meta) => client.rpc(method, params, signal, meta);
+  const favRpc = favoritePanel(client.rpc, "brd_open#1", vi.fn(), vi.fn()).rpc;
+  expect(await moveBoards(paneRpc, "source", true, inbox.controller.signal)).toEqual([moveBoard]);
+  expect(await allBoards({ rpc: favRpc }, inbox.controller.signal)).toEqual([depBoard]);
+  expect((await searchItems(paneRpc, "task", { preferBoard: "board", want: 1, maxPages: 1, slugOf: () => "tasks" })).items).toEqual([taskCard]);
+  phase = "cancelled";
+  const aborted = new AbortController();
+  aborted.abort();
+  await client.rpc("list_boards", {}, aborted.signal);
+  phase = "bypass";
+  await client.compareBoardsPage({});
+  phase = "check1";
+  seq = 3;
+  overflow(2);
+  await flush();
+  expect(checkedIds).toEqual(expect.arrayContaining([moveBoard.id, depBoard.id, taskCard.board_id]));
+  expect(closePage).toHaveBeenCalledTimes(1);
+  checkedIds.length = 0;
+  phase = "check2";
+  seq = 5;
+  overflow(4);
+  await flush();
+  expect(checkedIds).not.toContain(unshownBoard.id);
+  expect(checkedIds).not.toContain(cancelledBoard.id);
+  expect(checkedIds).not.toContain(bypassedBoard.id);
 });

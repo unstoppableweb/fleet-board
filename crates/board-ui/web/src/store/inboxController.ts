@@ -54,6 +54,7 @@ export class InboxController {
   private paging = false;
   private pageError = false;
   private loading = false;
+  private reloadQueued = false;
   private reloadFailures = 0;
   private reloadTimer: unknown = null;
   private accessTimer: unknown = null;
@@ -126,8 +127,13 @@ export class InboxController {
    */
   async load(): Promise<void> {
     if (this.disposed) return;
-    const epoch = ++this.epoch;
     const compare = this.options.compareBoards;
+    if (compare && this.loading) {
+      this.reloadQueued = true; if (this.store.cursor) this.startAccessCheck();
+      this.invalidateAccess(); return this.store.changed();
+    }
+    const epoch = ++this.epoch;
+    this.reloadQueued = false;
     this.loadAbort?.abort();
     const request = compare ? new AbortController() : undefined;
     this.loadAbort = request;
@@ -145,7 +151,7 @@ export class InboxController {
     this.store.changed();
     try {
       const read = (signal?: AbortSignal) => this.call("list_inbox", { unread_only: true, limit: this.pageSize }, signal);
-      const limit = this.store.cursor || this.reloadFailures ? CHECK_LIMIT_MS : READ_LIMIT_MS;
+      const limit = this.store.cursor || this.reloadFailures || this.accessTimer !== null ? CHECK_LIMIT_MS : READ_LIMIT_MS;
       const page = await (request ? this.withDeadline(request, read, limit) : read());
       if (epoch !== this.epoch) return;
       if (request && compare) {
@@ -153,6 +159,9 @@ export class InboxController {
         await this.withDeadline(request, compare, CHECK_LIMIT_MS);
       }
       if (epoch !== this.epoch) return;
+      if (this.reloadQueued) {
+        this.loading = false; this.reloadFailures = 0; return this.load();
+      }
       if (this.accessTimer !== null) this.clearTimer(this.accessTimer);
       this.accessTimer = null;
       this.phase = page.next ? "unread" : "all";
@@ -169,6 +178,7 @@ export class InboxController {
     } catch (error) {
       if (epoch !== this.epoch || this.disposed) return;
       this.loading = false;
+      this.reloadQueued = false;
       if (errorCode(error) === "unauthorized") throw error;
       if (request && !this.store.cursor) {
         this.options.onGateChange?.(true);

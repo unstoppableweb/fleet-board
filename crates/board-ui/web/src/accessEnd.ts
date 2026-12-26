@@ -1,4 +1,4 @@
-import type { BoardId, Rpc } from "./api/types";
+import type { Rpc } from "./api/types";
 
 export const ACCESS_END_NOTICE = "A board is no longer available to you. Reload the page to continue.";
 export const BOARD_ACCESS_ENDED = "board_access_ended";
@@ -12,8 +12,6 @@ export const setHostedRpc = (rpc?: typeof hostedRpc, accessSignals = false) => {
   delayReload = accessSignals;
 };
 export const setAccessEndView = (show: () => void) => { showNotice = show; };
-
-export const shownBoards = new WeakMap<Rpc, Set<BoardId>>();
 
 export function reloadOnAccessEnd(rpc: Rpc): void {
   if (rpc !== hostedRpc) return;

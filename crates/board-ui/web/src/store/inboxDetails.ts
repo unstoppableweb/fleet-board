@@ -1,4 +1,4 @@
-import { isApiError } from "../api/client";
+import { anySignal, isApiError } from "../api/client";
 import { kindOfId, type ItemDetail, type Message, type MessageId, type MessageRef } from "../api/types";
 import { boardHash, itemHash } from "../route";
 import type { InboxController } from "./inboxController";
@@ -43,9 +43,7 @@ function createDetails(controller: InboxController) {
   /** Resolve a message link and its current item title for this open. */
   async function refLink(ref: MessageRef | undefined, signal?: AbortSignal): Promise<RefLink | null> {
     const startEpoch = controller.accessEpoch;
-    const request = signal && typeof AbortSignal.any === "function"
-      ? AbortSignal.any([signal, controller.signal])
-      : signal ?? controller.signal;
+    const request = anySignal(signal, controller.signal);
     const stale = () => request.aborted || controller.isDisposed || startEpoch !== controller.accessEpoch;
     if (stale()) return null;
     const item = ref?.item;

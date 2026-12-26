@@ -14,7 +14,6 @@
 // `dependents` (the tasks waiting on this one, any board).
 //
 import { createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
-import { observeBoards } from "../store/observeBoards";
 import { Button } from "../ui/Button";
 import { onItemAction, type ItemActionRequest } from "./itemActions";
 import type { BoardSummary, DependencyRef, Rpc } from "../api/types";
@@ -78,7 +77,7 @@ export function DependenciesSection(p: {
       try {
         const list = await allBoards(p, request.signal);
         if (request.signal.aborted) return [];
-        return observeBoards(p.rpc, list.filter((b) => b.id !== p.boardId)).sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+        return list.filter((b) => b.id !== p.boardId).sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
       } catch {
         return [];
       }

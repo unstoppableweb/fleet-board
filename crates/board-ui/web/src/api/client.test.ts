@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, forgetToken, isApiError, PROTOCOL, storedToken, stripToken, keepTokenIf } from "./client";
 import * as client from "./client";
+import { titleSearch } from "../search/providers";
+import { WaitingFeed } from "../store/waiting";
 import type { Agent } from "./types";
 
 const human: Agent = {
@@ -357,5 +359,112 @@ describe("token writes under the same-origin lock", () => {
     expect(data.get("board.token") === "fake-tab-b" && storedToken() === "fake-tab-b", "the forget left tab B's token").toBe(true);
     vi.stubGlobal("navigator", undefined);
     vi.stubGlobal("localStorage", undefined);
+  });
+});
+
+describe("ApiClient board observation", () => {
+  it("records display RPC boards in hosted mode and skips cancelled, raw, or inbox/event replies", async () => {
+    const replies: Record<string, unknown> = {
+      list_boards: { items: [{ id: "brd_list" }] },
+      find_items: { items: [{ board_id: "brd_find" }] },
+      query_items: { items: [{ board_id: "brd_flat" }], groups: [{ items: [{ board_id: "brd_group" }] }] },
+      get_board_view: { board: { id: "brd_view" } },
+      get_board: { board: { id: "brd_board" } },
+      get_item: { item: { board_id: "brd_item" } },
+      get_unified_column: { items: [{ board_id: "brd_unified" }] },
+      resolve_items: { items: [{ ref: "ops#1", item: { board_id: "brd_resolved" } }] },
+      list_favorites: { items: ["tsk_fav"] },
+      list_inbox: { items: [{ id: "msg_1", ref: { board: "brd_inbox" } }] },
+      inbox_after: { events: [{ data: { message: { ref: { board: "brd_inbox_after" } } } }] },
+      events_after: { events: [{ board: "brd_events_after" }] },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const { method } = JSON.parse(String(init?.body)) as { method: string };
+      return new Response(JSON.stringify({ ok: true, result: replies[method] ?? {} }), { status: 200 });
+    }));
+    const client = new ApiClient("bat_secret");
+    await client.rpc("list_boards", {});
+    expect(client.shownBoards).toBeNull();
+
+    client.shownBoards = new Set();
+    const wrapped = (method: Parameters<ApiClient["rpc"]>[0], params: Parameters<ApiClient["rpc"]>[1], signal?: AbortSignal) =>
+      client.rpc(method, params as never, signal);
+    await wrapped("list_boards", {});
+    await wrapped("find_items", { title: "x" });
+    await wrapped("query_items", { all_boards: true, kind: "task", filter: "waiting:@me" });
+    await wrapped("get_board_view", { board: "brd_view", kind: "task" });
+    await wrapped("list_favorites", {});
+    await wrapped("list_inbox", {});
+    await wrapped("inbox_after", { after: "dbs.1.a", limit: 10 });
+    await wrapped("events_after", { after: "dbs.1.a", boards: [], limit: 10, budgeted: true });
+    const cancelled = new AbortController();
+    cancelled.abort();
+    replies.list_boards = { items: [{ id: "brd_cancelled" }] };
+    await wrapped("list_boards", {}, cancelled.signal);
+    expect([...client.shownBoards]).toEqual(["brd_list", "brd_find", "brd_flat", "brd_group", "brd_view"]);
+  });
+
+  it.each([
+    ["get_board", { board: "brd_board" }, { board: { id: "brd_board" } }, "brd_board"],
+    ["get_item", { item: "tsk_1" }, { item: { board_id: "brd_item" } }, "brd_item"],
+    ["get_unified_column", { category: "active" }, { items: [{ board_id: "brd_unified" }] }, "brd_unified"],
+    ["resolve_items", { refs: ["ops#1"] }, { items: [{ ref: "ops#1", item: { board_id: "brd_resolved" } }] }, "brd_resolved"],
+  ] as const)("records the board from %s replies in hosted mode", async (method, params, result, expected) => {
+    respond(200, { ok: true, result });
+    const client = new ApiClient("bat_secret");
+    client.shownBoards = new Set();
+    await client.rpc(method, params as never);
+    expect([...client.shownBoards]).toEqual([expected]);
+  });
+
+  it("keeps background reads unobserved and rawRpc private to ApiClient", async () => {
+    const replies: Record<string, unknown> = {
+      list_boards: { items: [{ id: "brd_bg" }] },
+      find_items: { items: [{ id: "tsk_w", board_id: "brd_wait", number: 1, title: "Wait" }] },
+      get_board: { board: { id: "brd_wait", slug: "wait" } },
+      list_agents: { items: [] },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const { method } = JSON.parse(String(init?.body)) as { method: string };
+      return new Response(JSON.stringify({ ok: true, result: replies[method] ?? {} }), { status: 200 });
+    }));
+    const api = new ApiClient("bat_secret");
+    api.shownBoards = new Set();
+    // @ts-expect-error rawRpc is private to ApiClient
+    void api.rawRpc;
+    await api.compareBoardsPage({});
+    await api.waitingFeedRead("find_items", { waiting_on: "agt_me", limit: 10 });
+    await api.waitingFeedRead("get_board", { board: "brd_wait" });
+    const feed = new WaitingFeed(api.rpc, "agt_me", () => {}, api.waitingFeedRead);
+    await feed.load();
+    await Promise.resolve();
+    expect([...api.shownBoards]).toEqual([]);
+    expect(feed.rpc).toBe(api.rpc);
+    await feed.rpc("get_board", { board: "brd_wait" });
+    expect([...api.shownBoards]).toEqual(["brd_wait"]);
+    feed.dispose();
+  });
+
+  it("finds local title search results without AbortSignal.any", async () => {
+    const card = { id: "tsk_1", board_id: "brd_a", number: 4, title: "Alpha task", status_id: "sts_1", status_category: "active" };
+    respond(200, { ok: true, result: { items: [card] } });
+    const api = new ApiClient("bat_local");
+    api.manifest = { features: ["item.title_search"], methods: ["find_items"] } as ApiClient["manifest"];
+    const original = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
+    try {
+      const session = new AbortController();
+      const provider = titleSearch("tasks", api, {
+        kind: "task",
+        slugOf: () => "ops",
+        describe: () => ({ open: () => {} }),
+      }, session.signal);
+      const query = new AbortController();
+      const rows = await provider!.search("Alpha", query.signal);
+      expect(rows.map((row) => row.id)).toEqual(["tsk_1"]);
+      expect(api.shownBoards).toBeNull();
+    } finally {
+      if (original) Object.defineProperty(AbortSignal, "any", original);
+    }
   });
 });

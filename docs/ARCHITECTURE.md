@@ -2853,6 +2853,7 @@ activity and is never reused:
   failed check and removes scoped views after five seconds without a valid
   check. A new overflow keeps the same deadline. The read can continue after
   the views close. A pending re-list or board check gets up to 60 seconds.
+  A new overflow queues one follow-up check after the running check ends.
 
 Each agent reads only its own rows: `GET /api/v1/inbox/events` (SSE,
 authenticated as that agent; subscribe-before-replay exactly like the board
@@ -6868,18 +6869,19 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 166,310 B together
-  (166,210 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 166,667 B together
+  (166,567 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 381,385 B (about 372.4 KB)
+  and the total JS and CSS stays at or below 381,475 B (about 372.5 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The hosted inbox and board check build measures 381,285 B, with 100 B of
-  room in the cap. The hosted inbox recovery build measured 380,460 B.
+  The one-client board check build measures 381,375 B, with 100 B of room
+  in the cap. The hosted inbox and board check build measured 381,285 B.
+  The hosted inbox recovery build measured 380,460 B.
   The board identity build measured 376,698 B and used a cap of
   376,798 B. Before board identity, main measured 371,832 B.
   Earlier caps used 371,867 B with multiple waits and 370,395 B with

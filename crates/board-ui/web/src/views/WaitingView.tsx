@@ -34,7 +34,6 @@ import { parseUnifiedRoute } from "../route";
 import { redactText } from "../safeLinks";
 import type { Identity } from "../session";
 import { listAgents } from "../store/agents";
-import { observeItems } from "../store/observeBoards";
 import { BoardController } from "../store/controller";
 import { askedBy, countText, WAITING_PAGE } from "../store/waiting";
 import { questionCount } from "../store/selectedWait";
@@ -163,7 +162,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     dispatch({ kind: "refresh", after: pages.started, reset: true });
   };
   dispatch({ kind: "feed", cards: feed.items });
-  const pages = new WaitingPages(feed.rpc, (ok, before) => {
+  const pages = new WaitingPages(props.client.rpc, (ok, before) => {
     if (ok) dispatch({ kind: "page", cards: pages.items ?? [], read: pages.gen, before });
     setPagesState(ok ? "ok" : "failed");
     for (const item of pages.items ?? []) feed.readSlug(item.board_id);
@@ -311,7 +310,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   });
   const rows = createMemo((last: TriageRow[]): TriageRow[] => {
     const order = new Map(last.map(({ card }, index) => [card.id, index]));
-    const cards = observeItems(feed.rpc, [...waitingState().rows.values()].map(({ card }) => card));
+    const cards = [...waitingState().rows.values()].map(({ card }) => (props.client.shownBoards?.add(card.board_id), card));
     return rowsOf(cards, null, order);
   }, []);
   const endedOf = (card: ItemCard) => {
@@ -640,7 +639,6 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   /** The board's entry, made (and loaded) the first time one of its items opens here. */
   const entryFor = (id: string): BoardEntry =>
     entries.open(id, () => {
-      props.inbox?.observeBoard?.(id);
       const controller = new BoardController(props.client.rpc, id, {
         kind: "task", self: props.client.agent?.id ?? null, roles,
         onUnavailable: selfJoinAllowed ? undefined : () => {
