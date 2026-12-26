@@ -964,13 +964,24 @@ async fn wait_revoked(mut receiver: watch::Receiver<bool>) {
     }
 }
 
+async fn wait_revoked_or_expired(
+    receiver: watch::Receiver<bool>,
+    expires_at: Option<board_core::Timestamp>,
+) {
+    tokio::select! {
+        () = wait_revoked(receiver) => (),
+        () = mcp::wait_expiry(expires_at) => (),
+    }
+}
+
 fn stream_revocation(
     auth: &Authenticated,
     hosted: bool,
 ) -> impl Future<Output = ()> + Clone + use<> {
     let mut receiver = auth.revoked.clone();
+    let expires_at = auth.agent.expires_at;
     if !hosted {
-        return wait_revoked(receiver).shared();
+        return wait_revoked_or_expired(receiver, expires_at).shared();
     }
     let lock = Arc::clone(&auth.credential);
     let (end, ended) = watch::channel(false);
@@ -996,7 +1007,7 @@ fn stream_revocation(
             () = monitor => (),
         }
     });
-    wait_revoked(ended).shared()
+    wait_revoked_or_expired(ended, expires_at).shared()
 }
 
 fn protocol_error(
@@ -3090,6 +3101,7 @@ async fn events(
                 Arc::clone(state.board.store()),
                 state.egress.clone(),
                 hosted_stream,
+                authentication.agent.expires_at,
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
             .take_until(stream_revoked),
@@ -3294,6 +3306,7 @@ async fn inbox_events(
                 Arc::clone(state.board.store()),
                 state.egress.clone(),
                 hosted_stream,
+                auth.agent.expires_at,
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
             .take_until(stream_revoked)
@@ -3552,6 +3565,7 @@ fn egress(
     store: Arc<dyn board_store::Store>,
     gate: Option<test_support::Hold>,
     hosted: Option<HostedSse>,
+    expires_at: Option<board_core::Timestamp>,
 ) -> impl futures::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
     let hosted = hosted.map(Arc::new);
     futures::stream::unfold(Some(receiver), move |receiver| {
@@ -3571,12 +3585,18 @@ fn egress(
                         Err(()) => return None,
                     }
                 } else {
+                    if mcp::expired(expires_at) {
+                        return None;
+                    }
                     if let Some(before) = chunk.generation
                         && store.redaction_generation().started != before
                         && unredacted_since(store.as_ref(), before, release_deadline(), false)
                             .await
                             .is_none()
                     {
+                        return None;
+                    }
+                    if mcp::expired(expires_at) {
                         return None;
                     }
                     chunk

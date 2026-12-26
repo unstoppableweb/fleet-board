@@ -653,7 +653,7 @@ impl CancelEffect {
 
 /// Ends when a credential that expires at `expires_at` has expired (never
 /// without an expiry).
-async fn wait_expiry(expires_at: Option<board_core::Timestamp>) {
+pub(crate) async fn wait_expiry(expires_at: Option<board_core::Timestamp>) {
     let Some(at) = expires_at else {
         return std::future::pending().await;
     };
