@@ -15,7 +15,7 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { enterModal, isTopModal } from "./modalStack";
-import { navigateAnyway, onDraftsChanged, unsavedPlaces, type Leave } from "../navGuard";
+import { discardDrafts, navigateAnyway, onDraftsChanged, unsavedPlaces, type Leave } from "../navGuard";
 
 export function UnsavedPrompt(props: {
   /** Where the viewer asked to go (the latest refused move while it is open). */
@@ -47,6 +47,7 @@ export function UnsavedPrompt(props: {
   const discard = (): void => {
     const pending = props.leave;
     close(pending, false);
+    discardDrafts();
     go(pending);
   };
   // Nothing left unsaved: the leave goes, once this update has settled (a

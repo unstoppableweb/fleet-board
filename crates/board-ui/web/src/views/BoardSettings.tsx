@@ -7,15 +7,15 @@
 // sees it read-only. Every write carries an idempotency key. Laid out like
 // Linear's team settings: a section nav on the left, one section at a time,
 // the danger zone at the end of General.
-import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX, type Setter } from "solid-js";
 import { reloadOnAccessEnd } from "../accessEnd";
 import { Button } from "../ui/Button";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
 import { errorCode, errorReason, newIdempotencyKey, type ApiClient } from "../api/client";
 import { allowsBoardSelfJoin, boardMembershipGuidance, hasDeleteBoard } from "../features";
-import { ADMIN_REQUIRED, cursorSeq, cursorStoreId, ITEM_ESTIMATE_FEATURE, type Agent, type Board, type BoardRole, type EventEnvelope, type Member } from "../api/types";
+import { ADMIN_REQUIRED, cursorSeq, cursorStoreId, ITEM_ESTIMATE_FEATURE, type Agent, type Board, type BoardRole, type EventEnvelope, type Member, type ParamsOf } from "../api/types";
 import { scaleOf } from "../estimate";
-import { countEdits, navigateAnyway, navigationBlocked, registerDraft } from "../navGuard";
+import { countEdits, navigateAnyway, navigationBlocked, noteEdit, registerDraft, relocate } from "../navGuard";
 import { boardHash, parseRoute, settingsHash } from "../route";
 import type { BoardController } from "../store/controller";
 import { agentLabel, listAgents } from "../store/agents";
@@ -23,10 +23,12 @@ import { MembersList } from "../store/members";
 import { StatusSets } from "../store/statuses";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { projectTokens, type Projection } from "../tokenProjection";
+import type { Appearance } from "../ui/IconColorPicker";
 import { uid } from "../ui/ids";
 import { FOCUSABLE } from "../ui/layers";
 import { InstructionsText } from "./BoardView";
 import { saveInstructions } from "../store/boardWrites";
+import { lazyPanel } from "./lazy";
 import type { TaskRefScope } from "./ItemPanel";
 import { TokenNote } from "./TokenNote";
 import type { View } from "./bridge";
@@ -38,10 +40,17 @@ import { busyState, Confirm, onReadOnly, READ_ONLY, ROLE_UNKNOWN, type SettingsC
 import "./panelStyles";
 import "../styles/board-settings-page.css";
 
+export interface AppearanceEditor {
+  open(opener: HTMLElement): void;
+  preview: Accessor<Appearance>;
+}
+
 export interface BoardSettingsProps {
   refs: TaskRefScope;
   /** The route's settings section, or null outside settings. An unknown section shows General. */
   section: Accessor<string | null>;
+  /** Registers the header shortcut while General is mounted. */
+  setOpenAppearance: Setter<AppearanceEditor | undefined>;
   hidden?: boolean;
   client: ApiClient;
   controller: BoardController;
@@ -164,7 +173,12 @@ const SCALE_NAMES: Record<Scale, string> = {
   tshirt: "T-shirt (XS, S, M, L, XL)",
 };
 
-function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: boolean }): JSX.Element {
+const Picker = lazyPanel(() => import("../ui/IconColorPicker").then((module) => module.default), "icons");
+const sameAppearance = (a: Appearance, b: Appearance) => a.icon === b.icon && a.color === b.color;
+const canSetAppearance = (features: readonly string[] = []) =>
+  features.includes("board.appearance") && features.includes("board.appearance_guard");
+
+function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiClient; estimates: boolean; openAppearance: boolean; setOpenAppearance: BoardSettingsProps["setOpenAppearance"] }): JSX.Element {
   const ctx = props.ctx;
   // A field left untouched follows the board (a rename by someone else shows at once).
   const [name, setName] = createSignal<string | null>(null);
@@ -176,7 +190,58 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
   const [confirming, setConfirming] = createSignal(false);
   const { busy, error, setError, run } = busyState();
   const [saved, setSaved] = createSignal(false);
-  onReadOnly(ctx, () => setConfirming(false));
+  const [draft, setDraft] = createSignal<{ base: Appearance; patch: Appearance }>();
+  const [anchor, setAnchor] = createSignal<HTMLElement>();
+  const [hexError, setHexError] = createSignal(false);
+  let appearanceTrigger: HTMLButtonElement;
+  const offered = canSetAppearance(props.client.manifest?.features);
+  const { store } = ctx;
+  const readyToSave = () => {
+    ctx.view.board();
+    return ctx.editable() && store.membershipConfirmed && !store.outOfSync && !store.reloading;
+  };
+  const mayEdit = () => offered && readyToSave() && store.admin === true;
+  const canOpen = () => !busy() && mayEdit();
+  const closePicker = () => setAnchor(undefined);
+  const discardAppearance = () => setDraft(undefined);
+  onReadOnly(ctx, () => {
+    setConfirming(false);
+    closePicker();
+    discardAppearance();
+  });
+  const openPicker = (opener: HTMLElement) => {
+    if (anchor() || !canOpen()) return false;
+    opener.focus();
+    setAnchor(opener);
+    return true;
+  };
+  const currentAppearance = (): Appearance => {
+    const { icon, color } = props.board();
+    return { icon, color };
+  };
+  const shownAppearance = (): Appearance => {
+    const edit = draft();
+    return edit ? { ...currentAppearance(), ...edit.patch } : props.board();
+  };
+  props.setOpenAppearance({ open: openPicker, preview: shownAppearance });
+  onCleanup(() => {
+    discardAppearance();
+    props.setOpenAppearance(undefined);
+  });
+  createEffect(() => {
+    if (props.openAppearance && openPicker(appearanceTrigger)) relocate(settingsHash(props.board().slug, "general"));
+  });
+  const conflict = () => !busy() && !!draft() && !sameAppearance(draft()!.base, props.board());
+  const pickAppearance = (patch: Appearance) => {
+    if (!canOpen()) return;
+    const edit = draft();
+    const current = currentAppearance();
+    const next = { ...edit?.patch, ...patch };
+    // The picker is portaled outside the settings form's edit listeners.
+    noteEdit();
+    setSaved(false);
+    setDraft(sameAppearance(current, { ...current, ...next }) ? undefined : { base: edit?.base ?? current, patch: next });
+  };
   const held = (): "any" | "owner" => (props.board().move_policy === "owner" ? "owner" : "any");
   const heldScale = (): Scale => scaleOf(props.board().estimate_scale) as Scale;
   // The name and description as the fields show them (`tokenProjection.ts`):
@@ -204,24 +269,46 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
     };
   };
   const newSlug = (): string => slug().trim().toLowerCase();
-  ctx.trackDirty("General", () => Object.keys(changes()).length > 0 || (newSlug() !== "" && newSlug() !== props.board().slug));
-  const send = (action: string, params: { slug?: string; name?: string; description?: string; move_policy?: "any" | "owner"; estimate_scale?: Scale }): Promise<boolean> =>
+  const dirty = () => !!draft() || Object.keys(changes()).length > 0;
+  ctx.trackDirty("General", () => dirty() || (newSlug() !== "" && newSlug() !== props.board().slug),
+    discardAppearance);
+  const send = (action: string, params: Omit<ParamsOf<"update_board">, "board">, appearance?: ReturnType<typeof draft>): Promise<boolean> =>
     run(async () => {
       setSaved(false);
-      const result = await ctx.write(action, "update_board", { board: ctx.board(), ...params }, setError);
-      if (result === undefined) return false;
-      if (ctx.accept(result)) {
-        ctx.store.applyBoard(result.board);
-        ctx.statuses.applySet("task", result.task_statuses, result.cursor);
-        ctx.statuses.applySet("project", result.project_statuses, result.cursor);
+      const sentTimeline = store.timeline;
+      const liveDraft = () => draft() === appearance && sentTimeline === store.timeline && !ctx.lost();
+      let mismatch: string | undefined;
+      const result = await ctx.write(action, "update_board", { board: ctx.board(), ...params }, (message, error) => {
+        if (appearance && errorReason(error) === "board_appearance_mismatch") mismatch = message;
+        else setError(message);
+      }, appearance ? () => liveDraft() && mayEdit() : undefined);
+      if (mismatch && liveDraft()) {
+        const current = await props.client.rpc("get_board", { board: ctx.board() }).catch(() => undefined);
+        if (!liveDraft()) return false;
+        if (current && cursorStoreId(current.cursor) === store.storeId) store.applyBoard(current.board);
+        if (sameAppearance(appearance!.base, props.board())) setError(mismatch);
       }
+      if (result === undefined || result.board.id !== props.board().id || !ctx.accept(result)) return result !== undefined && !appearance;
+      store.applyBoard(result.board);
+      if (appearance && draft() === appearance) discardAppearance();
+      ctx.statuses.applySet("task", result.task_statuses, result.cursor);
+      ctx.statuses.applySet("project", result.project_statuses, result.cursor);
       return true;
     });
-  const save = (): void => {
-    const params = changes();
+  const save = (overwrite = false): void => {
+    if (hexError()) return;
+    const appearance = draft();
+    if (busy() || !readyToSave() || (appearance && (!mayEdit() || (conflict() && !overwrite)))) return;
+    const params: Omit<ParamsOf<"update_board">, "board"> = changes();
+    if (appearance) {
+      for (const field of ["icon", "color"] as const) {
+        if (field in appearance.patch) params[field] = appearance.patch[field] ?? null;
+      }
+      params.if_appearance = currentAppearance();
+    }
     if (Object.keys(params).length === 0) return;
     const sent = { name: name(), description: description(), policy: policy(), scale: scale() };
-    void send("general", params).then((ok) => {
+    void send("general", params, appearance).then((ok) => {
       if (!ok) return;
       // Only the drafts that were sent follow the board again: an edit typed
       // while the save was in flight stays (and Save stays offered for it).
@@ -302,17 +389,53 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
             </select>
           </label>
         </Show>
+        <Show when={anchor() || mayEdit()}>
+          <div class="settings-form">
+            <Button ref={(element) => { appearanceTrigger = element; }} size="sm" aria-haspopup="dialog" aria-expanded={!!anchor()} disabled={!canOpen()}
+              onClick={() => anchor() ? closePicker() : openPicker(appearanceTrigger)}>
+              Icon and color
+            </Button>
+            <Show when={anchor()} keyed>
+              {(opener) => {
+                const events = new AbortController();
+                const { signal } = events;
+                document.addEventListener("focusin", ({ target }) => {
+                  if (target instanceof Element && target !== opener && !target.closest(".appearance-picker,.lazy-error")) closePicker();
+                }, { signal });
+                opener.addEventListener("blur", ({ relatedTarget }) => { if (!relatedTarget) closePicker(); }, { signal });
+                document.addEventListener("keydown", (event) => {
+                  if (event.defaultPrevented || event.key !== "Escape") return;
+                  event.preventDefault();
+                  closePicker();
+                  opener.focus();
+                }, { signal });
+                onCleanup(() => events.abort());
+                return <Picker value={shownAppearance()} anchor={opener}
+                  onInvalid={setHexError}
+                  fallback={props.board().id} busy={!canOpen()} onPick={pickAppearance} onClose={closePicker} />;
+              }}
+            </Show>
+          </div>
+        </Show>
+        <Show when={conflict()}>
+          <p class="settings-form" role="alert">The board icon or color changed.</p>
+        </Show>
         <Show when={ctx.editable()}>
           <div class="settings-form editor-actions">
-            <Show when={saved()}>
-              <span class="muted" role="status" data-testid="general-saved">
-                Saved.
+            <Show when={dirty() || saved()}>
+              <span class="muted" role="status" data-testid={dirty() ? "general-unsaved" : "general-saved"}>
+                {dirty() ? "Not saved" : "Saved."}
               </span>
             </Show>
             <span class="spacer" />
-            <Button variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || Object.keys(changes()).length === 0}>
-              Save
-            </Button>
+            <Show when={!conflict()} fallback={<>
+              <Button size="sm" disabled={busy()} onClick={discardAppearance}>Use current</Button>
+              <Button variant="primary" size="sm" disabled={!canOpen()} onClick={() => save(true)}>Save mine</Button>
+            </>}>
+              <Button variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || hexError() || !readyToSave() || !dirty()}>
+                {busy() ? "Saving…" : "Save"}
+              </Button>
+            </Show>
           </div>
         </Show>
       </form>
@@ -958,8 +1081,8 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
   // tab warns (App's too). Drafts keep counting while the role is only
   // unknown (being read again, a failed read): they wait for Retry. Once
   // access is lost they are dropped by design, so nothing counts.
-  const trackDirty = (section: string, source: Accessor<boolean>): void => {
-    onCleanup(registerDraft(section, () => !lost() && source()));
+  const trackDirty = (section: string, source: Accessor<boolean>, onDiscard?: () => void): void => {
+    onCleanup(registerDraft(section, () => !lost() && source(), "leave", onDiscard));
   };
   const keys = new Map<string, { fingerprint: string; key: string }>();
   /** Each write's answer, with the timeline its request was sent in (`accept`). */
@@ -982,7 +1105,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
       void controller.reset().catch(() => undefined);
       return false;
     },
-    async write(action, method, params, fail) {
+    async write(action, method, params, fail, canSend) {
       // Only a known admin sends (the daemon lets members change labels, for one).
       if (!editable()) {
         fail(lost() ? READ_ONLY : ROLE_UNKNOWN);
@@ -997,6 +1120,11 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
       const mark = store.membershipMark;
       try {
         const sent = store.timeline;
+        if (canSend) {
+          const welcome = await props.client.hello();
+          if (!canSend()) return undefined;
+          if (!canSetAppearance(welcome.manifest?.features)) throw new Error("Board appearance editing is unavailable.");
+        }
         const result = await props.client.rpc(method, params, undefined, { idempotency_key: entry.key });
         issued.set(result, sent);
         // Done: the next change under this action is a new request.
@@ -1013,7 +1141,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
         } else {
           // The rename cap and a former slug gone meanwhile, in words.
           const worded = errorReason(error) === "too_many_aliases" || (method === "release_board_alias" && errorCode(error) === "not_found") ? aliasError(error) : undefined;
-          fail(worded ?? (error instanceof Error ? error.message : "error"));
+          fail(worded ?? (error instanceof Error ? error.message : "error"), error);
         }
         return undefined;
       }
@@ -1186,7 +1314,8 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
             >
               <Switch>
                 <Match when={section() === "general"}>
-                  <General ctx={ctx} board={b} estimates={features.includes(ITEM_ESTIMATE_FEATURE)} />
+                  <General ctx={ctx} board={b} client={props.client} estimates={features.includes(ITEM_ESTIMATE_FEATURE)}
+                    openAppearance={props.section() === "appearance"} setOpenAppearance={props.setOpenAppearance} />
                   <Show when={formerSlugs}>
                     {(list) => <FormerSlugs ctx={ctx} list={list()} tick={aliasTick} changed={() => setAliasTick(0)} reread={readSets} failed={setsFailed} />}
                   </Show>

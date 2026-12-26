@@ -1000,6 +1000,9 @@ pub struct ItemCard {
     /// Project associated with a task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
+    /// Current milestone projected onto a task card (never stored in card JSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<Box<crate::milestone::MilestoneRef>>,
     /// Parent task for a task fan-out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<TaskId>,

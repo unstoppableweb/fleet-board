@@ -34,6 +34,8 @@ export interface PopoverProps {
   label?: string;
   /** Keep Tab inside (a small form; the default for a `dialog`); a menu instead closes on Tab. */
   trapFocus?: boolean;
+  /** The control captured at open, when the dialog may mount later. */
+  opener?: HTMLElement;
   /** A `dialog` panel: where focus goes on close when the control that opened it has left the document (a menu row). */
   returnFocus?: () => HTMLElement | undefined;
   /** False while an action it started runs: an outside press and Esc then do nothing. */
@@ -125,7 +127,7 @@ function Layer(props: PopoverProps): JSX.Element {
   // closing hands it back to the control that opened it (docs/design/overlays.md). A menu or
   // a combobox list keeps its own focus model (MenuList), so only a panel does this.
   if (props.role === "dialog") {
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+    const opener = props.opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : undefined);
     queueMicrotask(() => {
       if (el === undefined || !el.isConnected) return;
       const target = el.querySelector<HTMLElement>(FOCUSABLE) ?? el;

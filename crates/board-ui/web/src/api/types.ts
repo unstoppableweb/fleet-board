@@ -1587,6 +1587,10 @@ export interface Methods {
       move_policy?: Exclude<MovePolicy, "unknown">;
       /** Admins only (`item.estimate`); stored estimates do not change. */
       estimate_scale?: Exclude<EstimateScale, "unknown">;
+      icon?: string | null;
+      color?: string | null;
+      /** The expected appearance, including defaults (`board.appearance_guard`). */
+      if_appearance?: Pick<Board, "icon" | "color">;
     };
     result: BoardInfo & { replayed: boolean };
   };

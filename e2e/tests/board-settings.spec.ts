@@ -2,7 +2,7 @@
 // section group, and the read-only view a non-admin member gets.
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, pickItemAction, readState, rpc, waitForDrag, type E2EState } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, frames, getItem, holdBoardStream, joinBoard, newAgent, openBoard, pickItemAction, readState, rpc, waitForDrag, type E2EState } from "../helpers";
 import type { Credential } from "../rpc";
 
 const TASK_COLUMNS = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
@@ -458,6 +458,8 @@ test("a member who is not an admin sees the settings read-only, and a promotion 
   const settings = page.locator('[data-testid="board-settings"]');
   await expect(settings).toHaveAttribute("data-editable", "false");
   await expect(page.locator('[data-testid="settings-readonly"]')).toHaveText("Only board admins can change settings.");
+  const appearanceLink = page.getByRole("link", { name: "Change board icon and color" });
+  await expect(appearanceLink).toHaveCount(0);
   await expect(page.locator('[data-testid="general-name"]')).toBeDisabled();
   await expect(page.locator('[data-testid="general-save"]')).toHaveCount(0);
   await expect(page.locator('[data-testid="slug-input"]')).toHaveCount(0);
@@ -483,6 +485,12 @@ test("a member who is not an admin sees the settings read-only, and a promotion 
   await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
   await expect(settings).toHaveAttribute("data-editable", "true");
   await expect(page.locator('[data-testid="settings-instructions-edit"]')).toBeVisible();
+  await appearanceLink.press("Enter");
+  await expect(settings).toHaveAttribute("data-section", "general");
+  const picker = page.getByRole("dialog", { name: "Board icon and color" });
+  await expect(picker.getByRole("searchbox")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Icon and color", exact: true })).toBeFocused();
 });
 
 // An unknown role never leaves the page
@@ -534,6 +542,7 @@ test("an unknown role is read-only with Retry, a reset's failed role re-read too
   await expect(page.locator('[data-testid="settings-role-error"]')).toBeVisible();
   await expect(page.locator('[data-testid="membership-error"]')).toHaveCount(0);
   await expect(page.locator('[data-testid="general-name"]')).toBeDisabled();
+  await expect(appearanceTrigger(page)).toHaveCount(0);
   await expect(page.locator('[data-testid="general-save"]')).toHaveCount(0);
   await expect(page.locator('[data-testid="slug-input"]')).toHaveCount(0);
 
@@ -770,4 +779,669 @@ test("manifest gaps: item.title_search without find_items turns title search off
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   expect(findItemCalls).toEqual([]);
+});
+
+const appearanceTrigger = (page: Page) => page.getByRole("button", { name: "Icon and color", exact: true });
+const appearancePicker = (page: Page) => page.getByRole("dialog", { name: "Board icon and color" });
+
+const appearanceTest = test.extend<{ appearanceBoard: string }>({
+  appearanceBoard: async ({}, use) => {
+    const state = readState();
+    const board = await createBoard(state, "picker");
+    try {
+      await use(board);
+    } finally {
+      await rpc(state, "update_board", { board, icon: null, color: null });
+    }
+  },
+});
+
+appearanceTest("appearance: hosted access loss reloads and discards the General draft", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  const viewer = await newAgent(state, "picker-viewer", "human");
+  await joinBoard(state, board, viewer);
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  let writes = 0;
+  await page.route("**/api/v1/rpc", (route) => {
+    if (route.request().postDataJSON()?.method === "update_board") writes += 1;
+    return route.fallback();
+  });
+  await openSettings(page, state, board, "", viewer);
+  const settings = page.getByTestId("board-settings");
+  const trigger = appearanceTrigger(page);
+  const picker = appearancePicker(page);
+  await expect(settings).toHaveAttribute("data-access", "read-only");
+  await expect(trigger).toHaveCount(0);
+
+  await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
+  await trigger.click();
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await expect(page.getByTestId("general-save")).toBeEnabled();
+  await picker.getByRole("button", { name: "Red", exact: true }).click();
+
+  const reload = page.waitForRequest((request) => request.isNavigationRequest() &&
+    request.frame() === page.mainFrame());
+  await rpc(state, "remove_member", { board, agent: viewer.agent.id });
+  await reload;
+  await expect(page.getByRole("alert")).toHaveText("A board is no longer available to you. Reload the page to continue.");
+  await expect(picker).toHaveCount(0);
+  await expect(trigger).toHaveCount(0);
+  expect(await page.evaluate(() => (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type)).toBe("reload");
+  expect(writes).toBe(0);
+});
+
+appearanceTest("appearance: recovery keeps the picker and waits for the role", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  let recover = false;
+  let failRole = true;
+  let releaseSnapshot!: () => void;
+  const snapshot = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+  let releaseRole!: () => void;
+  const role = new Promise<void>((resolve) => { releaseRole = resolve; });
+  let writes = 0;
+  await page.route("**/api/v1/rpc", async (route) => {
+    const method = route.request().postDataJSON()?.method;
+    if (recover && method === "get_board_view") {
+      await snapshot;
+      const response = await route.fetch();
+      const json = await response.json();
+      delete json.result.viewer_role;
+      return route.fulfill({ response, json });
+    }
+    if (recover && method === "list_members") {
+      await role;
+      if (failRole) return route.fulfill({
+        status: 503,
+        json: { ok: false, error: { code: "unavailable", message: "busy", retryable: true } },
+      });
+    }
+    if (method === "update_board") writes++;
+    return route.fallback();
+  });
+  try {
+    await openSettings(page, state, board);
+    const picker = appearancePicker(page);
+    const trigger = appearanceTrigger(page);
+    const save = page.getByTestId("general-save");
+    await trigger.click();
+    await picker.getByRole("button", { name: "Folder", exact: true }).click();
+    await picker.getByRole("searchbox").fill("fold");
+    await picker.getByRole("button", { name: "Custom color" }).click();
+    const hex = picker.getByRole("textbox", { name: "Hex" });
+    await hex.fill("#AbC");
+    await hex.press("Enter");
+    const choice = picker.getByRole("button", { name: "Folder", exact: true });
+    recover = true;
+    const reloading = page.waitForRequest((request) => request.postDataJSON()?.method === "get_board_view");
+    await rpc(state, "create_status", { board, kind: "task", name: "Reloaded", category: "active" });
+    await reloading;
+    await expect(hex).toHaveValue("#AbC");
+    await expect(hex).toBeFocused();
+    await expect(picker.getByRole("searchbox")).toHaveValue("fold");
+    await expect(choice).toBeDisabled();
+    await expect(save).toBeDisabled();
+    const checking = page.waitForRequest((request) => request.postDataJSON()?.method === "list_members");
+    releaseSnapshot();
+    await checking;
+    await expect(choice).toBeDisabled();
+    await expect(save).toBeDisabled();
+    await save.evaluate((el) => (el as HTMLButtonElement).form!.requestSubmit());
+    expect(writes).toBe(0);
+    releaseRole();
+    await expect(page.getByTestId("settings-role-error")).toBeVisible();
+    await expect(choice).toBeDisabled();
+    await expect(hex).toHaveValue("#AbC");
+    failRole = false;
+    await page.getByTestId("settings-role-retry").click();
+    await expect(picker).toHaveCount(0);
+    await expect(save).toBeEnabled();
+    await save.click();
+    await expect(page.getByTestId("general-saved")).toBeVisible();
+    expect((await rpc(state, "get_board", { board })).board).toMatchObject({ icon: "folder", color: "#aabbcc" });
+  } finally {
+    releaseSnapshot();
+    releaseRole();
+  }
+});
+
+appearanceTest("appearance: a role change during the feature check prevents the write", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  const viewer = await newAgent(state, "picker-admin", "human");
+  await joinBoard(state, board, viewer);
+  await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
+  await openSettings(page, state, board, "", viewer);
+  await appearanceTrigger(page).click();
+  await appearancePicker(page).getByRole("button", { name: "Folder", exact: true }).click();
+
+  let writes = 0;
+  await page.route("**/api/v1/rpc", (route) => {
+    if (route.request().postDataJSON()?.method === "update_board") writes += 1;
+    return route.fallback();
+  });
+  let releaseCheck!: () => void;
+  const waiting = new Promise<void>((resolve) => { releaseCheck = resolve; });
+  await page.route("**/api/v1/hello", async (route) => {
+    await waiting;
+    await route.fallback();
+  }, { times: 1 });
+  const check = page.waitForRequest("**/api/v1/hello");
+  await page.getByTestId("general-save").click();
+  await check;
+  await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "member" });
+  await expect(page.getByTestId("board-settings")).toHaveAttribute("data-access", "read-only");
+  const checked = page.waitForResponse("**/api/v1/hello");
+  releaseCheck();
+  await checked;
+  await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
+  await expect(page.getByTestId("general-save")).toBeDisabled();
+  expect(writes).toBe(0);
+});
+
+appearanceTest("appearance: discarding General during the feature check never sends the draft", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  await appearanceTrigger(page).click();
+  await appearancePicker(page).getByRole("button", { name: "Folder", exact: true }).click();
+  await page.getByTestId("general-name").fill("Discard this name");
+
+  let writes = 0;
+  await page.route("**/api/v1/rpc", (route) => {
+    if (route.request().postDataJSON()?.method === "update_board") writes += 1;
+    return route.fallback();
+  });
+  let releaseCheck!: () => void;
+  const waiting = new Promise<void>((resolve) => { releaseCheck = resolve; });
+  await page.route("**/api/v1/hello", async (route) => {
+    await waiting;
+    await route.fallback();
+  }, { times: 1 });
+  const check = page.waitForRequest("**/api/v1/hello");
+  try {
+    await page.getByTestId("general-save").click();
+    await check;
+    await page.locator('[data-testid="settings-nav"][data-section="instructions"]').click();
+    // Let Discard change the address but hold routing so General stays
+    // mounted when the feature check answers.
+    await page.evaluate(() => {
+      window.addEventListener("hashchange", (event) => event.stopImmediatePropagation(), { capture: true, once: true });
+    });
+    await page.getByRole("button", { name: "Discard changes" }).click();
+    await expect(page).toHaveURL(/\/settings\/instructions$/);
+    await expect(page.getByTestId("settings-general")).toBeVisible();
+    const checked = page.waitForResponse("**/api/v1/hello");
+    releaseCheck();
+    await (await checked).finished();
+    await frames(page);
+    expect(writes).toBe(0);
+    const saved = (await rpc(state, "get_board", { board })).board;
+    expect(saved.icon).toBeUndefined();
+    expect(saved.name).not.toBe("Discard this name");
+  } finally {
+    releaseCheck();
+  }
+});
+
+appearanceTest("appearance: a General pick after Discard asks again before a queued Back", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openBoard(page, state, board);
+  await page.getByTestId("board-settings-open").click();
+  const picker = appearancePicker(page);
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await page.evaluate(() => {
+    const go = history.go.bind(history);
+    let held: number | undefined;
+    history.go = (delta) => {
+      held = delta;
+      history.go = go;
+    };
+    Object.assign(window, { finishUndo: () => go(held) });
+  });
+  await page.evaluate(() => history.back());
+  const confirm = page.getByRole("dialog", { name: "Discard unsaved changes?" });
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole("button", { name: "Discard changes" }).click();
+  await expect(confirm).toHaveCount(0);
+  // The header and picker are outside the form's native edit listeners.
+  await page.getByRole("link", { name: "Change board icon and color" }).press("Enter");
+  await picker.getByRole("button", { name: "Gem", exact: true }).click();
+  await page.evaluate(() => (window as unknown as { finishUndo(): void }).finishUndo());
+  await expect(confirm).toBeVisible();
+  await expect(page.getByTestId("unsaved-sections")).toHaveText("You have unsaved changes in General. Leaving discards them.");
+  await expect(picker).toHaveCount(0);
+  await confirm.getByRole("button", { name: "Keep editing" }).click();
+  await page.getByTestId("general-save").click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.icon).toBe("gem");
+});
+
+appearanceTest("appearance: checks the manifest again before writing", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  let hide = false;
+  let writes = 0;
+  await page.route("**/api/v1/hello", async (route) => {
+    if (!hide) return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    const welcome = json.result ?? json;
+    welcome.manifest.features = welcome.manifest.features.filter((feature: string) => feature !== "board.appearance");
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/v1/rpc", (route) => {
+    if (route.request().postDataJSON()?.method === "update_board") writes += 1;
+    return route.fallback();
+  });
+  await openSettings(page, state, board);
+  const trigger = appearanceTrigger(page);
+  await trigger.click();
+  await appearancePicker(page).getByRole("button", { name: "Folder", exact: true }).click();
+  hide = true;
+  await page.getByTestId("general-save").click();
+  await expect(page.getByRole("alert").filter({ hasText: "Board appearance editing is unavailable." })).toBeVisible();
+  expect(writes).toBe(0);
+  hide = false;
+  await page.getByTestId("general-save").click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.icon).toBe("folder");
+  expect(writes).toBe(1);
+});
+
+appearanceTest("appearance: the header and picker choices wait for a save in progress", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  const trigger = appearanceTrigger(page);
+  const picker = appearancePicker(page);
+  const save = page.getByTestId("general-save");
+  const header = page.getByRole("link", { name: "Change board icon and color" });
+  await trigger.click();
+  await picker.getByRole("button", { name: "Folder" }).click();
+
+  let releaseWrite!: () => void;
+  const hold = () => new Promise<void>((resolve) => { releaseWrite = resolve; });
+  let waiting = hold();
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method === "update_board") await waiting;
+    await route.fallback();
+  });
+  const saving = () => page.waitForRequest((request) => request.postDataJSON()?.method === "update_board");
+  try {
+    const firstWrite = saving();
+    await save.click();
+    await firstWrite;
+    await header.click();
+    await expect(picker).toHaveCount(0);
+    releaseWrite();
+    await expect(page.getByTestId("general-saved")).toBeVisible();
+
+    await page.getByTestId("general-name").fill("New name");
+    await trigger.click();
+    await picker.getByRole("button", { name: "Reset" }).click();
+    waiting = hold();
+    const secondWrite = saving();
+    // Submit without an outside pointer press, which would dismiss the picker.
+    await save.evaluate((el) => (el as HTMLButtonElement).form!.requestSubmit());
+    await secondWrite;
+    await expect(picker.getByRole("button", { name: "Folder", exact: true })).toBeDisabled();
+    releaseWrite();
+    await expect(picker.getByRole("button", { name: "Folder", exact: true })).toBeEnabled();
+  } finally {
+    releaseWrite();
+  }
+});
+
+appearanceTest("appearance: a racing write keeps the draft until the admin chooses", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  const picker = appearancePicker(page);
+  const trigger = appearanceTrigger(page);
+  const draft = async (icon: string): Promise<void> => {
+    await trigger.click();
+    await picker.getByRole("button", { name: icon, exact: true }).click();
+  };
+  let overwrite: string | undefined;
+  let reads = 0;
+  await page.route("**/api/v1/rpc", async (route) => {
+    const method = route.request().postDataJSON()?.method;
+    if (method === "get_board") reads += 1;
+    if (method === "update_board" && overwrite) {
+      const icon = overwrite;
+      overwrite = undefined;
+      await rpc(state, "update_board", { board, icon, color: "#13579b" });
+    }
+    await route.fallback();
+  });
+  const save = page.getByTestId("general-save");
+  const conflict = page.getByText("The board icon or color changed.", { exact: true });
+  await draft("Folder");
+  overwrite = "gem";
+  const before = reads;
+  const refused = page.waitForResponse((response) =>
+    response.status() === 409 && response.request().postDataJSON()?.method === "update_board");
+  await save.click();
+  expect((await (await refused).json()).error.details).toEqual({ reason: "board_appearance_mismatch" });
+  await expect.poll(() => reads).toBeGreaterThan(before);
+  await expect(conflict).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.icon).toBe("gem");
+  await page.getByRole("button", { name: "Use current" }).click();
+  await expect(conflict).toHaveCount(0);
+  await expect(save).toBeDisabled();
+
+  await draft("Folder");
+  overwrite = "rocket";
+  await save.click();
+  await expect(conflict).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.icon).toBe("rocket");
+  await page.getByRole("button", { name: "Save mine" }).click();
+  await expect(conflict).toHaveCount(0);
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board).toMatchObject({ icon: "folder", color: "#13579b" });
+});
+
+appearanceTest("appearance: invalid hex does not change the draft and only known icons can be sent", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  await appearanceTrigger(page).click();
+  const picker = appearancePicker(page);
+  await picker.getByRole("searchbox").fill("url(unknown)");
+  await expect(picker.getByText("No matching icons.")).toBeVisible();
+  await picker.getByRole("searchbox").fill("tree pine");
+  await picker.getByRole("button", { name: "Custom color" }).click();
+  const hex = picker.getByRole("textbox", { name: "Hex" });
+  await hex.fill("#11223344");
+  await expect(picker.getByText("Enter a color like #3976cb.")).toBeVisible();
+  await expect(page.getByTestId("general-save")).toBeDisabled();
+  await hex.fill("#AbC");
+  await picker.getByRole("button", { name: "Tree pine", exact: true }).click();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(picker).toHaveCount(0);
+  expect((await rpc(state, "get_board", { board })).board.icon).toBeUndefined();
+  await page.getByTestId("general-save").click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  const current = (await rpc(state, "get_board", { board })).board;
+  expect([current.icon, current.color]).toEqual(["tree-pine", "#aabbcc"]);
+
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Reset", exact: true }).click();
+  await page.getByTestId("general-save").click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  const cleared = (await rpc(state, "get_board", { board })).board;
+  expect([cleared.icon, cleared.color]).toEqual([undefined, undefined]);
+});
+
+appearanceTest("appearance: a save that lands during a same-timeline reload clears the draft instead of conflicting", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  await appearanceTrigger(page).click();
+  const picker = appearancePicker(page);
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+
+  let markCommitted!: () => void;
+  const committed = new Promise<void>((resolve) => { markCommitted = resolve; });
+  let releaseReply!: () => void;
+  const holdReply = new Promise<void>((resolve) => { releaseReply = resolve; });
+  let releaseSnapshot!: () => void;
+  const holdSnapshot = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+  let holdReload = false;
+  await page.route("**/api/v1/rpc", async (route) => {
+    const method = route.request().postDataJSON()?.method;
+    if (method === "update_board") {
+      const response = await route.fetch();
+      markCommitted();
+      await holdReply;
+      return route.fulfill({ response });
+    }
+    if (holdReload && method === "get_board_view") {
+      await holdSnapshot;
+    }
+    return route.fallback();
+  });
+  try {
+    await page.getByTestId("general-save").click();
+    await committed;
+    holdReload = true;
+    const reloading = page.waitForRequest((request) => request.postDataJSON()?.method === "get_board_view");
+    await rpc(state, "create_status", { board, kind: "task", name: "Reload during save", category: "active" });
+    await reloading;
+    const replied = page.waitForResponse((response) => response.request().postDataJSON()?.method === "update_board");
+    releaseReply();
+    await (await replied).finished();
+    releaseSnapshot();
+    await expect(page.getByTestId("general-saved")).toBeVisible();
+    await expect(page.getByTestId("general-unsaved")).toHaveCount(0);
+    await expect(page.getByText("The board icon or color changed.", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Save mine" })).toHaveCount(0);
+    expect((await rpc(state, "get_board", { board })).board.icon).toBe("folder");
+  } finally {
+    releaseReply();
+    releaseSnapshot();
+  }
+});
+
+appearanceTest("appearance: Reset after another actor's icon change keeps the clear draft and restores defaults on Save mine", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  const picker = appearancePicker(page);
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await expect(page.getByTestId("general-unsaved")).toHaveText("Not saved");
+
+  await rpc(state, "update_board", { board, icon: "gem", color: "#13579b" });
+  const conflict = page.getByText("The board icon or color changed.", { exact: true });
+  await expect(conflict).toBeVisible();
+  await picker.getByRole("button", { name: "Reset", exact: true }).click();
+  await expect(conflict).toBeVisible();
+  await expect(page.getByTestId("general-unsaved")).toHaveText("Not saved");
+  const saveMine = page.getByRole("button", { name: "Save mine" });
+  await expect(saveMine).toBeEnabled();
+  await saveMine.click();
+  await expect(conflict).toHaveCount(0);
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  const cleared = (await rpc(state, "get_board", { board })).board;
+  expect([cleared.icon, cleared.color]).toEqual([undefined, undefined]);
+});
+
+appearanceTest("appearance: own save event arriving before the reply shows no conflict", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  await appearanceTrigger(page).click();
+  const picker = appearancePicker(page);
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByTestId("general-name").fill("Renamed with icon");
+
+  let releaseReply!: () => void;
+  const holdReply = new Promise<void>((resolve) => { releaseReply = resolve; });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method === "update_board") {
+      const response = await route.fetch();
+      await holdReply;
+      return route.fulfill({ response });
+    }
+    return route.fallback();
+  });
+  try {
+    await page.getByTestId("general-save").click();
+    await expect(page.locator("h1.board-name")).toHaveText("Renamed with icon");
+    await expect(page.getByText("The board icon or color changed.", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Use current" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Save mine" })).toHaveCount(0);
+    await expect(page.getByTestId("general-save")).toHaveText("Saving…");
+    releaseReply();
+    await expect(page.getByTestId("general-saved")).toBeVisible();
+    await expect(page.getByText("The board icon or color changed.", { exact: true })).toHaveCount(0);
+    expect((await rpc(state, "get_board", { board })).board).toMatchObject({ name: "Renamed with icon", icon: "folder" });
+  } finally {
+    releaseReply();
+  }
+});
+
+appearanceTest("appearance: a concurrent change during save shows the conflict only after the reply", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  await appearanceTrigger(page).click();
+  const picker = appearancePicker(page);
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  let releaseWrite!: () => void;
+  const holdWrite = new Promise<void>((resolve) => { releaseWrite = resolve; });
+  let intercept = true;
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (intercept && route.request().postDataJSON()?.method === "update_board") {
+      intercept = false;
+      markStarted();
+      await holdWrite;
+    }
+    return route.fallback();
+  });
+  try {
+    await page.getByTestId("general-save").click();
+    await started;
+    await rpc(state, "update_board", { board, name: "Changed by other", icon: "gem" });
+    await expect(page.locator("h1.board-name")).toHaveText("Changed by other");
+    await expect(page.getByText("The board icon or color changed.", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Save mine" })).toHaveCount(0);
+    releaseWrite();
+    await expect(page.getByText("The board icon or color changed.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Use current" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save mine" })).toBeVisible();
+    await page.getByRole("button", { name: "Save mine" }).click();
+    await expect(page.getByTestId("general-saved")).toBeVisible();
+    expect((await rpc(state, "get_board", { board })).board.icon).toBe("folder");
+  } finally {
+    releaseWrite();
+  }
+});
+
+appearanceTest("appearance: a refused save still shows an error when the board changes back before reread", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  await appearanceTrigger(page).click();
+  const picker = appearancePicker(page);
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+
+  let bounce = true;
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (bounce && route.request().postDataJSON()?.method === "update_board") {
+      bounce = false;
+      await rpc(state, "update_board", { board, icon: "gem" });
+      const response = await route.fetch();
+      await rpc(state, "update_board", { board, icon: null });
+      return route.fulfill({ response });
+    }
+    return route.fallback();
+  });
+  await page.getByTestId("general-save").click();
+  const error = page.getByTestId("general-error");
+  await expect(error).toBeVisible();
+  await expect(error).not.toHaveText("");
+  await expect(page.getByText("The board icon or color changed.", { exact: true })).toHaveCount(0);
+  await expect(page.getByTestId("general-unsaved")).toHaveText("Not saved");
+  await page.getByTestId("general-save").click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  await expect(error).toHaveCount(0);
+  expect((await rpc(state, "get_board", { board })).board.icon).toBe("folder");
+});
+
+appearanceTest("appearance: hex typing applies only 6-digit values, commits 3-digit on Enter or blur, and disables Save only while the error shows", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  const save = page.getByTestId("general-save");
+  await appearanceTrigger(page).click();
+  const picker = appearancePicker(page);
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await expect(save).toBeEnabled();
+
+  const customToggle = picker.getByRole("button", { name: "Custom color" });
+  await customToggle.click();
+  const hex = picker.getByRole("textbox", { name: "Hex" });
+  await hex.fill("");
+  await hex.pressSequentially("#12345z");
+  await expect(picker.getByText("Enter a color like #3976cb.")).toBeVisible();
+  await expect(save).toBeDisabled();
+
+  await customToggle.click();
+  await expect(picker.getByText("Enter a color like #3976cb.")).toHaveCount(0);
+  await expect(save).toBeEnabled();
+  await customToggle.click();
+  await expect(picker.getByText("Enter a color like #3976cb.")).toBeVisible();
+  await expect(save).toBeDisabled();
+
+  await page.keyboard.press("Escape");
+  await expect(picker).toHaveCount(0);
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  const savedAfterBad = (await rpc(state, "get_board", { board })).board;
+  expect([savedAfterBad.icon, savedAfterBad.color]).toEqual(["folder", undefined]);
+
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Custom color" }).click();
+  await hex.fill("");
+  await hex.pressSequentially("#0f8");
+  await expect(save).toBeDisabled();
+  await hex.press("Enter");
+  await expect(save).toBeEnabled();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await save.click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.color).toBe("#00ff88");
+
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Custom color" }).click();
+  await hex.fill("");
+  await hex.pressSequentially("#123456");
+  await expect(save).toBeEnabled();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await save.click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.color).toBe("#123456");
+
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Custom color" }).click();
+  await hex.fill("");
+  await hex.pressSequentially("#abc");
+  await expect(save).toBeDisabled();
+  await hex.press("Tab");
+  await expect(save).toBeEnabled();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await save.click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.color).toBe("#aabbcc");
+});
+
+appearanceTest("appearance: dragging past the color area edge captures the pointer and clamps to the edge", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  await appearanceTrigger(page).click();
+  const picker = appearancePicker(page);
+  await picker.getByRole("button", { name: "Custom color" }).click();
+  const plane = picker.getByRole("button", { name: "Saturation and brightness" });
+  const hex = picker.getByRole("textbox", { name: "Hex" });
+  const box = (await plane.boundingBox())!;
+
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width + 120, box.y + box.height + 120, { steps: 1 });
+  await expect(hex).toHaveValue("#000000");
+  await page.mouse.move(box.x - 120, box.y - 120, { steps: 1 });
+  await expect(hex).toHaveValue("#ffffff");
+  await page.mouse.up();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(hex).toHaveValue("#ffffff");
+
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByTestId("general-save").click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.color).toBe("#ffffff");
 });

@@ -556,9 +556,9 @@ export class BoardStore {
       this.clearBoardData();
       const storeId = cursorStoreId(snapshot.cursor);
       // Membership seqs are comparable only within one timeline, so a new
-      // one forgets them. The membership and role themselves survive a reset
-      // snapshot of the same store, carried until the read that follows every
-      // snapshot (or an event of the new timeline) confirms or replaces them:
+      // one forgets them. The membership and role themselves survive a
+      // same-store snapshot. They are carried until the snapshot, the next
+      // membership read or a newer membership event confirms them:
       // a transient re-read must not make a known admin's role unknown (the
       // settings page would close its editors). Another store or lost access
       // needs fresh membership proof instead.
@@ -567,13 +567,11 @@ export class BoardStore {
         if (storeId !== this.currentStoreId || reset === "unavailable") {
           this.currentMember = null;
           this.currentRole = null;
-          this.membershipCarried = false;
-        } else {
-          this.membershipCarried = this.currentMember !== null;
         }
         this.memberSeq = -1;
         this.roleSeq = -1;
       }
+      this.membershipCarried = this.currentMember !== null;
       this.currentBoard = snapshot.board;
       this.instructionsTextVersion = snapshot.board.instructions_version;
       this.currentStoreId = storeId;
@@ -685,6 +683,7 @@ export class BoardStore {
     const membershipNewer = seq >= this.memberSeq;
     const roleNewer = role !== undefined && seq >= this.roleSeq;
     if (!membershipNewer && !roleNewer) return;
+    const carried = this.membershipCarried;
     this.membershipCarried = false;
     const nextMember = membershipNewer ? member : this.currentMember;
     let nextRole = this.currentRole;
@@ -699,7 +698,7 @@ export class BoardStore {
     }
     if (membershipNewer) this.memberSeq = seq;
     if (!this.roles || nextMember !== true) nextRole = null;
-    if (this.currentMember === nextMember && this.currentRole === nextRole) return;
+    if (!carried && this.currentMember === nextMember && this.currentRole === nextRole) return;
     this.batch(() => {
       this.currentMember = nextMember;
       this.currentRole = nextRole;
@@ -709,6 +708,8 @@ export class BoardStore {
 
   /** @internal The membership and role knowledge held now, to pass to `markNotMember` or `markNotAdmin` later. */
   get membershipMark(): number { return Math.max(this.memberSeq, this.roleSeq); }
+  /** A carried role keeps editors mounted while its snapshot or membership read confirms it. */
+  get membershipConfirmed(): boolean { return this.currentMember !== null && !this.membershipCarried; }
 
   /**
    * @internal A write sent when membership knowledge was at `mark` was refused

@@ -39,8 +39,10 @@ export interface SettingsCtx {
    * retry of the same change replays the first answer, a different change
    * gets a new key. A refusal calls `fail` with the daemon's message (or
    * handles the session, membership and admin cases) and resolves undefined.
+   * Appearance writes pass `canSend` to confirm their draft and permissions
+   * again after checking the current daemon's manifest.
    */
-  write<M extends MethodName>(action: string, method: M, params: ParamsOf<M>, fail: (message: string) => void): Promise<ResultOf<M> | undefined>;
+  write<M extends MethodName>(action: string, method: M, params: ParamsOf<M>, fail: (message: string, error?: unknown) => void, canSend?: Accessor<boolean>): Promise<ResultOf<M> | undefined>;
   /**
    * Whether a `write`'s answer may be applied: its request was sent in the
    * timeline held now (not before a reset), and it is from the board's store
@@ -55,7 +57,7 @@ export interface SettingsCtx {
    * lifetime: while any is dirty (and access is not lost), leaving the page
    * or the section asks first, and closing the tab warns.
    */
-  trackDirty(section: string, dirty: Accessor<boolean>): void;
+  trackDirty(section: string, dirty: Accessor<boolean>, onDiscard?: () => void): void;
 }
 
 /** A section's busy flag and error line, and `run`, which sets busy around a write (clearing the error first). */

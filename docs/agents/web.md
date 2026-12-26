@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 166,977 B**: what a typical task open loads (the first load,
+- **Task content ≤ 167,025 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 166,977 B
-  content cap (166,877 B measured, plus 100 B of room).
+  Count all other files against the 167,025 B
+  content cap (166,925 B measured with the header link, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -196,25 +196,26 @@ Two growth guards follow:
   `index.html` doesn't reference, so no one surface grows too big.
   `ItemPanel.js` has a temporary 41,984 B limit. The planned split brings it back to 40,960 B.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 384,375 B** (about 375.4 KB) covers all JS and CSS in
+- **Total at most 386,580 B** (about 377.5 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The measured total is 384,275 B, with 100 B of room in the cap.
-  The one-client board check build measured 381,375 B. The hosted
-  inbox and board check build measured 381,285 B.
-  Earlier right-column builds measured 384,114 B and 383,524 B.
-  The first-load trim build measured 380,609 B (+149 B split overhead over
-  its 380,460 B baseline). An earlier right-column build measured
-  382,840 B. The hosted inbox recovery and access-end signal builds
-  measured 380,460 B and 380,082 B. Each used a cap 100 B above its
-  measured size. The board identity build measured 376,698 B and used a
-  cap of 376,798 B. Before board identity, main measured 371,832 B.
-  Earlier caps used 371,867 B with multiple waits and 370,395 B with
-  deferred drag and the move-message dialog, with 100 B of room in each.
+  The sidebar build before board appearance measured 384,275 B total and
+  166,877 B for task content.
+  The cap uses the measured total with the board picker (386,480 B), plus
+  100 B of room, over main's one-client board check build (381,375 B,
+  with 166,567 B task content), main's hosted inbox and board check build
+  (381,285 B, with 166,210 B task content), main's first-load trim build
+  (380,609 B, +149 B split overhead), and hosted inbox recovery (380,460 B
+  and 167,053 B task content). The earlier access-end signal build
+  measured 380,082 B total and 166,775 B for task content. The shared right
+  column measured 379,945 B. The board identity build measured 376,698 B and
+  used a cap of 376,798 B. Before board identity, main measured 371,832 B.
+  Earlier caps used 371,867 B with multiple waits and 370,395 B with deferred
+  drag and the move-message dialog, with 100 B of room in each.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
@@ -2551,9 +2552,25 @@ left and one section at a time, each with its own address.
   next open of the link, and a retryable one retries on its own up to three
   times (after 1, 2 and 4 s) while the link stays open. `c` does not open the create
   form there.
+- **Icon and color.** General offers the picker to confirmed admins when
+  the daemon announces `board.appearance` and `board.appearance_guard`.
+  The board icon in the header opens the picker in place from General, or
+  links to General from another view. The picker and its CSS load when it
+  opens. A valid pick updates the General draft and previews the icon in the
+  header. Escape and outside presses close the picker and keep the draft.
+  General's Save and leave check handle saving and discarding. Save checks
+  the daemon's manifest before sending the changed fields with `if_appearance` through
+  `update_board`. If an older daemon takes over between the check and write,
+  it ignores the guard and the last authorized write wins, as on main. A failed
+  save keeps the draft. A conflict offers Use current and Save mine. Save mine
+  uses the current appearance as its next precondition. The hosted access-end
+  reload clears the draft. A same-store reload keeps the picker input and
+  pauses writes while the board and role are being confirmed. The picker
+  follows Linear's grouped choices and
+  keeps the existing General Save action.
 - **Unsaved changes.** Each section registers what it holds unsaved
   (`trackDirty`, which puts it in the tab's draft registry under the
-  section's name; see "Unsaved drafts"): General's drafts (name, description, move policy, a typed
+  section's name; see "Unsaved drafts"): General's drafts (name, description, move policy, icon and color, a typed
   new slug), the open instructions editor with a draft changed from the
   text it opened with (an agent's append meanwhile shows the "newer
   instructions" notice but leaves an untouched editor clean), and an open

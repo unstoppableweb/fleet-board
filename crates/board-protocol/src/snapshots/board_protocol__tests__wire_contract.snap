@@ -106,6 +106,14 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "message": "2 active waits match; specify a wait ID",
       "retryable": false
     },
+    "board_appearance_mismatch": {
+      "code": "conflict",
+      "details": {
+        "reason": "board_appearance_mismatch"
+      },
+      "message": "the board icon or color changed",
+      "retryable": false
+    },
     "comment_deleted": {
       "code": "conflict",
       "details": {
@@ -4267,6 +4275,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "description": "Updated description",
         "estimate_scale": "fibonacci",
         "icon": "tree-pine",
+        "if_appearance": {},
         "if_instructions_version": 3,
         "instructions": "New process.",
         "move_policy": "owner",
@@ -8535,6 +8544,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "conflict_reasons": [
         "version_mismatch",
         "instructions_version_mismatch",
+        "board_appearance_mismatch",
         "status_mismatch",
         "already_owned",
         "owner_mismatch",
@@ -8668,6 +8678,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "item.move_board",
         "board.instructions_edit",
         "board.appearance",
+        "board.appearance_guard",
         "board.unified_column",
         "item.title_search",
         "wait.questions",

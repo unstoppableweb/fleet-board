@@ -1,0 +1,102 @@
+.appearance-picker.ui-popover {
+  display: flex;
+  flex-direction: column;
+  width: 360px;
+  max-height: min(552px, calc(100dvh - 16px));
+  overflow: hidden;
+}
+
+.appearance-scroll {
+  overflow: auto;
+  padding: var(--space-tight);
+}
+
+.appearance-choices,
+.appearance-custom {
+  display: grid;
+  gap: var(--space-tight);
+}
+
+.appearance-choices {
+  grid-template-columns: repeat(9, minmax(0, 1fr));
+  margin: var(--space-tight) 0;
+}
+
+.appearance-choices > button {
+  width: 100%;
+}
+
+.appearance-choices:not(.appearance-colors) > [aria-pressed="true"] {
+  background: var(--overlay-selected);
+}
+
+.appearance-colors {
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+}
+
+.appearance-colors > .ui-button[data-variant] {
+  --swatch-color: var(--bg-muted);
+
+  background-image: radial-gradient(circle, var(--swatch-color) 9px,
+    var(--swatch-edge, transparent) 9px 10px, transparent 10px 11px,
+    var(--swatch-ring, transparent) 11px 12px, transparent 12px);
+}
+
+.appearance-colors > [aria-pressed="true"] {
+  --swatch-ring: var(--swatch-color);
+}
+
+.appearance-colors > :nth-child(4) {
+  --swatch-edge: light-dark(var(--line-swatch), transparent);
+}
+
+.appearance-colors > :is(:nth-child(7), :nth-child(8)) {
+  --swatch-edge: light-dark(transparent, var(--line-swatch));
+}
+
+:is(.appearance-colors, .appearance-custom) + .muted {
+  margin-top: var(--space-inline);
+}
+
+.appearance-custom > label {
+  display: grid;
+  grid-template-columns: 3ch minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-inline);
+  font-size: var(--text-2xs);
+}
+
+.appearance-plane {
+  --picker-plane: var(--bg-muted);
+
+  height: 92px;
+  border: 0;
+  border-radius: var(--radius-row);
+  background: var(--picker-plane);
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.appearance-plane:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}
+
+@media (width < 540px) {
+  .appearance-picker.ui-popover {
+    width: calc(100vw - 16px);
+    max-width: none;
+  }
+
+  .appearance-choices {
+    grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+  }
+
+  .appearance-picker :is(.ui-button, .editor, input) {
+    min-height: 44px;
+  }
+}
+
+.appearance-picker .entity-icon {
+  --entity-floor: .24;
+}
