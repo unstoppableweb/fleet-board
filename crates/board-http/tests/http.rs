@@ -893,6 +893,309 @@ async fn activity_and_history_rpc_work_over_uds_and_loopback_tcp() -> TestResult
     );
     assert!(!history.to_string().contains(token_like));
 
+    // Daemon session write guard (Rule 6): older CLIs and direct HTTP callers
+    // reporting `Board-Session` are refused for human writes, `answer_wait`, and
+    // unflagged or non-agent-admin `LocalAdmin` writes; no reported session keeps
+    // normal behavior.
+    let h = &harness;
+    let send_rpc = |auth: Option<&str>, session: Option<&str>, admin: bool, payload: Value| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/rpc")
+            .header("Host", "localhost")
+            .header("Content-Type", "application/json");
+        if let Some(auth) = auth {
+            req = req.header("Authorization", auth);
+        }
+        if let Some(session) = session {
+            req = req.header("Board-Session", session);
+        }
+        if admin {
+            req = req.header("Board-Admin", "1");
+        }
+        async move {
+            let response = h
+                .uds_without_auth(req.body(Full::new(Bytes::from(serde_json::to_vec(&payload)?)))?)
+                .await?;
+            let status = response.status();
+            let value: Value =
+                serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            Ok::<_, Box<dyn Error + Send + Sync>>((status, value))
+        }
+    };
+    let (status, human_reg) = send_rpc(
+        None,
+        None,
+        false,
+        json!({"method":"register_agent","params":{"name":"http-human","kind":"human"}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "register http-human failed");
+    let human_id = human_reg["result"]["agent"]["id"]
+        .as_str()
+        .ok_or("missing human id")?
+        .to_owned();
+    let human_auth = format!(
+        "Bearer {}",
+        human_reg["result"]["token"]
+            .as_str()
+            .ok_or("missing human token")?
+    );
+    // Without `Board-Session`, human joins and comments normally.
+    let (status, _) = send_rpc(
+        Some(&human_auth),
+        None,
+        false,
+        json!({"method":"join_board","params":{"board":"history-http"}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, human_cmt) = send_rpc(
+        Some(&human_auth),
+        None,
+        false,
+        json!({"method":"add_comment","params":{"item":task_id,"body":"human ok"}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let human_cmt_id = human_cmt["result"]["comment"]["id"].clone();
+    let (status, board_info) = harness
+        .rpc(json!({"method":"get_board","params":{"board":"history-http"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let board_id = board_info["result"]["board"]["id"]
+        .as_str()
+        .ok_or("missing board id")?
+        .to_owned();
+
+    // With `Board-Session`: human writes (RPC, attachment upload, wiki write) are
+    // refused, while human reads still pass.
+    let (status, err) = send_rpc(
+        Some(&human_auth),
+        Some("ses_old_cli"),
+        false,
+        json!({"method":"add_comment","params":{"item":task_id,"body":"blocked"}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["details"]["reason"], "session_write_refused");
+    let (status, err) = send_rpc(
+        Some(&human_auth),
+        Some("ses_old_cli"),
+        false,
+        json!({"method":"edit_comment","params":{"comment":human_cmt_id,"body":"blocked"}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["details"]["reason"], "session_write_refused");
+    let upload_resp = harness
+        .uds(
+            Request::builder()
+                .method("PUT")
+                .uri(board_protocol::PATH_ATTACHMENTS)
+                .header("Host", "localhost")
+                .header("Authorization", &human_auth)
+                .header("Board-Session", "ses_old_cli")
+                .header(
+                    board_protocol::HEADER_X_BOARD_ITEM,
+                    task_id.as_str().ok_or("task_id")?,
+                )
+                .header(
+                    board_protocol::HEADER_X_BOARD_ATTACHMENT_NAME,
+                    "blocked.txt",
+                )
+                .header("Content-Type", "text/plain")
+                .body(Full::new(Bytes::from_static(b"no")))?,
+        )
+        .await?;
+    assert_eq!(upload_resp.status(), StatusCode::FORBIDDEN);
+    let wiki_resp = harness
+        .uds(
+            Request::builder()
+                .method("POST")
+                .uri(board_protocol::wiki::PATH_WIKI_WRITE)
+                .header("Host", "localhost")
+                .header("Authorization", &human_auth)
+                .header("Board-Session", "ses_old_cli")
+                .header("Content-Type", "text/markdown")
+                .header(board_protocol::wiki::HEADER_BOARD, &board_id)
+                .header(board_protocol::wiki::HEADER_OPERATION, "create")
+                .header(board_protocol::wiki::HEADER_PATH, "blocked.md")
+                .body(Full::new(Bytes::from_static(b"# no\n")))?,
+        )
+        .await?;
+    assert_eq!(wiki_resp.status(), StatusCode::FORBIDDEN);
+    let (status, _) = send_rpc(
+        Some(&human_auth),
+        Some("ses_old_cli"),
+        false,
+        json!({"method":"get_item","params":{"item":task_id}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // With `Board-Session`: `answer_wait` is refused even with `Board-Admin: 1`
+    // (as an agent, as a human, or as LocalAdmin).
+    for (auth, expected_status) in [
+        (Some(harness.bearer.as_str()), StatusCode::FORBIDDEN),
+        (Some(human_auth.as_str()), StatusCode::FORBIDDEN),
+        (None, StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, err) = send_rpc(
+            auth,
+            Some("ses_old_cli"),
+            true,
+            json!({"method":"answer_wait","params":{"item":task_id,"wait":"wqt_00000000000000000000000000","answers":[{"question_id":"q1","selected":[0]}]}}),
+        )
+        .await?;
+        assert_eq!(status, expected_status);
+        if expected_status == StatusCode::FORBIDDEN {
+            assert_eq!(err["error"]["details"]["reason"], "session_write_refused");
+        }
+    }
+    // With `Board-Session`: `backup` stays allowed for LocalAdmin with no flag
+    // (this harness has no blob store, so reaching `501 unsupported` proves the
+    // session guard did not refuse it with `403`).
+    let backup_dir = harness.temp.path().join("session-backup");
+    let (status, backup_err) = send_rpc(
+        None,
+        Some("ses_old_cli"),
+        false,
+        json!({"method":"backup","params":{"dir":backup_dir.to_string_lossy()}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(backup_err["error"]["code"], "unsupported");
+
+    // With `Board-Session`: unflagged `LocalAdmin` is refused (naming `--admin`
+    // for the four agent-admin commands only, never for others), `Board-Admin: 1`
+    // allows `register_agent`, and `on_behalf_of` human and `edit_comment` stay refused.
+    let (status, err) = send_rpc(
+        None,
+        Some("ses_old_cli"),
+        false,
+        json!({"method":"register_agent","params":{"name":"blocked-admin"}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["details"]["reason"], "session_write_refused");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("--admin") && m.contains("update the `board` CLI"))
+    );
+    let (status, err) = send_rpc(
+        None,
+        Some("ses_old_cli"),
+        false,
+        json!({"method":"set_settings","params":{"settings":{"inbox":{"notify_self":true}}}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["details"]["reason"], "session_write_refused");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.contains("--admin"))
+    );
+    let (status, _) = send_rpc(
+        None,
+        Some("ses_old_cli"),
+        true,
+        json!({"method":"register_agent","params":{"name":"allowed-admin"}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, err) = send_rpc(
+        None,
+        Some("ses_old_cli"),
+        true,
+        json!({"method":"register_agent","params":{"name":"blocked-obo"},"meta":{"on_behalf_of":human_id}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["details"]["reason"], "session_write_refused");
+    let (status, err) = send_rpc(
+        None,
+        Some("ses_old_cli"),
+        true,
+        json!({"method":"edit_comment","params":{"comment":human_cmt_id,"body":"blocked"}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["details"]["reason"], "session_write_refused");
+
+    // Owner's web app (loopback TCP with Host, Origin, `Board-Client: web`, human
+    // Bearer token, and no `Board-Session`) continues to write, edit own comments,
+    // and answer structured waits normally.
+    let (status, wait_set) = harness
+        .rpc(json!({
+            "method":"set_waiting",
+            "params":{
+                "item":task_id,
+                "agent":"http-human",
+                "question":"Approve?",
+                "questions":[{
+                    "id":"q1",
+                    "header":"Confirm",
+                    "question":"Approve?",
+                    "options":[
+                        {"label":"Yes","description":"Approve"},
+                        {"label":"No","description":"Decline"}
+                    ]
+                }]
+            }
+        }))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let web_wait_id = wait_set["result"]["item"]["wait_id"].clone();
+    let web_rpc = |payload: Value| {
+        let host = h.address.to_string();
+        let origin = format!("http://{host}");
+        let auth = human_auth.clone();
+        async move {
+            let response = send(
+                TcpStream::connect(h.address).await?,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rpc")
+                    .header("Host", &host)
+                    .header("Origin", &origin)
+                    .header("Authorization", &auth)
+                    .header("Board-Client", "web")
+                    .header("Content-Type", "application/json")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&payload)?)))?,
+            )
+            .await?;
+            let status = response.status();
+            let value: Value =
+                serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            Ok::<_, Box<dyn Error + Send + Sync>>((status, value))
+        }
+    };
+    let (status, _) = web_rpc(json!({
+        "method":"add_comment",
+        "params":{"item":task_id,"body":"from web app"}
+    }))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = web_rpc(json!({
+        "method":"edit_comment",
+        "params":{"comment":human_cmt_id,"body":"edited from web app"}
+    }))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = web_rpc(json!({
+        "method":"answer_wait",
+        "params":{
+            "item":task_id,
+            "wait":web_wait_id,
+            "answers":[{"question_id":"q1","selected":[0]}]
+        }
+    }))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
     harness.finish().await
 }
 
@@ -16299,6 +16602,187 @@ async fn mcp_requires_an_agent_token_on_both_listeners() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_http_session_guard_refuses_human_and_wait_answer_writes() -> TestResult {
+    let h = Harness::start_with_mcp().await?;
+    let (status, human_reg) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"mcp-http-human","kind":"human"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let human_token = human_reg["result"]["token"]
+        .as_str()
+        .ok_or("missing human token")?
+        .to_owned();
+    let worker_token = h.register("mcp-http-worker").await?;
+
+    let (status, _) = h
+        .rpc_as(
+            false,
+            Some(&human_token),
+            json!({"method":"create_board","params":{"slug":"mcpsess","name":"MCP Session"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, task) = h
+        .rpc_as(
+            false,
+            Some(&human_token),
+            json!({"method":"create_item","params":{"board":"mcpsess","kind":"task","title":"guarded"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let task_id = task["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing task id")?
+        .to_owned();
+    let (status, _) = h
+        .rpc_as(
+            false,
+            Some(&worker_token),
+            json!({"method":"join_board","params":{"board":"mcpsess"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let session_hdr = &[("Board-Session", "ses_mcp_http")];
+    // Human read with `Board-Session` succeeds.
+    let whoami = h
+        .mcp_send(McpRequest {
+            tcp: true,
+            token: Some(&human_token),
+            message: Some(&mcp_call(1, "board_whoami", &json!({}))),
+            extra: session_hdr,
+            ..McpRequest::default()
+        })
+        .await?;
+    assert_eq!(whoami.status, StatusCode::OK);
+    assert_ne!(whoami.body["result"]["isError"], true, "{:?}", whoami.body);
+
+    // Human write with `Board-Session` is refused with `session_write_refused`.
+    let human_write = h
+        .mcp_send(McpRequest {
+            tcp: true,
+            token: Some(&human_token),
+            message: Some(&mcp_call(
+                2,
+                "board_comment_add",
+                &json!({"item": task_id, "body": "blocked human comment"}),
+            )),
+            extra: session_hdr,
+            ..McpRequest::default()
+        })
+        .await?;
+    assert_eq!(human_write.status, StatusCode::OK);
+    assert_eq!(human_write.body["result"]["isError"], true);
+    assert_eq!(
+        human_write.body["result"]["structuredContent"]["error"]["details"]["reason"],
+        "session_write_refused"
+    );
+
+    // Non-human write succeeds with `Board-Session`, while `board_item_answer_wait` is refused.
+    let set_wait = h
+        .mcp_send(McpRequest {
+            tcp: true,
+            token: Some(&worker_token),
+            message: Some(&mcp_call(
+                3,
+                "board_item_set_waiting",
+                &json!({
+                    "item": task_id,
+                    "agent": "mcp-http-human",
+                    "question": "Approve?",
+                    "questions": [{
+                        "id": "q1",
+                        "header": "Check",
+                        "question": "Approve?",
+                        "options": [
+                            {"label": "Yes", "description": "Approve"},
+                            {"label": "No", "description": "Decline"}
+                        ]
+                    }]
+                }),
+            )),
+            extra: session_hdr,
+            ..McpRequest::default()
+        })
+        .await?;
+    assert_eq!(set_wait.status, StatusCode::OK);
+    assert_ne!(
+        set_wait.body["result"]["isError"], true,
+        "{:?}",
+        set_wait.body
+    );
+    let wait_id = set_wait.body["result"]["structuredContent"]["item"]["wait_id"]
+        .as_str()
+        .ok_or("missing wait id")?
+        .to_owned();
+
+    let answer_wait = h
+        .mcp_send(McpRequest {
+            tcp: true,
+            token: Some(&worker_token),
+            message: Some(&mcp_call(
+                4,
+                "board_item_answer_wait",
+                &json!({
+                    "item": task_id,
+                    "wait": wait_id,
+                    "answers": [{"question_id": "q1", "selected": [0]}]
+                }),
+            )),
+            extra: session_hdr,
+            ..McpRequest::default()
+        })
+        .await?;
+    assert_eq!(answer_wait.status, StatusCode::OK);
+    assert_eq!(answer_wait.body["result"]["isError"], true);
+    assert_eq!(
+        answer_wait.body["result"]["structuredContent"]["error"]["details"]["reason"],
+        "session_write_refused"
+    );
+
+    // Without `Board-Session`, human write over `POST /mcp` succeeds.
+    let allowed = h
+        .mcp(
+            true,
+            Some(&human_token),
+            &mcp_call(
+                5,
+                "board_comment_add",
+                &json!({"item": task_id, "body": "allowed human comment"}),
+            ),
+        )
+        .await?;
+    assert_eq!(allowed.status, StatusCode::OK);
+    assert_ne!(
+        allowed.body["result"]["isError"], true,
+        "{:?}",
+        allowed.body
+    );
+
+    let (status, comments) = h
+        .rpc_as(
+            false,
+            Some(&worker_token),
+            json!({"method":"list_comments","params":{"item":task_id}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        comments["result"]["items"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        comments["result"]["items"][0]["body"],
+        "allowed human comment"
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_discovery_omits_join_when_membership_requires_a_grant() -> TestResult {
     for hosted in [false, true] {
         let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, hosted)
@@ -26073,4 +26557,149 @@ async fn viewer_role_daemon_and_hosted_list_boards() -> TestResult {
     );
 
     local.finish().await
+}
+
+async fn drain_sse_events(
+    mut body: Incoming,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+) -> TestResult<Timestamp> {
+    let mut parser = SseParser::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(bytes) = frame?.into_data()
+            && let Ok(mut list) = seen.lock()
+        {
+            for msg in parser.feed(&bytes) {
+                list.push(msg.event.unwrap_or_else(|| "message".to_owned()));
+            }
+        }
+    }
+    Ok(Timestamp::now())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_sse_streams_end_at_expiry_while_sweeper_sleeps() -> TestResult {
+    let h = Harness::start().await?;
+    // Register an already-expired sentinel: observing its disable event proves
+    // the sweeper ran and then armed its 60 s poll with no remaining expiry.
+    let (st, reg) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"sweep-sentinel"}}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let sentinel_id: AgentId = reg["result"]["agent"]["id"]
+        .as_str()
+        .ok_or("sentinel id")?
+        .parse()?;
+    set_agent_expiry(&h, "sweep-sentinel", Some(-1_000)).await?;
+    let mut feed = h.board.store().feed();
+    let worker = h
+        .board
+        .start_delivery(board_daemon::delivery::DeliveryConfig {
+            home: h.temp.path().to_path_buf(),
+            allow_remote_https: false,
+            fleet_bin: None,
+        })?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = feed.recv().await {
+            if let board_core::EventBody::AgentUpdated { agent } = &ev.body
+                && agent.id == sentinel_id
+                && agent.state == AgentState::Disabled
+            {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(());
+            }
+        }
+        Err("feed closed before sentinel was disabled".into())
+    })
+    .await??;
+
+    let _ = create_item(&h, "expiry-sse").await?;
+    let (st, reg) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"short-expiry"}}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let delegate_id: AgentId = reg["result"]["agent"]["id"]
+        .as_str()
+        .ok_or("delegate id")?
+        .parse()?;
+    let tok = reg["result"]["token"]
+        .as_str()
+        .ok_or("delegate token")?
+        .to_owned();
+    let expires_at = Timestamp(set_agent_expiry(&h, "short-expiry", Some(2_000)).await?);
+    let join = json!({"method":"join_board","params":{"board":"expiry-sse"}});
+    assert_eq!(h.rpc_as(false, Some(&tok), join).await?.0, StatusCode::OK);
+    let fav = json!({"method":"favorite","params":{"item":"expiry-sse#1"}});
+    assert_eq!(h.rpc_as(false, Some(&tok), fav).await?.0, StatusCode::OK);
+
+    let open = |uri: &str| {
+        let sock = h.socket.clone();
+        let auth = format!("Bearer {tok}");
+        let uri = uri.to_owned();
+        async move {
+            let req = Request::builder()
+                .uri(&uri)
+                .header("Host", "localhost")
+                .header("Authorization", auth)
+                .body(Full::new(Bytes::new()))?;
+            let resp = send(UnixStream::connect(&sock).await?, req).await?;
+            assert_eq!(resp.status(), StatusCode::OK, "SSE open {uri} failed");
+            Ok::<_, Box<dyn Error + Send + Sync>>(resp.into_body())
+        }
+    };
+    let (board_body, inbox_body) = (
+        open("/api/v1/events?board=expiry-sse").await?,
+        open("/api/v1/inbox/events").await?,
+    );
+    assert!(Timestamp::now() < expires_at, "streams opened after expiry");
+
+    let board_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inbox_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let board_reader = tokio::spawn(drain_sse_events(board_body, Arc::clone(&board_seen)));
+    let inbox_reader = tokio::spawn(drain_sse_events(inbox_body, Arc::clone(&inbox_seen)));
+
+    until_past(expires_at.0).await;
+    let create_after = json!({"method":"create_item","params":{"kind":"task","board":"expiry-sse","title":"After"}});
+    assert_eq!(h.rpc(create_after).await?.0, StatusCode::OK);
+    let del = json!({"method":"delete_item","params":{"item":"expiry-sse#1"}});
+    assert_eq!(h.rpc(del).await?.0, StatusCode::OK);
+
+    let bound = Duration::from_secs(5);
+    let (b_res, i_res) = tokio::join!(
+        tokio::time::timeout(bound, board_reader),
+        tokio::time::timeout(bound, inbox_reader),
+    );
+    let b_ev = board_seen.lock().map(|l| l.clone()).unwrap_or_default();
+    let i_ev = inbox_seen.lock().map(|l| l.clone()).unwrap_or_default();
+    let (Ok(b_join), Ok(i_join)) = (b_res, i_res) else {
+        let _ = h.finish().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
+        return Err(format!(
+            "local SSE stayed open >{}s after expiry (board={b_ev:?}, inbox={i_ev:?})",
+            bound.as_secs()
+        )
+        .into());
+    };
+    assert!(b_ev.is_empty(), "board SSE post-expiry events: {b_ev:?}");
+    assert!(i_ev.is_empty(), "inbox SSE post-expiry events: {i_ev:?}");
+    assert!(b_join?? >= expires_at && i_join?? >= expires_at);
+    let stored = h
+        .board
+        .store()
+        .get_agent(&AgentLookup::Id(delegate_id))
+        .await?;
+    assert_eq!(
+        stored.state,
+        AgentState::Active,
+        "sweeper disabled delegate before stream expiry"
+    );
+    h.finish().await?;
+    tokio::time::timeout(Duration::from_secs(5), worker).await??;
+    Ok(())
 }

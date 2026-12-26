@@ -1,0 +1,6 @@
+/* A ref in a header dropdown's rows (Find PR's results, what waits on you). */
+.find-ref {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}

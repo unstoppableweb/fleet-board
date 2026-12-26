@@ -14,7 +14,11 @@ pub(crate) struct MissingIdentity;
 
 impl fmt::Display for MissingIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("not registered or authenticated; run `board agent register <name>` then `export BOARD_AGENT=<name>`")
+        if in_agent_session() {
+            f.write_str("This is an agent session. Set BOARD_AGENT, or ask your lead to post.")
+        } else {
+            f.write_str("not registered or authenticated; run `board agent register <name>` then `export BOARD_AGENT=<name>`")
+        }
     }
 }
 
@@ -47,6 +51,10 @@ impl fmt::Display for IdentityMismatch {
 }
 
 impl std::error::Error for IdentityMismatch {}
+
+pub(crate) fn in_agent_session() -> bool {
+    std::env::var_os("FLEET_SESSION_ID").is_some_and(|value| !value.is_empty())
+}
 
 pub(crate) fn require_token_env() -> bool {
     std::env::var_os("BOARD_REQUIRE_TOKEN_ENV").is_some_and(|value| value == "1")

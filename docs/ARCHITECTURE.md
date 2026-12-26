@@ -2746,8 +2746,14 @@ adding one needs an `inbox_events` migration and is not planned.
 header of 1 to 256 ASCII bytes from `[A-Za-z0-9_.-]` that passes the
 agent token detector (`board_core::is_valid_client_session`); absent,
 duplicate, malformed or token-shaped values are dropped and never enter
-storage or logs. Like `surface`, `client_session` is a descriptive
-client claim and never an access-control boundary. The store stamps it
+storage or logs. Like `surface`, `client_session` is a client-reported claim and never an
+access-control boundary. Clients and the daemon also use a reported session
+to apply the agent-session write rule: writes require an explicit non-human
+identity, human-identity writes and `answer_wait` are refused with
+`forbidden/session_write_refused`, reads and `backup` remain allowed, and
+local-administrator agent administration (`register_agent`, `update_agent`,
+`disable_agent`, `test_delivery`) requires the `Board-Admin: 1` request
+header (sent by the CLI's `--admin` flag). The store stamps `client_session`
 in the write transaction on every emitted event (`events.client_session`,
 SQLite migration `0045` and PostgreSQL migration `0006`) and on comments
 (`Comment.client_session`). When an authenticated agent mutation carries
@@ -3472,6 +3478,9 @@ generation right before they send:
   `maybe_started` (§8.5): the worker records it and retries with the usual
   backoff. A nonzero exit or timeout keeps its failure outcome.
   The daemon raises the receiver's disable epoch before the store call.
+  An `update_agent` request with `delivery_channels` raises the same epoch
+  before its store call and holds it until the write returns, so a channel
+  removal or replacement stops an attempt or probe at its next check.
   The worker waits for pending disables to settle before it notes the epoch.
   The expiry sweep raises the epoch of each due agent with a live entry
   before its store call. The worker also checks `expires_at` at handoff.
@@ -3519,10 +3528,10 @@ bytes. A follow-up change closes these open paths:
 - **`hello`.** Its reply (the caller's own agent row, the manifest, the
   head cursor and the unread count; no board text) has no last credential
   check, and can go out after the caller's credential change commits.
-- **The SSE stream after a token expiry.** An expiry commits before its
-  revocation signal, and when the signal does not follow (a failed read
-  after the commit), an open SSE stream of the expired credential is not
-  ended: the stream has no expiry check of its own.
+- **The SSE stream after a token expiry.** Open board and inbox SSE streams
+  (local and hosted) watch `expires_at` on the wall clock alongside revocation
+  and check `expires_at` before handing off each chunk, so they end at expiry
+  without waiting for the expiry sweep or its revocation signal.
 
 The redaction boundary is the last check before the hand-off (approved at
 the #174 re-check). A chunk or a frame whose checks pass (the redaction
@@ -4397,6 +4406,8 @@ One database file `$BOARD_HOME/board.db`.
   `unavailable`. For an unknown outcome, the writer requests replay on both
   feeds before it replies. Subscribers read from their last cursors to get
   any events and inbox notices that the database stored.
+- The same stop applies if a rollback during pruning or savepoint cleanup
+  leaves the transaction open, or if the writer panics.
 - **Reads** run on a small pool of read-only connections (default 5) via
   `spawn_blocking`; each snapshot read is one read transaction (consistent
   with the cursor it returns).
@@ -6550,7 +6561,8 @@ board admin backup <dir>                                # local administrator: a
   use the original key and arguments.
 
   A command that needs an identity and finds none fails with exit 7 and a
-  hint to run `board agent register`.
+  hint to run `board agent register` (inside an agent session, writes fail
+  with exit 7 and instruct the caller to set `BOARD_AGENT` or ask the lead).
 
 Deleting the board, changing its slug, name, description, instructions, move
 policy, roles or statuses, and purging description revisions require a board admin. Exit 7 for
@@ -6577,7 +6589,8 @@ on the owner event; message options accept `-` to read stdin.
     `wait_clear_requires_force`, `proposed_owner_not_member`
     (a hosted claim for a non-member now exits 7 instead of 8),
     `urgent_sender_required` (an urgent send by an agent outside
-    `delivery.urgent_senders`), or a refused `settings` change), `8` not a member of the board (the hint
+    `delivery.urgent_senders`), `session_write_refused` (a write refused by
+    the agent-session identity rule), or a refused `settings` change), `8` not a member of the board (the hint
     names `board board join`) or `conflict/too_many_aliases` (release an
     alias before renaming), `9` unknown outcome (`timeout` or
     `unavailable` with `details.outcome: "unknown"`). The daemon's
@@ -6855,17 +6868,17 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 167,558 B together
-  (167,458 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 166,310 B together
+  (166,210 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 381,486 B (about 372.5 KB)
+  and the total JS and CSS stays at or below 381,385 B (about 372.4 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The hosted inbox and board check build measures 381,386 B, with 100 B of
+  The hosted inbox and board check build measures 381,285 B, with 100 B of
   room in the cap. The hosted inbox recovery build measured 380,460 B.
   The board identity build measured 376,698 B and used a cap of
   376,798 B. Before board identity, main measured 371,832 B.
@@ -7525,9 +7538,10 @@ pending | retrying → cancelled
 - **Cancellation.** A batch is `cancelled` when all its messages were read
   or removed (an overflow digest superseded by a newer one),
   before it went out, when its channel is removed or replaced, or when the
-  agent is disabled. A disable that commits during an attempt stops it at
-  its next check, and an expired agent's deliveries stop at the next check
-  after its expiry time (§5 "Buffered copies").
+  agent is disabled. A disable or a channel removal or replacement
+  (`update_agent` with `delivery_channels`) that commits during an attempt
+  stops it at its next check, and an expired agent's deliveries stop at the
+  next check after its expiry time (§5 "Buffered copies").
 - **Recovery.** Only one daemon runs per data root (§1), so at start-up every
   row still `in_flight` belongs to a previous process. Until the first
   maintenance pass no attempt of such a row can renew or finish. That pass

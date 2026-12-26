@@ -2967,6 +2967,48 @@ async fn a_disable_after_the_fleet_start_stops_the_send() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::DisableAfterTheFleetStart).await
 }
 
+/// Removing an exec channel after its pre-start check stops payload bytes from
+/// reaching the old command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_removal_after_the_exec_check_stops_the_send() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::RemoveExecAfterTheCheck).await
+}
+
+/// Replacing an exec channel after its pre-start check stops payload bytes
+/// from reaching the old command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_replacement_after_the_exec_check_stops_the_send() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::ReplaceExecAfterTheCheck).await
+}
+
+/// Removing a webhook channel while it connects stops the body from reaching
+/// the old endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_removal_during_the_webhook_connect_stops_the_body() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::RemoveWebhookAtTheBody).await
+}
+
+/// Replacing a webhook channel while it connects stops the body from reaching
+/// the old endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_replacement_during_the_webhook_connect_stops_the_body() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::ReplaceWebhookAtTheBody).await
+}
+
+/// Removing a fleet channel while its `send` starts stops the payload from
+/// reaching the old session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_removal_after_the_fleet_start_stops_the_send() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::RemoveFleetAfterTheCheck).await
+}
+
+/// Replacing a fleet channel while its `send` starts stops the payload from
+/// reaching the old session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_replacement_after_the_fleet_start_stops_the_send() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::ReplaceFleetAfterTheCheck).await
+}
+
 /// A disable that the store refuses makes one attempt stale and nothing
 /// more: no byte goes before the retry, and the retry delivers the batch
 /// once.
@@ -3483,8 +3525,19 @@ fn disable_receiver() -> TestResult<board_protocol::Request> {
     }))?)
 }
 
-/// Where the delete (or the receiver's disable or expiry) commits in a
-/// claimed batch's delivery.
+/// The daemon's `update_agent` channel request for the claimed batch's receiver.
+fn update_channels(channels: &[serde_json::Value]) -> TestResult<board_protocol::Request> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "method": "update_agent",
+        "params": {
+            "agent": "claimed-receiver",
+            "delivery_channels": channels,
+        }
+    }))?)
+}
+
+/// Where the delete, receiver disable, credential expiry or channel removal or
+/// replacement commits in a claimed batch's delivery.
 #[derive(Clone, Copy)]
 enum DeleteAt {
     /// After the claim, before the worker's own check.
@@ -3547,6 +3600,18 @@ enum DeleteAt {
     BeforeTheExecStart,
     /// Before the check that permits the exec command to start.
     BeforeTheExecCheck,
+    /// Channel removed after the exec pre-start check.
+    RemoveExecAfterTheCheck,
+    /// Channel replaced after the exec pre-start check.
+    ReplaceExecAfterTheCheck,
+    /// Channel removed in the webhook body's first poll, after the connect.
+    RemoveWebhookAtTheBody,
+    /// Channel replaced in the webhook body's first poll, after the connect.
+    ReplaceWebhookAtTheBody,
+    /// Channel removed while the fleet `send` starts.
+    RemoveFleetAfterTheCheck,
+    /// Channel replaced while the fleet `send` starts.
+    ReplaceFleetAfterTheCheck,
 }
 
 /// Runs the production input check without starting a process.
@@ -3625,10 +3690,12 @@ impl DeleteAt {
                     | Self::RefusedDisableAfterTheFleetStart
                     | Self::DisableHeldAfterItsCommit
                     | Self::RefusedDisable
+                    | Self::RemoveFleetAfterTheCheck
+                    | Self::ReplaceFleetAfterTheCheck
             )
     }
 
-    /// Whether the receiver must get nothing (a disable or an expiry).
+    /// Whether the receiver must get nothing (disable, expiry or channel change).
     const fn stops(self) -> bool {
         matches!(
             self,
@@ -3637,11 +3704,23 @@ impl DeleteAt {
                 | Self::ExpiryAfterTheCheck
                 | Self::DisableHeldAfterItsCommit
                 | Self::SweepThenClockStepBack
+                | Self::RemoveExecAfterTheCheck
+                | Self::ReplaceExecAfterTheCheck
+                | Self::RemoveWebhookAtTheBody
+                | Self::ReplaceWebhookAtTheBody
+                | Self::RemoveFleetAfterTheCheck
+                | Self::ReplaceFleetAfterTheCheck
         )
     }
 
     const fn exec(self) -> bool {
-        matches!(self, Self::BeforeTheExecStart | Self::BeforeTheExecCheck)
+        matches!(
+            self,
+            Self::BeforeTheExecStart
+                | Self::BeforeTheExecCheck
+                | Self::RemoveExecAfterTheCheck
+                | Self::ReplaceExecAfterTheCheck
+        )
     }
 
     const fn mid_stdin(self) -> bool {
@@ -4107,7 +4186,10 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         );
     }
     let (pause, due, resume) = match at {
-        DeleteAt::AtTheWebhookBody | DeleteAt::DisableAtTheWebhookBody => SendPause::at_the_body(),
+        DeleteAt::AtTheWebhookBody
+        | DeleteAt::DisableAtTheWebhookBody
+        | DeleteAt::RemoveWebhookAtTheBody
+        | DeleteAt::ReplaceWebhookAtTheBody => SendPause::at_the_body(),
         DeleteAt::AfterTheFleetStart
         | DeleteAt::PurgeAfterTheFleetStart
         | DeleteAt::MentionDeleteAfterLaunch
@@ -4123,7 +4205,11 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         | DeleteAt::DisableHeldAfterItsCommit
         | DeleteAt::RefusedDisable
         | DeleteAt::SweepThenClockStepBack
-        | DeleteAt::ExpiryAfterTheCheck => SendPause::after_the_check(),
+        | DeleteAt::ExpiryAfterTheCheck
+        | DeleteAt::RemoveExecAfterTheCheck
+        | DeleteAt::ReplaceExecAfterTheCheck
+        | DeleteAt::RemoveFleetAfterTheCheck
+        | DeleteAt::ReplaceFleetAfterTheCheck => SendPause::after_the_check(),
         _ => SendPause::new(),
     };
     let paused = matches!(
@@ -4148,6 +4234,12 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::RefusedDisable
             | DeleteAt::SweepThenClockStepBack
             | DeleteAt::ExpiryAfterTheCheck
+            | DeleteAt::RemoveExecAfterTheCheck
+            | DeleteAt::ReplaceExecAfterTheCheck
+            | DeleteAt::RemoveWebhookAtTheBody
+            | DeleteAt::ReplaceWebhookAtTheBody
+            | DeleteAt::RemoveFleetAfterTheCheck
+            | DeleteAt::ReplaceFleetAfterTheCheck
     );
     let retry_hold = matches!(
         at,
@@ -4325,6 +4417,47 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             DeleteAt::DisableAtTheWebhookBody | DeleteAt::DisableAfterTheFleetStart => {
                 daemon
                     .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
+                    .await?;
+            }
+            DeleteAt::RemoveExecAfterTheCheck
+            | DeleteAt::RemoveWebhookAtTheBody
+            | DeleteAt::RemoveFleetAfterTheCheck => {
+                daemon
+                    .dispatch(update_channels(&[])?, &ActorRef::LocalAdmin)
+                    .await?;
+            }
+            DeleteAt::ReplaceExecAfterTheCheck => {
+                let replacement = serde_json::json!({
+                    "kind": "exec",
+                    "argv": ["/nonexistent/board-exec-replaced"],
+                    "timeout_secs": 20,
+                    "content": "summary"
+                });
+                daemon
+                    .dispatch(update_channels(&[replacement])?, &ActorRef::LocalAdmin)
+                    .await?;
+            }
+            DeleteAt::ReplaceWebhookAtTheBody => {
+                let replacement = serde_json::json!({
+                    "kind": "webhook",
+                    "url": url,
+                    "timeout_secs": 20,
+                    "content": "summary"
+                });
+                daemon
+                    .dispatch(update_channels(&[replacement])?, &ActorRef::LocalAdmin)
+                    .await?;
+            }
+            DeleteAt::ReplaceFleetAfterTheCheck => {
+                let replacement = serde_json::json!({
+                    "kind": "fleet",
+                    "session": "ses_replaced",
+                    "fleet_home": dir.path(),
+                    "wake": ["idle"],
+                    "content": "summary"
+                });
+                daemon
+                    .dispatch(update_channels(&[replacement])?, &ActorRef::LocalAdmin)
                     .await?;
             }
             DeleteAt::RefusedDisableAfterTheFleetStart => {
@@ -4564,6 +4697,14 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             inputs.iter().all(|input| !input.contains(SECRET)),
             "the exec input held removed text"
         );
+        if at.stops() {
+            assert_eq!(starts, 1, "no retry starts after the channel change");
+            assert!(
+                inputs.iter().all(String::is_empty),
+                "zero payload bytes go out after the channel change"
+            );
+            return Ok(());
+        }
         if matches!(at, DeleteAt::BeforeTheExecCheck) {
             // The check stops the stale attempt before it starts the command.
             assert_eq!(
@@ -4716,7 +4857,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         let body = tokio::time::timeout(Duration::from_secs(60), quiet).await???;
         assert_eq!(
             body, 0,
-            "zero body bytes go out after the disable or expiry"
+            "zero body bytes go out after the disable, expiry or channel change"
         );
         return Ok(());
     }
@@ -5878,6 +6019,226 @@ async fn hosted_disable_preserves_the_manual_probe_diagnosis() -> TestResult {
 #[tokio::test]
 async fn hosted_disable_preserves_the_recovery_probe_diagnosis() -> TestResult {
     Box::pin(check_probe_stop(true, ProbeStop::Disable)).await
+}
+
+/// A channel update that stops a local manual or recovery probe at its handoff
+/// records no failure and keeps the channel's existing `last_error`.
+#[tokio::test]
+async fn a_channel_change_stops_a_local_probe_without_recording_a_failure() -> TestResult {
+    for recovery in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let spec = serde_json::json!({"kind": "webhook", "url": url, "timeout_secs": 5});
+        let (store, batch) = claimed_channel(dir.path(), registration(spec.clone())).await?;
+        let prior = channels::failure(DeliveryFailureReason::UnauthorizedCaller);
+        store
+            .finish_delivery_with_failure(
+                &batch,
+                DeliveryOutcome::Dead,
+                Some(prior.clone()),
+                Timestamp::now(),
+            )
+            .await?;
+        let agent = batch.agent;
+        let channel = latest_delivery_channel(store.as_ref(), agent.id, &batch.channel.id)
+            .await
+            .ok_or("channel")?;
+        assert_eq!(channel.state, board_core::DeliveryChannelState::Degraded);
+        let daemon_store: Arc<dyn Store> = store.clone();
+        let daemon = crate::Board::new(
+            daemon_store,
+            crate::DaemonMeta {
+                version: "test".to_owned(),
+                build: "delivery-test".to_owned(),
+                pid: std::process::id(),
+                started_at: Timestamp(1),
+                http_url: None,
+                fleet_bin: None,
+            },
+        );
+        let epochs = daemon.disables.watch(agent.id, inactive_shutdown());
+        let (pause, due, resume) = SendPause::new();
+        let seams = process::Seams {
+            probe_pause: Some(Arc::new(pause)),
+            ..Default::default()
+        };
+        let transports = transports(dir.path());
+        let (mut probe, answer) = manual_probe(channel.clone());
+        probe.agent = agent.clone();
+        let mut run = std::pin::pin!(process::SEAMS.scope(seams, async {
+            if recovery {
+                let probe = ChannelProbe {
+                    agent: agent.clone(),
+                    channel,
+                    session: String::new(),
+                };
+                deliver_channel_probe(
+                    store.clone(),
+                    transports.webhook,
+                    transports.fleet,
+                    probe,
+                    epochs,
+                )
+                .await
+            } else {
+                deliver_probe(
+                    store.clone(),
+                    transports.webhook,
+                    transports.fleet,
+                    probe,
+                    epochs,
+                )
+                .await
+            }
+        }));
+        tokio::select! {
+            result = tokio::time::timeout(DECISION_BUDGET, due) => result??,
+            _ = &mut run => return Err("expected a probe start".into()),
+        }
+        let update: board_protocol::Request = serde_json::from_value(serde_json::json!({
+            "method": "update_agent",
+            "params": {
+                "agent": agent.name.as_str(),
+                "delivery_channels": [spec],
+            }
+        }))?;
+        daemon
+            .dispatch(update, &board_core::ActorRef::LocalAdmin)
+            .await?;
+        let _ = resume.send(());
+        assert!(tokio::time::timeout(DECISION_BUDGET, run).await?.is_none());
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
+        let after = latest_delivery_channel(store.as_ref(), agent.id, &batch.channel.id)
+            .await
+            .ok_or("channel")?;
+        assert_eq!(after.state, board_core::DeliveryChannelState::Degraded);
+        assert_eq!(after.last_error, Some(prior));
+        if !recovery {
+            let reply = tokio::time::timeout(DECISION_BUDGET, answer).await???;
+            assert_eq!(reply.outcome, TestDeliveryOutcome::Retrying);
+            assert!(reply.failure.is_none());
+        }
+    }
+    Ok(())
+}
+
+fn test_board(store: Arc<board_store_sqlite::SqliteStore>) -> crate::Board {
+    let meta = crate::DaemonMeta {
+        version: "test".to_owned(),
+        build: "delivery-test".to_owned(),
+        pid: std::process::id(),
+        started_at: Timestamp(1),
+        http_url: None,
+        fleet_bin: None,
+    };
+    crate::Board::new(store as Arc<dyn Store>, meta)
+}
+
+async fn paused_exec_update(
+    dir: &Path,
+    initial: DeliveryChannelRegistration,
+    params: &serde_json::Value,
+) -> TestResult<(Arc<dyn Store>, AgentId, Arc<RecordedExec>)> {
+    let (store, batch) = claimed_channel(dir, initial).await?;
+    let id = batch.agent.id;
+    let daemon = test_board(store.clone());
+    let (pause, due, resume) = SendPause::after_the_check();
+    let recorded = Arc::new(RecordedExec::default());
+    let t = transports(dir);
+    let worker = tokio::spawn(deliver_batch(
+        store.clone(),
+        ExecChannel::with_runner(recorded.clone()),
+        t.webhook,
+        t.fleet,
+        batch,
+        store.redaction_generation().finished,
+        daemon.disables.watch(id, inactive_shutdown()),
+        Some(Arc::new(pause)),
+    ));
+    tokio::time::timeout(DECISION_BUDGET, due).await??;
+    let body = serde_json::json!({"method": "update_agent", "params": params});
+    let admin = board_core::ActorRef::LocalAdmin;
+    daemon
+        .dispatch(serde_json::from_value(body)?, &admin)
+        .await?;
+    let _ = resume.send(());
+    let done = tokio::time::timeout(DECISION_BUDGET, worker).await??;
+    assert!(done.is_none());
+    Ok((store, id, recorded))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_channel_update_holds_the_delivery_stop_until_store_return() -> TestResult {
+    use board_core::{ActorRef, AgentLookup};
+    let dir = tempfile::tempdir()?;
+    let exec = registration(serde_json::json!({"kind": "exec", "argv": ["/nonexistent/a"]}));
+    let (store, batch) = claimed_channel(dir.path(), exec).await?;
+    let id = batch.agent.id;
+    let daemon = test_board(store.clone());
+    let mut epochs = daemon.disables.watch(id, inactive_shutdown());
+    assert_eq!(epochs.settled().await, Some(0));
+    let (release, reached) = board_store_sqlite::test_support::hold_next_batch(&store);
+    let wait = tokio::task::spawn_blocking(move || reached.recv_timeout(DECISION_BUDGET));
+    let body = serde_json::json!({"method": "update_agent", "params": {"agent": "backstop", "delivery_channels": []}});
+    let req = serde_json::from_value(body)?;
+    let caller = tokio::spawn(async move { daemon.dispatch(req, &ActorRef::LocalAdmin).await });
+    wait.await??;
+    caller.abort();
+    let _ = caller.await;
+    let mut settled = Box::pin(epochs.settled());
+    let held = futures::poll!(settled.as_mut()).is_pending();
+    let _ = release.send(());
+    assert!(held, "stop stays pending until the store write returns");
+    let epoch = tokio::time::timeout(DECISION_BUDGET, settled).await?;
+    assert_eq!(epoch, Some(1));
+    let after = store.get_agent(&AgentLookup::Id(id)).await?;
+    assert_eq!(
+        after.delivery_channels,
+        [] as [board_core::DeliveryChannel; 0]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_update_without_channels_takes_no_delivery_stop() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let exec = registration(serde_json::json!({"kind": "exec", "argv": ["/nonexistent/b"]}));
+    let params = serde_json::json!({"agent": "backstop", "display_name": "renamed"});
+    let (_, _, recorded) = paused_exec_update(dir.path(), exec, &params).await?;
+    assert_eq!(recorded.starts.load(Ordering::SeqCst), 1);
+    let inputs = recorded.inputs.lock().map_err(|_| "poisoned")?;
+    assert_eq!(inputs.len(), 1);
+    assert!(!inputs[0].is_empty(), "claimed batch arrives");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_channel_has_no_failure_or_failing_time_after_a_channel_change() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let keep = serde_json::json!({"kind": "exec", "argv": ["/nonexistent/keep"]});
+    let add = serde_json::json!({"kind": "exec", "argv": ["/nonexistent/add"]});
+    let keep_reg = registration(keep.clone());
+    let params = serde_json::json!({"agent": "backstop", "delivery_channels": [keep, add]});
+    let (store, id, recorded) = paused_exec_update(dir.path(), keep_reg.clone(), &params).await?;
+    let after = store.get_agent(&board_core::AgentLookup::Id(id)).await?;
+    let kept = after
+        .delivery_channels
+        .into_iter()
+        .find(|c| c.registration == keep_reg)
+        .ok_or("kept")?;
+    assert_eq!(kept.state, board_core::DeliveryChannelState::Ok);
+    assert!(kept.last_error.is_none());
+    let db = dir.path().join("backstop.db");
+    let sql = "SELECT COALESCE(MAX(failing_ms), 0) FROM deliveries";
+    let max_failing: i64 = tokio::task::spawn_blocking(move || {
+        rusqlite::Connection::open(db)?.query_row(sql, [], |r| r.get(0))
+    })
+    .await??;
+    assert_eq!(max_failing, 0);
+    let inputs = recorded.inputs.lock().map_err(|_| "poisoned")?;
+    assert!(inputs.iter().all(Vec::is_empty));
+    Ok(())
 }
 
 #[tokio::test]

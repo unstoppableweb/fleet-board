@@ -387,10 +387,16 @@ access stays unscheduled).
 - **Per-call access checks:** every tool goes through `Board::dispatch` and
   its authorization; toolsets grant nothing.
 - **Revocation and rotation:** every HTTP request authenticates afresh;
-  stdio re-reads its token file once on `unauthorized` (picking up a
-  self-rotation), then fails, and refuses a re-read token or a reconnect
-  that authenticates a different agent id; open streams end at once on
-  revocation.
+  on `unauthorized` (and on a stale reconnect that answers `unauthorized`),
+  stdio checks its token file locally with bounded reads (immediately, then
+  at 10, 30 and 80 ms up to 100 ms total when the file is unchanged) without
+  sending another request with the old token, then retries the operation at
+  most once with the replacement credential. Concurrent waits may reuse a
+  client that another call already refreshed for the same pinned agent name
+  and id. If no replacement appears within 100 ms, stdio returns
+  `unauthorized` with a hint to run the command again when the token was
+  just changed. It refuses any replacement or reconnect that authenticates a
+  different agent name or id; open streams end at once on revocation.
   Operations (M3) and cursors (M2) are bound to the **agent id**, so the
   same agent with its new token may resume, while the old token is refused
   immediately.

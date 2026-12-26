@@ -964,13 +964,24 @@ async fn wait_revoked(mut receiver: watch::Receiver<bool>) {
     }
 }
 
+async fn wait_revoked_or_expired(
+    receiver: watch::Receiver<bool>,
+    expires_at: Option<board_core::Timestamp>,
+) {
+    tokio::select! {
+        () = wait_revoked(receiver) => (),
+        () = mcp::wait_expiry(expires_at) => (),
+    }
+}
+
 fn stream_revocation(
     auth: &Authenticated,
     hosted: bool,
 ) -> impl Future<Output = ()> + Clone + use<> {
     let mut receiver = auth.revoked.clone();
+    let expires_at = auth.agent.expires_at;
     if !hosted {
-        return wait_revoked(receiver).shared();
+        return wait_revoked_or_expired(receiver, expires_at).shared();
     }
     let lock = Arc::clone(&auth.credential);
     let (end, ended) = watch::channel(false);
@@ -996,7 +1007,7 @@ fn stream_revocation(
             () = monitor => (),
         }
     });
-    wait_revoked(ended).shared()
+    wait_revoked_or_expired(ended, expires_at).shared()
 }
 
 fn protocol_error(
@@ -1930,12 +1941,29 @@ async fn dispatch_rpc(
     // Capture method name and mutating flag before request is moved.
     let request_method = request.body.name();
     let is_mutating = request.body.mutates();
+    let session = client_session(&headers);
+    let mut admin_vals = headers.get_all("board-admin").iter();
+    let explicit_admin =
+        matches!((admin_vals.next(), admin_vals.next()), (Some(v), None) if v == "1");
+    if session.is_some()
+        && identity.0.is_none()
+        && request.meta.on_behalf_of.is_none()
+        && !explicit_admin
+        && matches!(
+            request_method,
+            "register_agent" | "update_agent" | "disable_agent" | "test_delivery"
+        )
+    {
+        return api_error(ApiError::session_write_refused(
+            "this operation requires the local administrator; use `--admin` for agent administration (if you already passed `--admin`, update the `board` CLI)",
+        ));
+    }
     let (result, last) = dispatch_checked(
         &state.board,
         &identity,
         state.egress.as_ref(),
         client_surface(&headers),
-        client_session(&headers).as_deref(),
+        session.as_deref(),
         request,
     )
     .await;
@@ -2317,6 +2345,12 @@ async fn upload_attachment(
             "an agent token is required to upload attachments",
         ));
     };
+    let session = client_session(&headers);
+    if let Err(error) =
+        board_daemon::board::reject_human_session(authentication.agent.kind, session.as_deref())
+    {
+        return api_error(error);
+    }
     let Some(attachments) = state.board.attachments() else {
         return api_error(ApiError::unsupported(
             "attachment storage is not configured",
@@ -2346,7 +2380,6 @@ async fn upload_attachment(
     let check = |kind, noted, fallback| {
         LastCheck::hosted_or(hosted, membership.as_ref(), kind, noted, fallback)
     };
-    let session = client_session(&headers);
     if let Some(gate) = &state.egress {
         gate.before_dispatch_held().await;
     }
@@ -3068,6 +3101,7 @@ async fn events(
                 Arc::clone(state.board.store()),
                 state.egress.clone(),
                 hosted_stream,
+                authentication.agent.expires_at,
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
             .take_until(stream_revoked),
@@ -3272,6 +3306,7 @@ async fn inbox_events(
                 Arc::clone(state.board.store()),
                 state.egress.clone(),
                 hosted_stream,
+                auth.agent.expires_at,
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
             .take_until(stream_revoked)
@@ -3530,6 +3565,7 @@ fn egress(
     store: Arc<dyn board_store::Store>,
     gate: Option<test_support::Hold>,
     hosted: Option<HostedSse>,
+    expires_at: Option<board_core::Timestamp>,
 ) -> impl futures::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
     let hosted = hosted.map(Arc::new);
     futures::stream::unfold(Some(receiver), move |receiver| {
@@ -3549,12 +3585,18 @@ fn egress(
                         Err(()) => return None,
                     }
                 } else {
+                    if mcp::expired(expires_at) {
+                        return None;
+                    }
                     if let Some(before) = chunk.generation
                         && store.redaction_generation().started != before
                         && unredacted_since(store.as_ref(), before, release_deadline(), false)
                             .await
                             .is_none()
                     {
+                        return None;
+                    }
+                    if mcp::expired(expires_at) {
                         return None;
                     }
                     chunk

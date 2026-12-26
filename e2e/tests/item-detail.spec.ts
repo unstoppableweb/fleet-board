@@ -2239,6 +2239,9 @@ test("admins edit the instructions: rendered markdown, a version bump, and a cle
   await expect(section.locator('[data-testid="instructions-newer"]')).toContainText("version 3");
   await section.locator('[data-testid="instructions-save"]').click();
   await expect(section.locator('[data-testid="instructions-conflict"]')).toContainText("Their process");
+  const conflict = section.getByTestId("instructions-conflict");
+  const gap = await conflict.evaluate((node) => getComputedStyle(node).getPropertyValue("--space-inline").trim());
+  await expect(conflict).toHaveCSS("margin-bottom", gap);
   await expect(section.locator('[data-testid="instructions-editor"]')).toHaveValue("My process");
   expect((await rpc(state, "get_board", { board })).board.instructions).toBe("Their process");
   await section.locator('[data-testid="instructions-save"]').click();
@@ -2840,7 +2843,7 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (167,558 B cap)").toBeLessThanOrEqual(167_558);
+  expect(content, "task content, gzipped (166,310 B cap)").toBeLessThanOrEqual(166_310);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
   expect(drawingRequests, "drawing chunk requests").toBe(icon ? 1 : 0);
   if (icon) expect(drawing, "drawing chunk must be measured").toBeGreaterThan(0);

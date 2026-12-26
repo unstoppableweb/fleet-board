@@ -1538,6 +1538,29 @@ impl Board {
         .map_err(|_| ApiError::internal("credential operation interrupted"))?
     }
 
+    /// Runs an `update_agent` channel change on a detached task, keeping the
+    /// agent's delivery stop guard held until the store write returns.
+    async fn update_agent_with_delivery_stop(
+        &self,
+        ctx: &WriteCtx,
+        agent: AgentId,
+        patch: AgentPatch,
+    ) -> Result<Written<Agent>, ApiError> {
+        let board = self.clone();
+        let ctx = ctx.clone();
+        let scope = board_store::write_scope::capture();
+        let delivery_stop = self.disables.begin(agent);
+        // Keep the delivery stop guard attached until the store call returns,
+        // even when the caller drops this reply future.
+        tokio::spawn(board_store::write_scope::resume(scope, async move {
+            let written = board.store.update_agent(&ctx, agent, patch).await;
+            drop(delivery_stop);
+            written.map_err(map_store_error)
+        }))
+        .await
+        .map_err(|_| ApiError::internal("agent update interrupted"))?
+    }
+
     pub(crate) async fn expire_due_agents(&self, limit: u32) -> Result<Vec<AgentId>, ApiError> {
         #[cfg(feature = "test-support")]
         let now = Timestamp(
@@ -1854,6 +1877,8 @@ impl Board {
         } else {
             actor.clone()
         };
+        self.check_session_write(&request.body, &effective_actor, client_session.as_deref())
+            .await?;
         if request.meta.idempotency_key.is_some()
             && (matches!(
                 request.body,
@@ -2552,6 +2577,44 @@ impl Board {
         Ok(readable)
     }
 
+    async fn check_session_write(
+        &self,
+        body: &RequestBody,
+        actor: &ActorRef,
+        session: Option<&str>,
+    ) -> Result<(), ApiError> {
+        if !body.mutates()
+            || matches!(body, RequestBody::Backup(_))
+            || !session.is_some_and(board_core::is_valid_client_session)
+        {
+            return Ok(());
+        }
+        if matches!(body, RequestBody::AnswerWait(_)) {
+            return Err(ApiError::session_write_refused(
+                "only the wait recipient outside an agent session may answer a wait; ask your lead",
+            ));
+        }
+        if let Some(id) = actor.id() {
+            let kind = self
+                .store
+                .get_agent(&AgentLookup::Id(id))
+                .await
+                .map_err(map_store_error)?
+                .kind;
+            reject_human_session(kind, session)?;
+        }
+        let admin_ok = matches!(
+            body.name(),
+            "register_agent" | "update_agent" | "disable_agent" | "test_delivery"
+        );
+        if actor.is_local_admin() && !admin_ok {
+            return Err(ApiError::session_write_refused(
+                "only the local administrator outside an agent session may run this write; ask your lead",
+            ));
+        }
+        Ok(())
+    }
+
     async fn authorize(&self, body: &RequestBody, actor: &ActorRef) -> Result<(), ApiError> {
         if matches!(
             body,
@@ -2921,21 +2984,23 @@ impl Board {
                     refuse_scrubbed_env(channels)?;
                 }
                 let agent = self.target_agent(p.agent.as_ref(), &ctx.actor).await?;
-                let written = self
-                    .store
-                    .update_agent(
-                        ctx,
-                        agent.id,
-                        AgentPatch {
-                            display_name: p.display_name,
-                            harness: p.harness,
-                            harness_ref: p.harness_ref,
-                            delivery_channels: p.delivery_channels,
-                            delivery_prefs: p.delivery_prefs,
-                        },
-                    )
-                    .await
-                    .map_err(map_store_error)?;
+                let stop_delivery = p.delivery_channels.is_some();
+                let patch = AgentPatch {
+                    display_name: p.display_name,
+                    harness: p.harness,
+                    harness_ref: p.harness_ref,
+                    delivery_channels: p.delivery_channels,
+                    delivery_prefs: p.delivery_prefs,
+                };
+                let written = if stop_delivery {
+                    self.update_agent_with_delivery_stop(ctx, agent.id, patch)
+                        .await?
+                } else {
+                    self.store
+                        .update_agent(ctx, agent.id, patch)
+                        .await
+                        .map_err(map_store_error)?
+                };
                 self.presence.update_agent(&written.value, Timestamp::now());
                 value(&rpc::AgentWritten {
                     agent: written.value,
@@ -7581,6 +7646,16 @@ fn issue_token() -> (String, TokenDigest) {
     );
     let digest = TokenDigest::new(Sha256::digest(token.as_bytes()).into());
     (token, digest)
+}
+
+/// Refuses a write by a human identity when a caller session is reported.
+pub fn reject_human_session(kind: AgentKind, session: Option<&str>) -> Result<(), ApiError> {
+    if kind == AgentKind::Human && session.is_some_and(board_core::is_valid_client_session) {
+        return Err(ApiError::session_write_refused(
+            "only a non-human agent or a human outside an agent session may write; ask your lead",
+        ));
+    }
+    Ok(())
 }
 
 fn admin_required() -> ApiError {

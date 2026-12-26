@@ -23,6 +23,7 @@ import { lazyPanel } from "./lazy";
 import type { QuestionGroupFormProps } from "./QuestionGroupForm";
 import type { WaitingUi } from "./Waiting";
 import { redactText } from "../safeLinks";
+import "../styles/lazy-result-ref.css";
 import "../styles/waiting-list.css";
 
 /**
