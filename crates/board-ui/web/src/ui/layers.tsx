@@ -55,7 +55,9 @@ export function keepListFocus(list: Element, before: number, after: number, fall
   queueMicrotask(() => {
     if (document.activeElement !== document.body) return;
     const row = list.children[after] ?? list.lastElementChild;
-    (row?.querySelectorAll<HTMLElement>(FOCUSABLE)[Math.max(0, at)] ?? fallback)?.focus({ preventScroll: true });
+    const next = row?.querySelectorAll<HTMLElement>(FOCUSABLE)[Math.max(0, at)];
+    if (next?.isConnected) next.focus({ preventScroll: true });
+    if (document.activeElement === document.body) fallback?.focus({ preventScroll: true });
   });
 }
 

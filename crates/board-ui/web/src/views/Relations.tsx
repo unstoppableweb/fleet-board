@@ -119,11 +119,11 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
    */
   const withPicker = (open: (focused: boolean) => void, opener: HTMLElement | undefined, marking = false): void => {
     setPickerFailed(false);
+    stopWaiting?.();
     if (picker() && (!marking || editor())) return open(true);
     const asked = document.activeElement;
     // Until the picker is there, Escape, a press outside the section or focus leaving it cancels the open
     // (as the due date's does), and a cancelled open never shows its form when the picker arrives.
-    stopWaiting?.();
     let waiting = true;
     const stop = dismissPending(opener, () => { waiting = false; },
       (node) => section?.contains(node) === true || opener?.contains(node) === true);
@@ -150,7 +150,6 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     );
   };
   const toggleRelate = (): void => {
-    if (adder.open()) return adder.toggle();
     withPicker((focused) => (focused ? adder.toggle() : adder.openPolitely()), relateButton);
   };
   onItemAction(p.action, "relate", p.frozen, (trigger) => {

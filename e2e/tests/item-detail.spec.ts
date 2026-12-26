@@ -2034,6 +2034,30 @@ test("Escape dismisses the focused date picker with a reference preview under th
   await expect(panel).toBeVisible();
 });
 
+test("field edit buttons receive Escape while a reference preview is open", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "field-preview");
+  const parent = await createTask(state, board, "Parent reference");
+  const { item } = await createTask(state, board, "Task with a field", { parent: parent.item.id });
+  await rpc(state, "update_item", { item: item.id, set_fields: { brief: "Current value" } });
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const edit = panel.getByTestId("field-edit");
+  const form = panel.getByTestId("field-edit-form");
+  for (const button of ["field-save", "field-cancel"]) {
+    await edit.focus();
+    await edit.press("Enter");
+    await form.getByTestId("field-edit-value").fill("Unsaved value");
+    await panel.getByTestId("item-parent").hover();
+    await form.getByTestId(button).focus();
+    await expect(page.getByTestId("task-reference-preview")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(form).toHaveCount(0);
+    await expect(edit).toBeFocused();
+    await expect(panel.getByTestId("field-value")).toHaveText("Current value");
+  }
+});
+
 test("an open date picker follows a refreshed date and keeps typed text", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "date-refresh");
@@ -2765,6 +2789,91 @@ test("cross-board dependencies: depend on another board's task, complete it ther
   expect(errors).toEqual([]);
 });
 
+test("a later Relate action supersedes a duplicate editor still loading", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "relation-load");
+  const peer = await createTask(state, board, "Related work");
+  const { item } = await createTask(state, board, "Edit relationships");
+  await rpc(state, "relate_items", { a: item.id, b: peer.item.id });
+  let release!: () => void;
+  const gate = new Promise<void>((done) => (release = done));
+  const editorModule = /\/assets\/DuplicateEditor-[\w-]+\.js$/;
+  await page.route(editorModule, async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await openItem(page, state, board, item.number);
+  const relate = itemPanel(page).getByTestId("relate-open");
+  await relate.click();
+  const input = itemPanel(page).getByTestId("relate-input");
+  await expect(input).toBeFocused();
+  await relate.click();
+  await expect(input).toHaveCount(0);
+  const request = page.waitForRequest(editorModule);
+  try {
+    await pickItemAction(page, "action-duplicate");
+    const asset = await request;
+    await relate.click();
+    await expect(input).toBeFocused();
+    release();
+    await page.evaluate(async (url) => { await import(url); }, asset.url());
+    await frames(page);
+    await expect(itemPanel(page).getByTestId("mark-form")).toHaveCount(0);
+    await expect(input).toBeFocused();
+  } finally {
+    release();
+  }
+});
+
+test("focus returns to the panel when a live update removes the last pull request", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "last-reference-focus");
+  const writer = await newAgent(state, "reference-writer");
+  await joinBoard(state, board, writer);
+  const ref = "flight/release#1";
+  const { item } = await createTask(state, board, "One pull request", { pull_requests: [ref] });
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const anchor = panel.getByTestId("pr-chip");
+  await anchor.focus();
+  await expect(anchor).toBeFocused();
+  await rpc(state, "update_item", { item: item.id, remove_pull_requests: [ref] }, writer);
+  await expect(panel.getByTestId("item-prs")).toHaveCount(0);
+  await expect(panel).toBeFocused();
+});
+
+test("the dependency form reuses its pending and loaded board inventory", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "dependency-inventory");
+  const blocker = await createTask(state, board, "Blocker");
+  const { item } = await createTask(state, board, "One inventory scan");
+  await rpc(state, "update_item", { item: item.id, add_dependencies: [blocker.item.id] });
+  await openItem(page, state, board, item.number);
+  await expect(page.locator(`[data-testid="nav-board"][data-slug="${board}"]`)).toBeVisible();
+  const { holdNext, requested, idle } = await pickerRoutes(page);
+  const release = holdNext((method) => method === "list_boards");
+  const open = itemPanel(page).getByTestId("dep-open");
+  const input = itemPanel(page).getByTestId("dep-input");
+  const reopen = async (): Promise<void> => {
+    await open.click();
+    await expect(input).toHaveCount(0);
+    await open.click();
+    await expect(input).toBeVisible();
+    await frames(page);
+  };
+  try {
+    await open.click();
+    await heldAlone(page, requested, "list_boards", 0);
+    await reopen();
+    expect(requested("list_boards")).toBe(1);
+  } finally {
+    release();
+  }
+  await expect.poll(() => idle("list_boards")).toBe(true);
+  await reopen();
+  expect(requested("list_boards")).toBe(1);
+});
+
 // The item panel at narrow widths.
 test("the item panel fits from 1280 down to 360 px: nothing inside is wider than the panel", async ({ page }) => {
   test.setTimeout(120_000);
@@ -2957,8 +3066,10 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   let content = 0;
   let shell = 0;
   let drawing = 0;
+  let itemPanelChunk = 0;
   for (const [path, size] of files) {
     const name = path.replace(/^\/assets\/([\w-]+)-[\w-]{7}\.(js|css)$/, "$1.$2");
+    if (name === "ItemPanel.js") itemPanelChunk = size;
     if (shellFiles.delete(name)) shell += size;
     else if (isDrawing(path)) drawing += size;
     else content += size;
@@ -2966,6 +3077,8 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
   expect(content, "task content, gzipped (166,634 B cap)").toBeLessThanOrEqual(166_634);
+  expect(itemPanelChunk, "ItemPanel chunk must be measured").toBeGreaterThan(0);
+  expect(itemPanelChunk, "ItemPanel chunk, gzipped").toBeLessThanOrEqual(41_984);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
   expect(drawingRequests, "drawing chunk requests").toBe(icon ? 1 : 0);
   if (icon) expect(drawing, "drawing chunk must be measured").toBeGreaterThan(0);

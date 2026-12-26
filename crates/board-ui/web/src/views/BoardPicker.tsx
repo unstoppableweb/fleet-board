@@ -116,8 +116,8 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
 
 const inventories = new WeakMap<Rpc, ReturnType<typeof inventory>>();
 
-export function knownBoardName(rpc: Rpc, id: string): string | undefined {
-  return inventories.get(rpc)?.known()?.find((board) => board.id === id)?.name;
+export function knownBoardName(rpc: Rpc, id: string, field: "name" | "slug" = "name"): string | undefined {
+  return inventories.get(rpc)?.known()?.find((board) => board.id === id)?.[field];
 }
 
 export function boardResource(props: { client: ApiClient; inbox: InboxUi | null; onUnauthorized: () => void }, enabled = () => true) {

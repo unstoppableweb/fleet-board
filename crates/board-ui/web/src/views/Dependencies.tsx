@@ -75,7 +75,7 @@ export function DependenciesSection(p: {
   onCleanup(() => request.abort());
   // The other boards for the select, read once per panel; on failure only this board is offered (`ops#12` still works).
   const [boards] = createResource(
-    () => p.crossBoard === true && adder.open(),
+    createMemo((started) => started || (p.crossBoard === true && adder.open()), false),
     async (): Promise<BoardSummary[]> => {
       try {
         const list = await allBoards(p, request.signal);

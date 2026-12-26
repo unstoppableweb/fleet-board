@@ -183,7 +183,7 @@ export function ItemFieldsSection(p: {
                     <Show when={!p.readOnly() && editing()?.key === key} fallback={
                       <div class="field-value" data-testid="field-value">{redactText(valueOf(key))}</div>
                     }>
-                      <form class="link-form field-edit-form" data-testid="field-edit-form" onSubmit={save}
+                      <form class="link-form field-edit-form" data-testid="field-edit-form" data-draft onSubmit={save}
                         onKeyDown={(e) => {
                           if (e.key !== "Escape") return;
                           e.preventDefault();

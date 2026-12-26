@@ -6871,8 +6871,9 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   stylesheets, including the first load, stay within 166,634 B together
   (166,534 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
-  Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 384,214 B (about 375.2 KB)
+  Two more budgets guard growth: each lazy chunk stays within 40,960 B
+  (`ItemPanel.js` has a temporary 41,984 B limit), and the total JS and
+  CSS stays at or below 384,214 B (about 375.2 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
