@@ -343,6 +343,9 @@ lock is per database, not per role. It never waits: a second daemon
 exits 5 immediately. `boardd migrate` takes the lock too and
 exits 3. The lock does not replace the offline upgrade.
 
+Change milestones and the kind of an item only through the board, not with
+direct SQL.
+
 - **The key:** one 64-bit number for `pg_try_advisory_lock(bigint)`. It
   is the first 8 bytes of SHA-256 over the text `fleet-board workspace
   lock v1`, a zero byte and the schema name, read as a big-endian number
