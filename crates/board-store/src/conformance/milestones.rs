@@ -160,12 +160,15 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     ));
     store.set_admin_grants_only(true);
     assert!(matches!(
-        store
-            .create_project_milestone(&outsider, p1, MilestoneName::parse("Nope")?)
-            .await,
+        run(
+            outsider_id,
+            "create_project_milestone",
+            Target::Item(ItemRef::Id(ItemId::Project(p1)), None),
+            store.create_project_milestone(&outsider, p1, MilestoneName::parse("Nope")?),
+        )
+        .await,
         Err(StoreError::NotFound { what: "item" })
     ));
-    store.set_admin_grants_only(false);
 
     // Idempotency replay on create and hosted replay scope check.
     let keyed = WriteCtx {
@@ -194,7 +197,6 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(second.replayed);
     assert_eq!(second.value, first.value);
     assert_eq!(second.events.len(), 0);
-    store.set_admin_grants_only(true);
     let scoped = run(
         owner_id,
         "create_project_milestone",
