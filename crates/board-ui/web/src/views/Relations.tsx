@@ -22,9 +22,9 @@ import "./panelStyles";
 import { capped } from "./capped";
 import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import { dismissPending, onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
+import type { BoardSlugs } from "./boardSlugs";
 import { TaskReference } from "./TaskReference";
-import { knownBoardName } from "./BoardPicker";
-import { useBoardLabel } from "./Activity";
+import { knownBoard } from "./BoardPicker";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -39,7 +39,7 @@ export interface RelationsProps {
   addressBoard?: string;
   boardId: string;
   /** Another board's slug, when known. */
-  boardSlug: (board: string, field?: "slug" | "name") => string | undefined;
+  boardSlug: BoardSlugs;
   /** This task's number. */
   number: number;
   /** The daemon has `task.cross_board_dependencies`: dependents may move to another board's canonical. */
@@ -208,6 +208,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     if (lists.known) return lists.duplicateOf;
     return card()?.duplicate_of;
   };
+  const boardDetails = (id: string) => knownBoard(p.rpc, id) ?? p.boardSlug.identity?.(id);
   const name = (item: { board_id: string; number: number }): string => relatedRef(item, p.boardId, p.boardSlug);
   // The pickers: a title search, this board's matches first; a pick is
   // named as typed would be (`#12` here, `board#12` elsewhere).
@@ -286,15 +287,13 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
       });
   };
 
-  const boardLabel = useBoardLabel();
-  const otherName = (id: string): string => boardLabel(id, knownBoardName(p.rpc, id) ?? p.boardSlug(id, "name") ?? slugOf(id) ?? "") || "Another board";
   const Row = (q: { item: Omit<RelatedItem, "title"> & { title?: string }; kind: string; remove?: () => void }): JSX.Element => (
     <ColumnRow testid="rel-entry" data={{ kind: q.kind, ref: name(q.item), done: q.item.status_category === "done" }}
       disabled={busy() || frozen()} readOnly={p.readOnly()} remove={q.remove ? {
       label: redactText(`Unrelate ${name(q.item)}`), testid: "rel-remove", click: q.remove,
     } : undefined}>
       <TaskReference href={href(q.item)} reference={q.item.board_id === p.boardId ? p.slug() + name(q.item) : name(q.item)}
-        title={q.item.title} board={q.item.board_id === p.boardId ? undefined : otherName(q.item.board_id)}
+        title={q.item.title} board={q.item.board_id === p.boardId ? undefined : boardDetails(q.item.board_id) ?? null}
         category={q.item.status_category} status={q.item.status_category === "unknown" ? undefined : q.item.status_category} testid="rel-link" />
     </ColumnRow>
   );

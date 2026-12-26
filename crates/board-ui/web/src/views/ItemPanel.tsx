@@ -9,12 +9,14 @@
 import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { Button, IconButton } from "../ui/Button";
 import { Notice } from "../ui/Notice";
-import { BoardsIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, navIcon, PlusIcon } from "../ui/icons";
+import type { BoardSlugs } from "./boardSlugs";
+import { boardMark } from "./BoardMark";
+import { ChevronDownIcon, ChevronRightIcon, CloseIcon, navIcon, PlusIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { Tooltip } from "../ui/Tooltip";
 import { isApiError, newIdempotencyKey } from "../api/client";
 import type { ConnectionState } from "../api/sse";
-import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, MOVE_BOARD_FEATURE, type Rpc, type StatusCategory, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
+import { type Agent, type AgentRef, type BoardSummary, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, MOVE_BOARD_FEATURE, type Rpc, type StatusCategory, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
 import { type DescribeContext, type Described, describeEvent, readChanges } from "../history";
 import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../store/feed";
 import { groupFeed, stableRows, type FeedGroup as Group, type FeedRow } from "../store/feedGroups";
@@ -90,7 +92,7 @@ export interface ItemPanelProps {
   routeSlug?: string;
   waitingSlug?: string;
   slug: () => string;
-  boardName: () => string | undefined;
+  board: () => BoardSummary | null;
   /** The board view's kind (links to related items stay in it). */
   kind: "task" | "project";
   rpc: Rpc;
@@ -134,7 +136,7 @@ export interface ItemPanelProps {
   /** Whether the daemon has task relations (manifest `item.relations`): the lazy Relations section. */
   relations?: boolean;
   /** Another board's slug, when known (links to related tasks there). */
-  boardSlug?: (board: string, field?: "slug" | "name") => string | undefined;
+  boardSlug?: BoardSlugs;
   /**
    * The daemon's manifest features, read here rather than in the view so
    * the first load stays as small as it is: `item.move_board` shows "Move to
@@ -345,7 +347,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
         presenceOf: (agent) => (props.presence ? (props.presence.get(agent.id) ?? agent.presence) : undefined),
       }
     : undefined;
-  const boardSlug: NonNullable<ItemPanelProps["boardSlug"]> = (board, field) => props.boardSlug?.(board, field);
+  const boardSlug: BoardSlugs = props.boardSlug ?? (() => undefined);
   let reportedDeleted = false;
   let reportedReplaced = false;
   onCleanup(() => {
@@ -719,7 +721,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       >
         <PageHeader
           slug={props.slug()}
-          boardName={redactText(props.boardName() ?? props.slug())}
+          board={props.board()}
           addressBoard={props.addressBoard}
           boardHref={boardHash(addressBoard(), props.kind)}
           blocked={blocked()}
@@ -1416,8 +1418,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     if (!scalePoints(scale()).includes(points)) return `${points} (off the scale)`;
     return scale() === "tshirt" ? estimateLabel(scale(), points) : `${points} ${points === 1 ? "point" : "points"}`;
   };
-  const boardName = (): string => redactText(props.boardName() ?? props.slug());
-  const boardRow = (): JSX.Element => <PropertyValue icon={BoardsIcon} text={boardName()} />;
+  const boardName = (): string => redactText(props.board()?.name ?? "");
+  const boardRow = (): JSX.Element => <PropertyValue icon={() => boardMark(props.board())} text={boardName()} />;
   const dueRow = (): JSX.Element => <PropertyValue icon={CalendarIcon} text={dueText()} />;
   const subscriberUnavailable = () => props.agents() === undefined;
   const PropButton = (b: { kind: PropertyRow; label: string; testid: string; unset?: boolean; disabled?: boolean; children: JSX.Element }): JSX.Element => (

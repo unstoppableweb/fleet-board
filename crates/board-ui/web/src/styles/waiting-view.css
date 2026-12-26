@@ -108,6 +108,7 @@
   white-space: nowrap;
 }
 
+.waiting-row-ref > .entity-icon { margin-inline-end: var(--space-tight); }
 .waiting-row-number,
 .waiting-row-age {
   flex: none;

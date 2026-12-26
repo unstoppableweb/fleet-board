@@ -3086,7 +3086,7 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (167,901 B cap)").toBeLessThanOrEqual(167_901);
+  expect(content, "task content, gzipped (168,052 B cap)").toBeLessThanOrEqual(168_052);
   expect(itemPanelChunk, "ItemPanel chunk must be measured").toBeGreaterThan(0);
   expect(itemPanelChunk, "ItemPanel chunk, gzipped").toBeLessThanOrEqual(41_984);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
@@ -3171,4 +3171,66 @@ test("Escape during text composition keeps editors open", async ({ page }) => {
   await expect(duePopover).toHaveCount(0);
 
   expect(errors).toEqual([]);
+});
+
+test("the task breadcrumb and Board property share the board appearance", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "delivery", { name: "Delivery" });
+  const { item } = await createTask(state, board, "Prepare release");
+  await rpc(state, "update_board", { board, icon: "rocket", color: "#12ab34" });
+  await openItem(page, state, board, item.number);
+  const headerMark = page.locator("h1 .entity-icon");
+  await expect(headerMark.locator("path").first()).not.toHaveAttribute("d", "M6 5v11M12 5v6M18 5v14");
+  const drawing = await headerMark.locator("path").first().getAttribute("d");
+  for (const place of [page.getByTestId("page-crumb-board"), page.getByTestId("item-board")]) {
+    await expect(place).toHaveText("Delivery");
+    const mark = place.locator(".entity-icon");
+    await expect(mark).toHaveAttribute("style", /#12ab34/);
+    await expect(mark.locator("path").first()).toHaveAttribute("d", drawing!);
+  }
+});
+
+test("a dependency follows the renamed board with stale appearance data", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "delivery");
+  const other = await createBoard(state, "operations", { name: "Operations" });
+  const renamed = `${other}-new`;
+  const { item } = await createTask(state, board, "Prepare release");
+  const { item: peer } = await createTask(state, other, "Prepare cluster");
+  await rpc(state, "update_item", { item: item.id, add_dependencies: [peer.id] });
+  await rpc(state, "update_board", { board: other, slug: renamed, icon: "rocket", color: "#12ab34" });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method !== "list_boards" && !(method === "get_board" && params.board === peer.board_id)) return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    const entry = method === "list_boards"
+      ? json.result.items.find((entry: { id: string }) => entry.id === peer.board_id)
+      : json.result.board;
+    if (entry) entry.slug = other;
+    await route.fulfill({ response, json });
+  });
+  await openItem(page, state, board, item.number);
+  const dep = page.getByTestId("dep-entry");
+  await expect(dep.getByTestId("dep-link").locator(".entity-icon")).toHaveAttribute("style", /#12ab34/);
+  await expect(dep).toHaveAttribute("data-ref", `${renamed}#${peer.number}`);
+  await expect(dep.getByTestId("dep-link")).toHaveAttribute("href", `#/b/${peer.board_id}/i/${peer.number}`);
+});
+
+test("following a same-board dependency keeps the board search", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "same-board-dep");
+  const { item } = await createTask(state, board, "Prepare release");
+  const { item: dep } = await createTask(state, board, "Prepare release notes");
+  await rpc(state, "update_item", { item: item.id, add_dependencies: [dep.id] });
+  await openBoard(page, state, board);
+  const search = page.getByTestId("board-search");
+  await search.fill("Prepare");
+  await expect(page).toHaveURL(/\?q=Prepare$/);
+  await page.locator(`article.card[data-ref="${board}#${item.number}"]`).click();
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true");
+  await page.getByTestId("dep-entry").getByTestId("dep-link").click();
+  await expect(itemPanel(page).getByTestId("item-title")).toHaveText("Prepare release notes");
+  await expect(search).toHaveValue("Prepare");
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/i/${dep.number}\\?q=Prepare$`));
 });
