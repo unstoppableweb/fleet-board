@@ -1,16 +1,19 @@
 use std::sync::Arc;
 
 use board_core::{
-    AgentLookup, ConflictReason, EventBody, Fingerprint, IdempotencyKey, ItemChange, ItemId,
-    ItemKind, ItemRef, MilestoneCounts, MilestoneName, PageRequest, ProjectId, StatusCategory,
-    SubscriptionLevel, WaitingQuestion,
+    ActorRef, AgentKind, AgentLookup, AgentName, AgentRef, ConflictReason, EventBody, Fingerprint,
+    IdempotencyKey, ItemChange, ItemId, ItemKind, ItemRef, MilestoneCounts, MilestoneName,
+    PageRequest, ProjectId, StatusCategory, SubscriptionLevel, Timestamp, TokenDigest,
+    WaitingQuestion,
     input::{ItemPatch, MoveTo, Position, Precondition, SetOwner, SetWaiting},
     limits,
 };
 
-use super::{CaseResult, context, context_as, item_input, make_board};
+use super::{
+    CaseResult, attachments::attachment_input, context, context_as, item_input, make_board,
+};
 use crate::{
-    EventFilter, Idempotency, Store, StoreError, WriteCtx,
+    EventFilter, Idempotency, NewAgent, Store, StoreError, WriteCtx,
     write_scope::{Target, run},
 };
 
@@ -1293,7 +1296,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     let noop_set_ms = run(
         member_id,
         "set_task_milestone",
-        clear_target,
+        clear_target.clone(),
         store.set_task_milestone(
             &member,
             t_clear_replay,
@@ -1486,7 +1489,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     let moved_after_del = run(
         member_id,
         "set_task_milestone",
-        move_replay_target,
+        move_replay_target.clone(),
         store.set_task_milestone(
             &move_replay_key,
             t_moved_replay,
@@ -1555,6 +1558,22 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
 
     // After membership removal, both replays are refused.
     store.set_admin_grants_only(false);
+    let b_hidden = make_board(&store, "ms-hidden-proj", 88).await?.board.id;
+    store
+        .add_member(&owner, b_hidden, AgentLookup::Id(member_id), None)
+        .await?;
+    store
+        .move_item_board(
+            &owner,
+            ItemId::Task(t_moved_replay),
+            b_hidden,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            limits::ATTACHMENT_QUOTA_BYTES_DEFAULT,
+        )
+        .await?;
     store
         .remove_member(&owner, board, AgentLookup::Id(member_id), false)
         .await?;
@@ -1563,8 +1582,34 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         run(
             member_id,
             "set_task_milestone",
-            set_target,
+            set_target.clone(),
             store.lookup_scoped_idempotency(&set_key),
+        )
+        .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert!(matches!(
+        run(
+            member_id,
+            "set_task_milestone",
+            set_target.clone(),
+            store.set_task_milestone(&set_key, t1, p1, Some(m2.id), Precondition::default()),
+        )
+        .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert!(matches!(
+        run(
+            member_id,
+            "set_task_milestone",
+            move_replay_target,
+            store.set_task_milestone(
+                &move_replay_key,
+                t_moved_replay,
+                p1,
+                Some(m2.id),
+                Precondition::default(),
+            ),
         )
         .await,
         Err(StoreError::NotFound { what: "item" })
@@ -1626,7 +1671,233 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
             .map(|m| (m.id, m.name.as_str())),
         Some((m2.id, "(deleted milestone)"))
     );
+    let set_after_proj = run(
+        member_id,
+        "set_task_milestone",
+        set_target.clone(),
+        store.set_task_milestone(&set_key, t1, p1, Some(m2.id), Precondition::default()),
+    )
+    .await?;
+    assert!(set_after_proj.replayed);
+    assert!(set_after_proj.value.project_id.is_none());
+    assert_eq!(
+        set_after_proj
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "(deleted milestone)"))
+    );
+    let clear_ms_after_proj = run(
+        member_id,
+        "set_task_milestone",
+        clear_target,
+        store.set_task_milestone(
+            &clear_key,
+            t_clear_replay,
+            p1,
+            None,
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert!(clear_ms_after_proj.replayed);
+    assert!(clear_ms_after_proj.value.project_id.is_none());
+    assert!(clear_ms_after_proj.value.milestone.is_none());
+
     store.set_admin_grants_only(false);
+    store
+        .remove_member(&owner, board, AgentLookup::Id(member_id), false)
+        .await?;
+    store.set_admin_grants_only(true);
+    assert!(matches!(
+        run(
+            member_id,
+            "set_task_milestone",
+            set_target.clone(),
+            store.set_task_milestone(&set_key, t1, p1, Some(m2.id), Precondition::default()),
+        )
+        .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    store.set_admin_grants_only(false);
+    store
+        .add_member(&owner, board, AgentLookup::Id(member_id), None)
+        .await?;
+    store
+        .delete_item(
+            &owner,
+            ItemId::Task(t1),
+            false,
+            false,
+            Precondition::default(),
+        )
+        .await?;
+    store.set_admin_grants_only(true);
+    assert!(matches!(
+        run(
+            member_id,
+            "set_task_milestone",
+            set_target,
+            store.set_task_milestone(&set_key, t1, p1, Some(m2.id), Precondition::default()),
+        )
+        .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    store.set_admin_grants_only(false);
+
+    let t_exp = match store
+        .create_item(
+            &owner,
+            make_task("TExpMarker", Some(active_st), Some(p2))?,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id
+    {
+        ItemId::Task(id) => id,
+        ItemId::Project(_) => return Err(StoreError::Invalid("expected task".into())),
+    };
+    store
+        .set_task_milestone(&owner, t_exp, p2, Some(p2_m.id), Precondition::default())
+        .await?;
+    let base_now = Timestamp::now().0;
+    let exp_digest = TokenDigest::new([77; 32]);
+    let admin_base = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let exp_agent = store
+        .register_agent(
+            &admin_base,
+            NewAgent {
+                name: AgentName::parse("ms-exp-target")?,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+                parent: None,
+                ttl_secs: Some(60),
+            },
+            exp_digest,
+        )
+        .await?
+        .value;
+    let exp_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef {
+                id: exp_agent.id,
+                name: exp_agent.name,
+                presence: None,
+            },
+            token_digest: exp_digest,
+        },
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    store.join_board(&exp_ctx, board).await?;
+    let owner_base = WriteCtx {
+        now: Timestamp(base_now),
+        ..owner.clone()
+    };
+    store
+        .set_waiting(
+            &owner_base,
+            ItemId::Task(t_exp),
+            SetWaiting {
+                agent: exp_agent.id,
+                question: WaitingQuestion::parse("ready?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let admin_sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + 60_000),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let swept = store.expire_agents(&admin_sweep, 10).await?;
+    let exp_card_after = store.get_item(ItemId::Task(t_exp)).await?.value.card;
+    let exp_event_card = swept
+        .events
+        .iter()
+        .find_map(|ev| match &ev.body {
+            EventBody::ItemUpdated {
+                item,
+                changes: Some(changes),
+                ..
+            } if item.id == ItemId::Task(t_exp)
+                && changes.iter().any(|c| {
+                    matches!(
+                        c,
+                        ItemChange::WaitingOn {
+                            target_expired: true,
+                            ..
+                        }
+                    )
+                }) =>
+            {
+                Some(item)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| StoreError::Internal("missing target_expired event".into()))?;
+    assert_eq!(exp_event_card.milestone, exp_card_after.milestone);
+    assert_eq!(
+        exp_event_card
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((p2_m.id, p2_m.name.as_str()))
+    );
+
+    let att_added = store
+        .add_attachment(
+            &owner,
+            attachment_input(
+                ItemId::Task(t_exp),
+                None,
+                "ms-att",
+                "note.txt",
+                8,
+                limits::ATTACHMENT_QUOTA_BYTES_DEFAULT,
+                None,
+            )?,
+        )
+        .await?;
+    let att_read = store.get_item(ItemId::Task(t_exp)).await?.value.card;
+    let att_add_card = att_added
+        .events
+        .iter()
+        .find_map(|ev| match &ev.body {
+            EventBody::AttachmentAdded { item, .. } => Some(item),
+            _ => None,
+        })
+        .ok_or_else(|| StoreError::Internal("missing attachment_added event".into()))?;
+    assert_eq!(att_add_card.milestone, att_read.milestone);
+    let att_removed = store
+        .delete_attachment(&owner, att_added.value.id, None)
+        .await?;
+    let att_del_card = att_removed
+        .events
+        .iter()
+        .find_map(|ev| match &ev.body {
+            EventBody::AttachmentRemoved { item, .. } => Some(item),
+            _ => None,
+        })
+        .ok_or_else(|| StoreError::Internal("missing attachment_removed event".into()))?;
+    assert_eq!(att_del_card.milestone, att_read.milestone);
     Ok(())
 }
 

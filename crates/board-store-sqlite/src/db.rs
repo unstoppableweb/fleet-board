@@ -2205,6 +2205,11 @@ impl Mutation<'_> {
             {
                 project_status_category(self.conn, item)?;
             }
+            EventBody::ItemUpdated { item, .. }
+            | EventBody::AttachmentAdded { item, .. }
+            | EventBody::AttachmentRemoved { item, .. } => {
+                crate::milestones::project_milestones(self.conn, [item])?;
+            }
             _ => {}
         }
         let mut body_json = serde_json::to_value(&body).map_err(json_error)?;
