@@ -28,8 +28,10 @@ node lint/check-disables.mjs   # disable comments against the allowlist
 | `declaration-property-value-allowed-list` | `z-index` from `--z-index-*`; `box-shadow` from `--shadow-*`/`--effect-*`; radii from `--radius-*`; margin, padding and gaps from `--space-*` (or `0`, `auto`); `font-size` from `--text-*`, `font-weight` from `--font-weight-*`, `font-family` from `--font-sans`/`--font-mono`, `line-height` from `--text-*--line-height` (or `inherit`, `normal`, and `1` to center a glyph), and the `font` shorthand built from those (or `inherit`) |
 | `declaration-property-value-disallowed-list` | no `transition: all`: name the property that moves |
 
-`tokens.css` and the legacy layer (`legacy.css`) are where values are
-written, so these rules skip them.
+`tokens.css`, the reference roles used only by the catalogue
+(`catalogue-tokens.css`), and the legacy layer (`legacy.css`) are where
+values are written, so these rules skip them. Move a reference role's
+definitions to `tokens.css` when an app component adopts it.
 
 **TSX** (`src/**/*.{ts,tsx}`, ESLint, `lint/eslint.config.mjs`):
 

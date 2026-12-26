@@ -1,3 +1,4 @@
+import { createItem, setPriority } from "./boardWrites";
 import { describe, expect, it, vi } from "vitest";
 import type {
   Board,
@@ -657,7 +658,7 @@ describe("BoardController reconciliation", () => {
         { status: status(todo, 0), items: [held], total: 1 },
         { status: status(doing, 1), total: 0 },
       ]));
-      const creating = controller.createItem({ title: "New work", status: todo, position: "top" }, "create-key-1");
+      const creating = createItem(controller, { title: "New work", status: todo, position: "top" }, "create-key-1");
       const call = fake.calls.find((pending) => pending.method === "create_item");
       // The view's board (by id, once loaded) and kind, and the caller's key in the request's meta.
       expect(call?.params).toEqual({ title: "New work", status: todo, position: "top", board: boardId, kind: "task" });
@@ -679,7 +680,7 @@ describe("BoardController reconciliation", () => {
       expect(controller.store.columnIds(todo), order).toEqual([created.id, held.id]);
       expect(controller.store.total(todo), order).toBe(2);
       // A retry under the same key replays the same answer: nothing changes.
-      const replaying = controller.createItem({ title: "New work", status: todo, position: "top" }, "create-key-1");
+      const replaying = createItem(controller, { title: "New work", status: todo, position: "top" }, "create-key-1");
       fake.resolve("create_item", { ...answer, replayed: true });
       expect((await replaying).ok).toBe(true);
       expect(controller.store.columnIds(todo), order).toEqual([created.id, held.id]);
@@ -691,7 +692,7 @@ describe("BoardController reconciliation", () => {
     const fake = deferredRpc();
     const controller = await loadedController(fake, snapshot(boardA, 1, [{ status: status(todo, 0), total: 0 }]));
     controller.store.applyMembership(true, 1);
-    const creating = controller.createItem({ title: "New work" }, "create-key-2");
+    const creating = createItem(controller, { title: "New work" }, "create-key-2");
     fake.reject("create_item", { code: "conflict", message: "not a member", details: { reason: "not_a_member" } });
     const result = await creating;
     expect(result.ok === false && result.notMember).toBe(true);
@@ -2054,7 +2055,7 @@ describe("BoardController priority quick picker", () => {
 
   it("shows a set at once under its key; the newest version wins over it once it settles, in any order", async () => {
     const { fake, controller, id } = await prioritized();
-    const setting = controller.setPriority(id, "high", "ui-key-1", shown(controller, id)?.version ?? 0);
+    const setting = setPriority(controller, id, "high", "ui-key-1", shown(controller, id)?.version ?? 0);
     expect(shown(controller, id)).toEqual({ priority: "high", version: 1 });
     expect(fake.calls.find((call) => call.method === "update_item")).toMatchObject({ params: { item: id, priority: "high" }, meta: { idempotency_key: "ui-key-1" } });
     // The write's own event, then a competing newer one: the set stays shown while in flight.
@@ -2067,15 +2068,15 @@ describe("BoardController priority quick picker", () => {
     expect(shown(controller, id)).toEqual({ priority: "urgent", version: 3 });
 
     // An answer ahead of the stream applies; its late event, and an older one, change nothing.
-    const again = controller.setPriority(id, "low", "ui-key-2", shown(controller, id)?.version ?? 0);
+    const again = setPriority(controller, id, "low", "ui-key-2", shown(controller, id)?.version ?? 0);
     fake.resolve("update_item", written(card("tsk_1", todo, "a0", 4, { priority: "low" }), 4));
     await again;
     controller.applyEvent(event(boardA, 4, "item_updated", { item: card("tsk_1", todo, "a0", 4, { priority: "low" }), fields: ["priority"] }));
     controller.applyEvent(event(boardA, 5, "item_updated", { item: card("tsk_1", todo, "a0", 3, { priority: "urgent" }), fields: ["priority"] }));
     expect(shown(controller, id)).toEqual({ priority: "low", version: 4 });
     // A later set of the same card takes over from an earlier one still in flight.
-    const first = controller.setPriority(id, "medium", "ui-key-3", shown(controller, id)?.version ?? 0);
-    const second = controller.setPriority(id, "urgent", "ui-key-4", shown(controller, id)?.version ?? 0);
+    const first = setPriority(controller, id, "medium", "ui-key-3", shown(controller, id)?.version ?? 0);
+    const second = setPriority(controller, id, "urgent", "ui-key-4", shown(controller, id)?.version ?? 0);
     fake.resolve("update_item", written(card("tsk_1", todo, "a0", 5, { priority: "medium" }), 6));
     await first;
     expect(shown(controller, id)).toEqual({ priority: "urgent", version: 5 });
@@ -2086,12 +2087,12 @@ describe("BoardController priority quick picker", () => {
 
   it("rolls a refused set back to the newest priority the board knows", async () => {
     const { fake, controller, id } = await prioritized();
-    const refused = controller.setPriority(id, "high", "ui-key-1", shown(controller, id)?.version ?? 0);
+    const refused = setPriority(controller, id, "high", "ui-key-1", shown(controller, id)?.version ?? 0);
     fake.reject("update_item", { code: "invalid_request", message: "no", retryable: false });
     expect(await refused).toMatchObject({ ok: false });
     expect(shown(controller, id)).toEqual({ priority: "none", version: 1 });
     // Another agent's change while the refused set was in flight is what shows after it.
-    const raced = controller.setPriority(id, "urgent", "ui-key-2", shown(controller, id)?.version ?? 0);
+    const raced = setPriority(controller, id, "urgent", "ui-key-2", shown(controller, id)?.version ?? 0);
     controller.applyEvent(event(boardA, 2, "item_updated", { item: card("tsk_1", todo, "a0", 2, { priority: "low" }), fields: ["priority"] }));
     expect(shown(controller, id)).toEqual({ priority: "urgent", version: 2 });
     fake.reject("update_item", { code: "conflict", message: "call join_board", details: { reason: "not_a_member", board: boardId }, retryable: false });

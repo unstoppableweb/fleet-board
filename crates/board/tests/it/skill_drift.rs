@@ -66,6 +66,7 @@ fn help_text(path: &[String]) -> String {
         .arg("--help")
         .env("BOARD_HOME", home.path())
         .env_remove("BOARDD_BIN")
+        .env_remove("FLEET_SESSION_ID")
         .output()
         .expect("run board --help");
     assert!(

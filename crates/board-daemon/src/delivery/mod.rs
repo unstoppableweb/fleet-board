@@ -121,6 +121,7 @@ fn remaining(
 }
 
 /// One attempt of a payload that holds no comment text (a channel probe).
+/// A stale handoff returns [`Attempt::Wait`] so the probe records no failure.
 /// `Err`: a child of the attempt is not reaped within the bound, so the
 /// probe records nothing ([`Halt::Unreaped`]).
 #[expect(
@@ -151,10 +152,7 @@ async fn attempt(
     )
     .await
     .or_else(|halt| match halt {
-        Halt::Stale if check.hosted_deadline.is_some() => Ok(Attempt::Wait),
-        Halt::Stale => Ok(Attempt::retry(channels::failure(
-            DeliveryFailureReason::Network,
-        ))),
+        Halt::Stale => Ok(Attempt::Wait),
         Halt::Unreaped(overdue) => Err(overdue),
     })
 }
@@ -401,7 +399,9 @@ impl SendCheck<'_> {
 
 /// The disable epochs of the agents, kept in memory by the daemon. A disable
 /// raises its agent's epoch, and marks it pending, before its store commit;
-/// it ends pending when the store call returns. The delivery worker notes
+/// it ends pending when the store call returns. An `update_agent` channel
+/// removal or replacement raises the same epoch and holds it pending until
+/// its store call returns. The delivery worker notes
 /// the epoch, once no disable is pending, before it reads the agent's state
 /// in the store, and [`SendCheck`] compares it at each hand-off: so a disable
 /// that commits after that read is seen there, with no await. A restart
@@ -472,8 +472,8 @@ impl Disables {
         self.entries().keys().copied().collect()
     }
 
-    /// Starts one disable of `agent`, before its store call. Drop the guard
-    /// when the store call returns, committed or not.
+    /// Starts one disable or channel removal or replacement of `agent`, before
+    /// its store call. Drop the guard when the store call returns, committed or not.
     pub(crate) fn begin(&self, agent: AgentId) -> DisableGuard {
         let hold = self.hold(agent);
         hold.epochs().raise(1);

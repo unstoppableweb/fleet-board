@@ -1,4 +1,5 @@
-import { kindOfId, type ItemDetail, type MessageRef } from "../api/types";
+import { isApiError } from "../api/client";
+import { kindOfId, type ItemDetail, type Message, type MessageId, type MessageRef } from "../api/types";
 import { boardHash, itemHash } from "../route";
 import type { InboxController } from "./inboxController";
 
@@ -76,5 +77,45 @@ function createDetails(controller: InboxController) {
     return { href: boardHash(slug, kind), label: slug };
   }
 
-  return { senderName, refLink };
+  /** The full message, once `open` has read it. */
+  function message(id: MessageId): Message | undefined {
+    if (!controller.store.isRemoved(id)) return controller.bodies.get(id);
+  }
+
+  /** Opens a message: `read_messages` returns it whole and marks it read. */
+  async function open(id: MessageId): Promise<Message | undefined> {
+    if (controller.isDisposed) return undefined;
+    const accessEpoch = controller.accessEpoch;
+    const result = await controller.call("read_messages", { ids: [id] }).catch((error: unknown) => {
+      if (accessEpoch === controller.accessEpoch && isMissingOrDenied(error) && controller.bodies.delete(id)) controller.store.changed();
+      throw error;
+    });
+    if (controller.isDisposed || accessEpoch !== controller.accessEpoch) return undefined;
+    const message = result.messages.find((m) => m.id === id);
+    if (message && !controller.store.isRemoved(id)) controller.bodies.set(id, message);
+    else controller.bodies.delete(id);
+    // `inbox_cursor` is present only when the read changed something: an
+    // already read message is not counted down again.
+    if (result.inbox_cursor !== undefined) {
+      const newly = result.messages.filter((m) => !controller.store.isRead(m.id)).map((m) => m.id);
+      controller.store.markRead(newly, message?.read_at ?? controller.now());
+    }
+    controller.store.changed();
+    return message;
+  }
+
+  /** "Mark all read": `mark_read { all: true }`. */
+  async function markAllRead(): Promise<void> {
+    if (controller.isDisposed) return;
+    const epoch = controller.snapshotEpoch;
+    const result = await controller.call("mark_read", { all: true });
+    if (epoch !== controller.snapshotEpoch) return;
+    controller.store.markRead(result.ids, controller.now());
+  }
+
+  return { senderName, refLink, message, open, markAllRead };
+}
+
+function isMissingOrDenied(error: unknown): boolean {
+  return isApiError(error) && (error.code === "forbidden" || error.code === "not_found" || error.code === "unauthorized");
 }

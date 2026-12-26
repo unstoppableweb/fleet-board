@@ -4,6 +4,7 @@
 import { createSignal, For, type JSX } from "solid-js";
 import { render } from "solid-js/web";
 import "../../styles/tokens.css";
+import "../../styles/catalogue-tokens.css";
 import { Button, IconButton } from "../Button";
 import { Chip, SegmentedChip } from "../Chip";
 import { Combobox } from "../Combobox";

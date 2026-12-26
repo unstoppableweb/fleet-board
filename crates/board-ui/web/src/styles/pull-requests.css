@@ -83,13 +83,6 @@ a.pr-chip:focus-visible {
   width: 420px;
 }
 
-/* A ref in a header dropdown's rows (Find PR's results, what waits on you). */
-.find-ref {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--fg-secondary);
-}
-
 /* Dependencies: the card's "blocked by N" and the panel's list. */
 .blocked-badge {
   flex: none;

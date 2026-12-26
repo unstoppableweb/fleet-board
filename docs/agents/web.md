@@ -203,8 +203,9 @@ Two growth guards follow:
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
   The cap uses the measured total with the board picker (385,263 B), plus
-  100 B of room, over main's 380,460 B total and 167,053 B task content
-  with hosted inbox recovery. The earlier access-end signal build
+  100 B of room, over main's first-load trim build (380,609 B, +149 B split
+  overhead over hosted inbox recovery's 380,460 B and 167,053 B task
+  content). The earlier access-end signal build
   measured 380,082 B total and 166,775 B for task content. The shared right
   column measured 379,945 B. The board identity build measured 376,698 B and
   used a cap of 376,798 B. Before board identity, main measured 371,832 B.
