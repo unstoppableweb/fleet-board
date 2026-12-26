@@ -3086,7 +3086,7 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (168,097 B cap)").toBeLessThanOrEqual(168_097);
+  expect(content, "task content, gzipped (168,065 B cap)").toBeLessThanOrEqual(168_065);
   expect(itemPanelChunk, "ItemPanel chunk must be measured").toBeGreaterThan(0);
   expect(itemPanelChunk, "ItemPanel chunk, gzipped").toBeLessThanOrEqual(41_984);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
@@ -3137,4 +3137,22 @@ test("a dependency follows the renamed board with stale appearance data", async 
   await expect(dep.getByTestId("dep-link").locator(".entity-icon")).toHaveAttribute("style", /#12ab34/);
   await expect(dep).toHaveAttribute("data-ref", `${renamed}#${peer.number}`);
   await expect(dep.getByTestId("dep-link")).toHaveAttribute("href", `#/b/${peer.board_id}/i/${peer.number}`);
+});
+
+test("following a same-board dependency keeps the board search", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "same-board-dep");
+  const { item } = await createTask(state, board, "Prepare release");
+  const { item: dep } = await createTask(state, board, "Prepare release notes");
+  await rpc(state, "update_item", { item: item.id, add_dependencies: [dep.id] });
+  await openBoard(page, state, board);
+  const search = page.getByTestId("board-search");
+  await search.fill("Prepare");
+  await expect(page).toHaveURL(/\?q=Prepare$/);
+  await page.locator(`article.card[data-ref="${board}#${item.number}"]`).click();
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true");
+  await page.getByTestId("dep-entry").getByTestId("dep-link").click();
+  await expect(itemPanel(page).getByTestId("item-title")).toHaveText("Prepare release notes");
+  await expect(search).toHaveValue("Prepare");
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/i/${dep.number}\\?q=Prepare$`));
 });
