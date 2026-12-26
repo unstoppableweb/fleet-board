@@ -12,7 +12,6 @@
 import { createMemo, createSignal, For, Show, type Accessor, type JSX } from "solid-js";
 import { recipientIds, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { listAgents } from "../store/agents";
-import { observeItems } from "../store/observeBoards";
 import { itemHash } from "../route";
 import { askedBy } from "../store/waiting";
 import { forRecipient, questionCount } from "../store/selectedWait";
@@ -188,7 +187,7 @@ export default function WaitingList(props: { waiting: WaitingUi; close: () => vo
   // typed draft (nothing to keep otherwise: an untouched form just goes) and the list is
   // complete (an item past the page shown may still be waiting).
   const self = (): string => props.waiting.feed.self;
-  const live = createMemo(() => new Map(observeItems(props.waiting.feed.rpc, feed().items).map((item) => forRecipient(item, self()))
+  const live = createMemo(() => new Map(feed().items.map((item) => (props.waiting.client.shownBoards?.add(item.board_id), forRecipient(item, self())))
     .sort((left, right) => (right.waiting_since ?? 0) - (left.waiting_since ?? 0)).map((item) => [item.id, item])));
   const kept = createMemo(() => {
     const out = new Map<string, OpenForm>();

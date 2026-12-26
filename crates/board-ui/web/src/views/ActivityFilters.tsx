@@ -2,7 +2,6 @@ import { createSignal, onCleanup, type JSX } from "solid-js";
 import { errorCode } from "../api/client";
 import { TITLE_SEARCH_FEATURE, type BoardSummary, type PageToken, type Rpc } from "../api/types";
 import { redactText } from "../safeLinks";
-import { observeItems } from "../store/observeBoards";
 import { Combobox } from "../ui/Combobox";
 import type { MenuItem } from "../ui/Menu";
 
@@ -94,7 +93,7 @@ export function ProjectActivityFilter(props: {
       });
       signal.throwIfAborted();
       if (result?.item.kind === "project") {
-        observeItems(props.rpc, [result.item]).forEach(add);
+        add(result.item);
         return rows;
       }
     }
@@ -104,7 +103,7 @@ export function ProjectActivityFilter(props: {
       for (let page = 0; page < 5 && rows.length < end; page += 1) {
         const result = await props.rpc("find_items", { title, kind: "project", limit: end - rows.length, after }, signal);
         signal.throwIfAborted();
-        observeItems(props.rpc, result.items).forEach(add);
+        result.items.forEach(add);
         after = result.next;
         if (after === undefined) break;
       }

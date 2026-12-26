@@ -102,6 +102,12 @@ export function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export function anySignal(first: AbortSignal | undefined, second: AbortSignal): AbortSignal;
+export function anySignal(first?: AbortSignal, second?: AbortSignal): AbortSignal | undefined;
+export function anySignal(first?: AbortSignal, second?: AbortSignal): AbortSignal | undefined {
+  return first && second && typeof AbortSignal.any === "function" ? AbortSignal.any([first, second]) : first ?? second;
+}
+
 /** A fresh idempotency key: printable ASCII, no spaces, at most 128 characters. */
 export function newIdempotencyKey(): string {
   const c = globalThis.crypto;
@@ -277,6 +283,7 @@ export class ApiClient {
    * older than what it learned since.
    */
   onUnread: ((count: number, request: number) => void) | null = null;
+  shownBoards: Set<string> | null = null;
   private sentCount = 0;
 
   constructor(token: string) {
@@ -305,7 +312,7 @@ export class ApiClient {
    * its query budget is sent again after a jittered wait
    * (`queryStopRetryDelay`); the caller sees only the last answer.
    */
-  readonly rpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
+  readonly #rawRpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
     const body = JSON.stringify(meta === undefined ? { method, params } : { method, params, meta });
     const readUnread = method !== "inbox_after" && method !== "events_after";
     const once = (): Promise<ResultOf<M>> =>
@@ -321,6 +328,13 @@ export class ApiClient {
       }
     }
   };
+  readonly rpc: Rpc = async <M extends MethodName>(...args: [M, ParamsOf<M>, AbortSignal?, RequestMeta?]): Promise<ResultOf<M>> => {
+    const result = await this.#rawRpc(...args);
+    if (this.shownBoards && !args[2]?.aborted) observeReply(this.shownBoards, args[0], result);
+    return result;
+  };
+  readonly compareBoardsPage = (params: ParamsOf<"list_boards">, signal?: AbortSignal) => this.#rawRpc("list_boards", params, signal);
+  readonly waitingFeedRead = <M extends "find_items" | "get_board">(method: M, params: ParamsOf<M>, signal?: AbortSignal) => this.#rawRpc(method, params, signal);
 
   /**
    * Uploads one file (`PUT /api/v1/attachments`, the raw bytes as the body)
@@ -412,4 +426,18 @@ async function readJson(response: Response): Promise<unknown> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+function observeReply(shown: Set<string>, method: MethodName, result: unknown): void {
+  if (!isRecord(result)) return;
+  const add = (row: unknown, key: "id" | "board_id") => isRecord(row) && typeof row[key] === "string" && shown.add(row[key]);
+  const addAll = (rows: unknown, key: "id" | "board_id") => Array.isArray(rows) && rows.forEach((row) => add(row, key));
+  if (method === "get_board" || method === "get_board_view") add(result.board, "id");
+  else if (method === "get_item") add(result.item, "board_id");
+  else if (method === "list_boards") addAll(result.items, "id");
+  else if (method === "find_items" || method === "query_items" || method === "get_unified_column") {
+    addAll(result.items, "board_id");
+    if (Array.isArray(result.groups)) result.groups.forEach((group) => isRecord(group) && addAll(group.items, "board_id"));
+  } else if (method === "resolve_items" && Array.isArray(result.items)) {
+    result.items.forEach((row) => isRecord(row) && add(row.item, "board_id"));
+  }
 }

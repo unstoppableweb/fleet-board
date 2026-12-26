@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 166,634 B**: what a typical task open loads (the first load,
+- **Task content ≤ 166,667 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 166,634 B
-  content cap (166,534 B measured, plus 100 B of room).
+  Count all other files against the 166,667 B
+  content cap (166,567 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -196,16 +196,16 @@ Two growth guards follow:
   `index.html` doesn't reference, so no one surface grows too big.
   `ItemPanel.js` has a temporary 41,984 B limit. The planned split brings it back to 40,960 B.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 384,214 B** (about 375.2 KB) covers all JS and CSS in
+- **Total at most 381,475 B** (about 372.5 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The measured total is 384,114 B, with 100 B of room in the cap.
-  The hosted inbox and board check build measured 381,285 B. The right-column build before these board checks
-  measured 383,524 B.
+  The one-client board check build measures 381,375 B, with 100 B of room
+  in the cap. The hosted inbox and board check build measured 381,285 B.
+  Earlier right-column builds measured 384,114 B and 383,524 B.
   The first-load trim build measured 380,609 B (+149 B split overhead over
   its 380,460 B baseline). An earlier right-column build measured
   382,840 B. The hosted inbox recovery and access-end signal builds
@@ -3391,6 +3391,8 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   five seconds without a valid check, the connection screen replaces scoped
   views. Retries and overflow digests share that deadline. The tab gives
   each re-list or board check up to 60 seconds before it aborts the read.
+  A new overflow waits for the running check, then runs one follow-up check.
+  `ApiClient.rpc` records boards from display replies in hosted mode.
   Every hosted access-end path clears the
   page and shows the notice. For an automatic reload, the tab records its
   reload time and a pending notice in session storage. The next session

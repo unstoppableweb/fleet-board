@@ -24,6 +24,7 @@ export function hasWaiting(manifest: Manifest | null): boolean {
 
 export interface WaitingUi {
   feed: WaitingFeed;
+  client: ApiClient;
   /** Whether the daemon can page the full view in wait order. */
   ordered: boolean;
   /** Read to track any change of the list. */
@@ -40,7 +41,7 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
   const feed = new WaitingFeed(client.rpc, self, () => {
     if (isApiError(feed.error) && feed.error.code === "unauthorized") onUnauthorized();
     setTick(0);
-  });
+  }, client.waitingFeedRead);
   // Notices, and snapshot recoveries (which replay no notices).
   if (inbox) {
     onCleanup(inbox.onEvent((event) => feed.applyInboxEvent(event)));
@@ -50,7 +51,7 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
   if (!inbox || inbox.ready() || client.rpc === hostedRpc) void feed.load();
   onCleanup(() => feed.dispose());
   const ordered = waitingEntry("signed-in", client.manifest?.features ?? null, true) === "live";
-  return { feed, ordered, tick, applyBoardEvent: (event) => feed.applyBoardEvent(event) };
+  return { feed, client, ordered, tick, applyBoardEvent: (event) => feed.applyBoardEvent(event) };
 }
 
 /** The dropdown's list (`WaitingList.tsx`), loaded the first time it opens; the count stays here. */
@@ -74,7 +75,7 @@ export function WaitingEntry(props: { current?: boolean; waiting: WaitingUi | nu
     waiting.tick();
     return waiting.feed;
   };
-  const hosted = waiting.feed.rpc === hostedRpc;
+  const hosted = waiting.client.rpc === hostedRpc;
   const count = (): string => countText(feed());
   const failed = (): boolean => hosted && feed().error !== null;
   const name = (): string => failed() ? "Waiting on me, could not load" : count() ? `Waiting on me, ${count()}` : "Waiting on me";

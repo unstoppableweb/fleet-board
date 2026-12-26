@@ -20,8 +20,8 @@ vi.mock("../api/sse", () => ({
     close() {}
   }),
 }));
-vi.mock("./BoardPicker", () => ({
-  allBoards: (client: ApiClient) => client.rpc("list_boards", {}).then((page) => page.items),
+vi.mock("./BoardPicker", async (importOriginal) => ({
+  allBoards: (await importOriginal<typeof import("./BoardPicker")>()).allBoards,
 }));
 vi.mock("./PullRequests", () => ({ hasPullRequests: vi.fn() }));
 vi.mock("./BoardView", () => ({ ItemPanel: vi.fn() }));
@@ -678,4 +678,77 @@ it("falls back to client filtering when an explicit board subset exceeds 200 boa
   // All 201 readable boards selected: all_boards matches the exact set.
   expect(filterBoardScope(over200, 201, true)).toEqual({ all_boards: true });
   expect(filterBoardScope(over200, 201, false)).toEqual({ all_boards: true });
+});
+
+it("observes a self-granted board discovered through the client", async () => {
+  const board = { id: "brd_granted", slug: "granted", name: "Granted" };
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    const { method } = JSON.parse(String(init?.body)) as { method: string };
+    const result = method === "get_board" ? { board, cursor: "dbs_test.2.tag" } : { items: [], cursor: "dbs_test.1.tag" };
+    return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+  }));
+  const { ApiClient } = await import("../api/client");
+  const client = new ApiClient("bat_test");
+  client.agent = { id: "agt_self" } as ApiClient["agent"];
+  client.manifest = { features: ["board.join_requires_grant"] } as ApiClient["manifest"];
+  client.shownBoards = new Set();
+  const entries = new Map<string, BoardEntry>([["brd_0", {
+    id: "brd_0",
+    controller: { onReloaded: () => () => {}, store: { cursor: "dbs_test.1.tag", lastSeq: 1, boardUnavailable: false }, applyEvent: vi.fn(), isDisposed: false, reset: vi.fn(async () => {}) },
+    view: { board: vi.fn() },
+  } as unknown as BoardEntry]]);
+  const collect = vi.fn();
+  const stream = new MultiBoardStream({
+    client, entries, presence: null, hasInbox: false, poll: true,
+    onState: vi.fn(), onUnauthorized: vi.fn(), onEvent: vi.fn(), onBoards: collect,
+  });
+  try {
+    stream.queueRestart();
+    await Promise.resolve();
+    const event = vi.mocked(EventStream).mock.lastCall?.[0].handlers.event;
+    event?.({
+      cursor: "dbs_test.2.tag", seq: 2, at: 2, actor: null, actor_name: "admin",
+      kind: "member_joined", board: board.id, data: { agent: { id: "agt_self" } },
+    } as never);
+    await vi.waitFor(() => expect(collect).toHaveBeenCalledExactlyOnceWith([board]));
+    expect(client.shownBoards.has(board.id)).toBe(true);
+  } finally {
+    stream.dispose();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("observes the boards that the timed grant check offers", async () => {
+  vi.useFakeTimers();
+  const boards = [{ id: "brd_0", slug: "open", name: "Open" }, { id: "brd_timed", slug: "timed", name: "Timed" }];
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    const { method } = JSON.parse(String(init?.body)) as { method: string };
+    const result = method === "list_boards" ? { items: boards } : { items: [], events: [], cursor: "dbs_test.1.tag" };
+    return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+  }));
+  const { ApiClient } = await import("../api/client");
+  const client = new ApiClient("bat_test");
+  client.agent = { id: "agt_self" } as ApiClient["agent"];
+  client.manifest = { features: ["board.join_requires_grant"] } as ApiClient["manifest"];
+  client.shownBoards = new Set();
+  const entries = new Map<string, BoardEntry>([["brd_0", {
+    id: "brd_0",
+    controller: { onReloaded: () => () => {}, store: { cursor: "dbs_test.1.tag", lastSeq: 1, boardUnavailable: false }, applyEvent: vi.fn(), isDisposed: false, reset: vi.fn(async () => {}), load: vi.fn(async () => {}) },
+    view: { board: vi.fn() },
+  } as unknown as BoardEntry]]);
+  const collect = vi.fn();
+  const stream = new MultiBoardStream({
+    client, entries, presence: null, hasInbox: false, poll: true,
+    onState: vi.fn(), onUnauthorized: vi.fn(), onEvent: vi.fn(), onBoards: collect,
+  });
+  try {
+    stream.queueRestart();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(collect).toHaveBeenCalledWith(boards);
+    expect([...client.shownBoards]).toContain("brd_timed");
+  } finally {
+    stream.dispose();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });
