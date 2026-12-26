@@ -3525,10 +3525,10 @@ bytes. A follow-up change closes these open paths:
 - **`hello`.** Its reply (the caller's own agent row, the manifest, the
   head cursor and the unread count; no board text) has no last credential
   check, and can go out after the caller's credential change commits.
-- **The SSE stream after a token expiry.** An expiry commits before its
-  revocation signal, and when the signal does not follow (a failed read
-  after the commit), an open SSE stream of the expired credential is not
-  ended: the stream has no expiry check of its own.
+- **The SSE stream after a token expiry.** Open board and inbox SSE streams
+  (local and hosted) watch `expires_at` on the wall clock alongside revocation
+  and check `expires_at` before handing off each chunk, so they end at expiry
+  without waiting for the expiry sweep or its revocation signal.
 
 The redaction boundary is the last check before the hand-off (approved at
 the #174 re-check). A chunk or a frame whose checks pass (the redaction

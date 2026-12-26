@@ -26558,3 +26558,148 @@ async fn viewer_role_daemon_and_hosted_list_boards() -> TestResult {
 
     local.finish().await
 }
+
+async fn drain_sse_events(
+    mut body: Incoming,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+) -> TestResult<Timestamp> {
+    let mut parser = SseParser::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(bytes) = frame?.into_data()
+            && let Ok(mut list) = seen.lock()
+        {
+            for msg in parser.feed(&bytes) {
+                list.push(msg.event.unwrap_or_else(|| "message".to_owned()));
+            }
+        }
+    }
+    Ok(Timestamp::now())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_sse_streams_end_at_expiry_while_sweeper_sleeps() -> TestResult {
+    let h = Harness::start().await?;
+    // Register an already-expired sentinel: observing its disable event proves
+    // the sweeper ran and then armed its 60 s poll with no remaining expiry.
+    let (st, reg) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"sweep-sentinel"}}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let sentinel_id: AgentId = reg["result"]["agent"]["id"]
+        .as_str()
+        .ok_or("sentinel id")?
+        .parse()?;
+    set_agent_expiry(&h, "sweep-sentinel", Some(-1_000)).await?;
+    let mut feed = h.board.store().feed();
+    let worker = h
+        .board
+        .start_delivery(board_daemon::delivery::DeliveryConfig {
+            home: h.temp.path().to_path_buf(),
+            allow_remote_https: false,
+            fleet_bin: None,
+        })?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = feed.recv().await {
+            if let board_core::EventBody::AgentUpdated { agent } = &ev.body
+                && agent.id == sentinel_id
+                && agent.state == AgentState::Disabled
+            {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(());
+            }
+        }
+        Err("feed closed before sentinel was disabled".into())
+    })
+    .await??;
+
+    let _ = create_item(&h, "expiry-sse").await?;
+    let (st, reg) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"short-expiry"}}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let delegate_id: AgentId = reg["result"]["agent"]["id"]
+        .as_str()
+        .ok_or("delegate id")?
+        .parse()?;
+    let tok = reg["result"]["token"]
+        .as_str()
+        .ok_or("delegate token")?
+        .to_owned();
+    let expires_at = Timestamp(set_agent_expiry(&h, "short-expiry", Some(2_000)).await?);
+    let join = json!({"method":"join_board","params":{"board":"expiry-sse"}});
+    assert_eq!(h.rpc_as(false, Some(&tok), join).await?.0, StatusCode::OK);
+    let fav = json!({"method":"favorite","params":{"item":"expiry-sse#1"}});
+    assert_eq!(h.rpc_as(false, Some(&tok), fav).await?.0, StatusCode::OK);
+
+    let open = |uri: &str| {
+        let sock = h.socket.clone();
+        let auth = format!("Bearer {tok}");
+        let uri = uri.to_owned();
+        async move {
+            let req = Request::builder()
+                .uri(&uri)
+                .header("Host", "localhost")
+                .header("Authorization", auth)
+                .body(Full::new(Bytes::new()))?;
+            let resp = send(UnixStream::connect(&sock).await?, req).await?;
+            assert_eq!(resp.status(), StatusCode::OK, "SSE open {uri} failed");
+            Ok::<_, Box<dyn Error + Send + Sync>>(resp.into_body())
+        }
+    };
+    let (board_body, inbox_body) = (
+        open("/api/v1/events?board=expiry-sse").await?,
+        open("/api/v1/inbox/events").await?,
+    );
+    assert!(Timestamp::now() < expires_at, "streams opened after expiry");
+
+    let board_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inbox_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let board_reader = tokio::spawn(drain_sse_events(board_body, Arc::clone(&board_seen)));
+    let inbox_reader = tokio::spawn(drain_sse_events(inbox_body, Arc::clone(&inbox_seen)));
+
+    until_past(expires_at.0).await;
+    let create_after = json!({"method":"create_item","params":{"kind":"task","board":"expiry-sse","title":"After"}});
+    assert_eq!(h.rpc(create_after).await?.0, StatusCode::OK);
+    let del = json!({"method":"delete_item","params":{"item":"expiry-sse#1"}});
+    assert_eq!(h.rpc(del).await?.0, StatusCode::OK);
+
+    let bound = Duration::from_secs(5);
+    let (b_res, i_res) = tokio::join!(
+        tokio::time::timeout(bound, board_reader),
+        tokio::time::timeout(bound, inbox_reader),
+    );
+    let b_ev = board_seen.lock().map(|l| l.clone()).unwrap_or_default();
+    let i_ev = inbox_seen.lock().map(|l| l.clone()).unwrap_or_default();
+    let (Ok(b_join), Ok(i_join)) = (b_res, i_res) else {
+        let _ = h.finish().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
+        return Err(format!(
+            "local SSE stayed open >{}s after expiry (board={b_ev:?}, inbox={i_ev:?})",
+            bound.as_secs()
+        )
+        .into());
+    };
+    assert!(b_ev.is_empty(), "board SSE post-expiry events: {b_ev:?}");
+    assert!(i_ev.is_empty(), "inbox SSE post-expiry events: {i_ev:?}");
+    assert!(b_join?? >= expires_at && i_join?? >= expires_at);
+    let stored = h
+        .board
+        .store()
+        .get_agent(&AgentLookup::Id(delegate_id))
+        .await?;
+    assert_eq!(
+        stored.state,
+        AgentState::Active,
+        "sweeper disabled delegate before stream expiry"
+    );
+    h.finish().await?;
+    tokio::time::timeout(Duration::from_secs(5), worker).await??;
+    Ok(())
+}
