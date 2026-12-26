@@ -206,7 +206,8 @@ Two growth guards follow:
   The sidebar builds before and after the appearance merge measured
   384,275 B and 389,523 B total, with 166,877 B and 167,272 B task content.
   The measured total is 390,040 B, with 100 B of room in the cap.
-  The bounded board check build measured 387,342 B, following the board
+  Main's sign-in link check measured 387,550 B total and 167,400 B task
+  content. The bounded board check measured 387,342 B total, following the board
   appearance build (386,480 B) and the
   one-client board check build (381,375 B,
   with 166,567 B task content), main's hosted inbox and board check build

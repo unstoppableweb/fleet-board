@@ -406,6 +406,9 @@ it("pauses after three overflowed checks and opens from a checked cursor after a
   }
   const checks = () => rpc.mock.calls.filter(([method]) => method === "list_boards").length;
   expect(checks()).toBe(3);
+  await vi.advanceTimersByTimeAsync(4_999);
+  expect(inbox.ready()).toBe(true);
+  await vi.advanceTimersByTimeAsync(1);
   expect(inbox.ready()).toBe(false);
   expect(inbox.retryBoardCheck()).toBeTypeOf("function");
   expect(EventStream).toHaveBeenCalledTimes(1);

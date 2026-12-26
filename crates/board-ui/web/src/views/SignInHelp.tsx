@@ -10,7 +10,10 @@ export const SIGN_IN_COMMAND = "board web --as <your human agent>";
 export async function previewAgent(token: string) {
   const response = await fetch("/api/v1/hello", {
     headers: { Authorization: `Bearer ${token}`, "Board-Protocol": PROTOCOL, "Board-Client": "web" }, cache: "no-store", credentials: "omit" });
-  const agent = response.ok ? (await response.json() as Welcome | null)?.agent : undefined;
+  if (response.status === 401) return false;
+  if (!response.ok) throw new Error("Sign-in check failed");
+  const { agent, protocol } = await response.json() as Welcome;
+  if (typeof protocol !== "number") throw new Error("Invalid sign-in reply");
   return agent?.kind === "human" ? agent : false;
 }
 export default function SignInHelp(): JSX.Element {

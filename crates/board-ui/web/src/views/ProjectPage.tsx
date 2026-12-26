@@ -29,6 +29,7 @@ import { Button } from "../ui/Button";
 import { Tabs, tabIds, type Tab } from "../ui/Tabs";
 import { minuteNow } from "./clock";
 import { PresenceDot } from "./Presence";
+import { useBoardLabel } from "./Activity";
 import { ActivityActor } from "./ActivityActor";
 import { GroupedRows, type RowGroup } from "./GroupedRows";
 import type { ItemPanelProps } from "./ItemPanel";
@@ -617,6 +618,7 @@ function activityVerb(kind: string): string {
 }
 
 function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; actors: ActivityActors; track: () => void; boardId: string; slug: () => string; addressBoard?: string }): JSX.Element {
+  const boardLabel = useBoardLabel();
   const id = eventItemId(p.event);
   const item = createMemo(() => {
     p.track();
@@ -632,7 +634,7 @@ function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; actors: 
       <span>{activityVerb(p.event.kind)}</span>
       <Show when={item()?.gone ? undefined : item()} fallback={<span class="muted">{item()?.gone ? "a deleted task" : "a task"}</span>}>
         {(task) => {
-          const link = createMemo(() => itemLink(task(), p.boardId, p.slug(), p.addressBoard));
+          const link = createMemo(() => itemLink(task(), p.boardId, p.slug(), boardLabel, p.addressBoard));
           const name = createMemo(() => redactText(link().label));
           return <a href={link().href} aria-label={name()} title={name()}>#{task().number}</a>;
         }}
