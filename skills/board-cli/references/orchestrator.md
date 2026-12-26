@@ -26,8 +26,11 @@ The examples use a human `alice`, an orchestrator `orch`, delegates
 
 ### Identities, channel and escalation
 
-Registration and channels are local-administrator operations. Run these with
-no identity selected (no `--as`, `BOARD_AGENT` or `BOARD_AGENT_TOKEN`):
+Registration and channels are local-administrator operations. Outside an agent
+session, run these with no identity selected (no `--as`, `BOARD_AGENT` or
+`BOARD_AGENT_TOKEN`); inside an agent session (`FLEET_SESSION_ID`), pass
+`--admin` to `board agent register`, `update`, `disable` and `test-delivery`,
+and run `board settings set` outside a session:
 
 ```bash
 board agent register alice --kind human
@@ -601,7 +604,7 @@ Do not retry an error with `retryable: false`.
 | 4 | Conflict | See the reasons below |
 | 5 | Not found | Check the reference. During `task wait`, the task was deleted |
 | 6 | `task next` found nothing eligible | Everything is claimed or blocked; wait for `deps_cleared` or a status change |
-| 7 | Identity or permission | No credential, or an expired or disabled one: register or ask the local administrator. `admin_required` with `details.board`: ask an admin listed by `board board members`. Without `details.board`: add `--admin`. `attachment_removal`: ask the uploader, the owner or an admin. `move_board_source`: ask the source-board admin, creator or owner to move it. `author_required`: only the author edits a comment. `structured_answer`: a structured wait answer cannot be edited. `comment_delete_required`: ask the author, a board admin or the local administrator. `wait_clear_requires_force`: check the wait. To force a clear, use `--clear --wait WAIT_ID --force`. `urgent_sender_required`: send without `--urgent`, or ask a local administrator to add the sender to `delivery.urgent_senders` |
+| 7 | Identity or permission | No credential, or an expired or disabled one: register or ask the local administrator. `admin_required` with `details.board`: ask an admin listed by `board board members`. Without `details.board`: add `--admin`. `attachment_removal`: ask the uploader, the owner or an admin. `move_board_source`: ask the source-board admin, creator or owner to move it. `author_required`: only the author edits a comment. `structured_answer`: a structured wait answer cannot be edited. `comment_delete_required`: ask the author, a board admin or the local administrator. `wait_clear_requires_force`: check the wait. To force a clear, use `--clear --wait WAIT_ID --force`. `urgent_sender_required`: send without `--urgent`, or ask a local administrator to add the sender to `delivery.urgent_senders`. `session_write_refused`: refused by the agent-session identity rule (select a non-human identity, pass `--admin` for `agent register`, `update`, `disable` or `test-delivery`, or ask your lead) |
 | 8 | Not a member, or too many aliases | Read `details.reason`. `conflict/not_a_member`: join the target board, read its instructions, retry. `conflict/too_many_aliases`: release a former slug (`board board alias release`), then rename again |
 | 9 | Unknown outcome. The write may have committed. | Read the current state first. If you retry a keyed write, use the original key and arguments. A store error with `details.outcome: "unknown"` has `retryable: true` only if the request had an idempotency key. |
 | 64 | Usage or invalid request | Fix the command. Project or self relations, and `--repoint-deps` across boards, are invalid requests. It never means a wait was met |

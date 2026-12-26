@@ -26,6 +26,7 @@ import { projectTokens, type Projection } from "../tokenProjection";
 import { uid } from "../ui/ids";
 import { FOCUSABLE } from "../ui/layers";
 import { InstructionsText } from "./BoardView";
+import { saveInstructions } from "../store/boardWrites";
 import type { TaskRefScope } from "./ItemPanel";
 import { TokenNote } from "./TokenNote";
 import type { View } from "./bridge";
@@ -93,7 +94,7 @@ function InstructionsEditor(props: {
     if (busy() || !props.editable()) return;
     const mark = props.controller.store.membershipMark;
     setBusy(true);
-    props.controller.saveInstructions(shown.restore(draft()), base(), props.guarded).then(
+    saveInstructions(props.controller, shown.restore(draft()), base(), props.guarded).then(
       (result) => {
         setBusy(false);
         if (result.ok) {

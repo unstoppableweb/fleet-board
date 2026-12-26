@@ -1,9 +1,5 @@
 /* ---- Instructions editor, settings, drop message ------------------------- */
 
-.instructions-editor .notice {
-  margin: 0 0 var(--space-inline);
-}
-
 .settings-menu {
   position: fixed;
   display: grid;

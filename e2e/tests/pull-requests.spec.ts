@@ -169,6 +169,7 @@ test("Find PR searches every board and opens the chosen item's panel on its boar
   await find.locator('[data-testid="find-pr-submit"]').click();
   const results = find.locator('[data-testid="find-pr-result"]');
   await expect(results).toHaveCount(2);
+  await expect(results.first().locator(".find-ref")).toHaveCSS("font-family", /JetBrains Mono/);
   const texts = (await results.allTextContents()).map((t) => t.replace(/\s+/g, " ").trim()).sort();
   expect(texts).toEqual([`Queued ${first}#${here.item.number} Here`, `In Review ${second}#${there.item.number} Over there`].sort());
 

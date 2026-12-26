@@ -50,6 +50,7 @@ import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type
 import type { PresenceUi } from "./Presence";
 import { createToast, Topbar } from "./Topbar";
 import type { WaitingUi } from "./Waiting";
+import "../styles/lazy-result-ref.css";
 import "../styles/waiting-view.css";
 
 /** One column below this width (docs/design/layout.md). */

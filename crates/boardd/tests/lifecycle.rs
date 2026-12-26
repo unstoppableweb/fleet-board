@@ -72,6 +72,7 @@ fn daemon_command(home: &Path) -> Command {
         .env("BOARD_HTTP_ADDR", "127.0.0.1:0")
         .env("BOARD_STORE", "sqlite")
         .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -428,6 +429,7 @@ async fn unsupported_bind_address_never_publishes_ready() -> TestResult {
             .args(["--http-addr", address])
             .env("BOARD_HOME", temp.path())
             .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+            .env_remove("FLEET_SESSION_ID")
             .output()
             .await?;
         assert!(!output.status.success(), "{address}");
@@ -473,6 +475,7 @@ async fn a_refused_fleet_bin_prints_no_part_of_the_value() -> TestResult {
                 .args(["--http-addr", "127.0.0.1:0"])
                 .env("BOARD_HOME", temp.path())
                 .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+                .env_remove("FLEET_SESSION_ID")
                 .env_remove("BOARD_FLEET_BIN");
             if by_flag {
                 command.arg("--fleet-bin").arg(&value);
@@ -545,6 +548,30 @@ async fn rpc(socket: &Path, value: Value) -> TestResult<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writer_stop_exits_and_the_next_start_serves_the_store() -> TestResult {
+    check_writer_exit("open", true, 0).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_stop_exits_during_key_pruning() -> TestResult {
+    check_writer_exit("key-prune", false, 0).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_stop_exits_during_inbox_pruning() -> TestResult {
+    check_writer_exit("inbox-prune", false, 0).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_stop_exits_during_savepoint_cleanup() -> TestResult {
+    check_writer_exit("savepoint", false, 0).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_stop_exits_and_keeps_a_committed_item() -> TestResult {
+    check_writer_exit("panic", false, 1).await
+}
+
+async fn check_writer_exit(mode: &str, unknown: bool, stored: usize) -> TestResult {
     for keyed in [false, true] {
         let temp = tempfile::Builder::new().prefix("fb-writer-").tempdir()?;
         let home = temp.path();
@@ -576,7 +603,7 @@ async fn writer_stop_exits_and_the_next_start_serves_the_store() -> TestResult {
         );
 
         let mut child = daemon_command(home)
-            .env("BOARD_TEST_SQLITE_COMMIT_MODE", "open")
+            .env("BOARD_TEST_SQLITE_COMMIT_MODE", mode)
             .spawn()?;
         let active = ready(home, &mut child).await?;
         let mut write = json!({"method":"create_item","params":{"board":"work","kind":"task","title":"Review"}});
@@ -588,10 +615,6 @@ async fn writer_stop_exits_and_the_next_start_serves_the_store() -> TestResult {
             agent_rpc(&active.socket, token, write.clone()),
         )
         .await??;
-        assert!(
-            reply["error"]["details"]["outcome"] == "unknown",
-            "the write reports an unknown outcome"
-        );
         let output = tokio::time::timeout(Duration::from_secs(4), child.wait_with_output())
             .await
             .map_err(|_| "daemon exit deadline")??;
@@ -601,6 +624,8 @@ async fn writer_stop_exits_and_the_next_start_serves_the_store() -> TestResult {
         assert_eq!(log.lines().filter(|line| line.contains("ERROR")).count(), 1);
         let unavailable = reply["error"]["code"] == "unavailable";
         assert!(unavailable, "the write reports unavailable");
+        let outcome_unknown = reply["error"]["details"]["outcome"] == "unknown";
+        assert_eq!(outcome_unknown, unknown, "the write reports its outcome");
         let reports_restart =
             reply["error"]["message"] == "the board store stopped, the board restarts";
         assert!(reports_restart, "the write reports a restart");
@@ -617,7 +642,7 @@ async fn writer_stop_exits_and_the_next_start_serves_the_store() -> TestResult {
             .as_array()
             .ok_or("item list missing")?
             .len();
-        assert_eq!(count, 0);
+        assert_eq!(count, stored);
         if keyed {
             for _ in 0..2 {
                 let response = agent_rpc(&restarted.socket, token, write.clone()).await?;
@@ -725,6 +750,7 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
         .args(["--http-addr", "127.0.0.1:0"])
         .env("BOARD_HOME", &home)
         .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID")
         .env("FLEET_SESSION_CREDENTIAL", SECRET)
         .env("BOARD_AGENT_TOKEN", "relay-check")
         .env("FLEET_SESSION_ID", "ses_00000000000000000000000000")
@@ -849,6 +875,7 @@ async fn a_forged_scrub_marker_never_reaches_the_log() -> TestResult {
         .args(["--http-addr", "127.0.0.1:0"])
         .env("BOARD_HOME", &home)
         .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID")
         .env("BOARDD_SCRUBBED_ENV", FORGED)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1435,6 +1462,7 @@ async fn a_sqlite_start_ignores_the_postgres_variables() -> TestResult {
         .env("BOARD_DATABASE_SSLMODE", "bogus")
         .env("BOARD_DATABASE_STORE_ID", sentinel_url(closed_port()?))
         .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID")
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(&log)?);
     let mut child = command.spawn()?;
@@ -2079,7 +2107,8 @@ fn postgres_command(home: &Path, schema: &str, url_file: &Path) -> Command {
         .args(["--http-addr", "127.0.0.1:0", "--store", "postgres"])
         .args(["--database-schema", schema, "--database-sslmode", "disable"])
         .env("BOARD_DATABASE_URL_FILE", url_file)
-        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string());
+        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID");
     command
 }
 
@@ -3053,7 +3082,8 @@ fn blob_command(home: &Path) -> Command {
     }
     command
         .args(["--http-addr", "127.0.0.1:0"])
-        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string());
+        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .env_remove("FLEET_SESSION_ID");
     command
 }
 

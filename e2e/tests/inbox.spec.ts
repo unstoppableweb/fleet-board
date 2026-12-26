@@ -343,3 +343,22 @@ test("the Inbox row and tooltip update when the named references arrive", async 
     table.release();
   }
 });
+
+test("Mark all read clears the unread count and keeps Escape closing the panel", async ({ page }) => {
+  const state = readState();
+  const reader = await newAgent(state, "inbox-mark-all-reader", "human");
+  const sender = await newAgent(state, "inbox-mark-all-sender");
+  const board = await createBoard(state, "inbox-mark-all");
+  await rpc(state, "send_message", { recipients: [reader.agent.name], subject: "One", body: "First" }, sender);
+  await rpc(state, "send_message", { recipients: [reader.agent.name], subject: "Two", body: "Second" }, sender);
+  await openBoard(page, state, board, reader);
+  await inboxReady(page, 2);
+  await openPanel(page);
+  await panel(page).getByTestId("inbox-mark-all").click();
+  await expect(panel(page).getByTestId("inbox-unread")).toHaveText("0 unread");
+  await expect(badge(page)).toHaveAttribute("data-unread", "0");
+  await expect.poll(() => unread(state, reader)).toBe(0);
+  await page.keyboard.press("Escape");
+  await expect(panel(page)).toHaveCount(0);
+  await expect(badge(page)).toBeFocused();
+});

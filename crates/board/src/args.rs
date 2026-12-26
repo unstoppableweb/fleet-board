@@ -783,7 +783,7 @@ pub(crate) enum Task {
         #[arg(long, value_parser = parse_duration)]
         timeout: Option<std::time::Duration>,
     },
-    /// Submit one structured answer set as the recipient. A recipient clear,
+    /// Submit one structured answer set as the recipient (refused in a session). A recipient clear,
     /// comment or reopened duplicate also permits a late answer.
     Answer {
         item: String,
@@ -1474,7 +1474,7 @@ pub(crate) enum Comment {
     #[command(long_about = COMMENT_DELETE_HELP)]
     Delete {
         comment: CommentId,
-        /// Use the local-administrator socket, for example to remove a
+        /// Use the local-administrator socket outside a session, for example to remove a
         /// secret from another agent's comment.
         #[arg(long)]
         admin: bool,
@@ -1483,7 +1483,7 @@ pub(crate) enum Comment {
     #[command(long_about = COMMENT_PURGE_HELP)]
     PurgeRevisions {
         comment: CommentId,
-        /// Use the local-administrator socket.
+        /// Use the local-administrator socket outside an agent session.
         #[arg(long)]
         admin: bool,
     },
@@ -1617,7 +1617,7 @@ pub(crate) enum Agent {
         /// Optional lifetime such as 8h (60 seconds through 30 days).
         #[arg(long = "ttl", value_name = "DURATION", value_parser = parse_agent_ttl)]
         ttl_secs: Option<u64>,
-        /// Use the local-administrator socket when an identity is selected.
+        /// Use the local-administrator socket (required with a selected identity or in an agent session).
         #[arg(long)]
         admin: bool,
         #[arg(long, value_parser = parse_kind, default_value = "agent")]
@@ -1700,7 +1700,7 @@ pub(crate) enum Agent {
     /// Rotate a token, replacing a local credential file when present.
     RotateToken {
         agent: Option<AgentLookup>,
-        /// Use local administration to rotate another agent's token.
+        /// Use local administration to rotate another agent's token (outside an agent session).
         #[arg(long)]
         admin: bool,
         /// Print the new secret token; required when no local credential exists.
@@ -1713,7 +1713,7 @@ pub(crate) enum Agent {
     /// Disable an agent as local administrator, preserving its history.
     Disable {
         agent: AgentLookup,
-        /// Use the local-administrator socket when an identity is selected.
+        /// Use the local-administrator socket (required with a selected identity or in an agent session).
         #[arg(long)]
         admin: bool,
         #[arg(long, required = true)]

@@ -72,6 +72,7 @@ impl Client {
         target: WikiWriteTarget<'_>,
         markdown: String,
     ) -> Result<WikiWriteResult, ClientError> {
+        self.check_session_write("wiki_write", true)?;
         let (method, operation) = match target {
             WikiWriteTarget::Create(_) => ("wiki.create", "create"),
             WikiWriteTarget::Replace(..) => ("wiki.update", "replace"),

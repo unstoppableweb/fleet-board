@@ -264,7 +264,7 @@ describe("InboxController", () => {
 
   it("opening a message reads it and counts it down once, even when the event follows", async () => {
     const { r, c } = await loaded([message("msg_a", 2)], 1);
-    const opening = c.open("msg_a");
+    const opening = inboxDetails(c).open("msg_a");
     expect(r.calls[0]?.params).toEqual({ ids: ["msg_a"] });
     await r.answer("read_messages", {
       messages: [{ ...message("msg_a", 2, 3000), body: "<script>x</script>" }],
@@ -273,12 +273,12 @@ describe("InboxController", () => {
       replayed: false,
     });
     await opening;
-    expect(c.message("msg_a")?.body).toBe("<script>x</script>");
+    expect(inboxDetails(c).message("msg_a")?.body).toBe("<script>x</script>");
     expect(c.store.unread).toBe(0);
     c.applyEvent(read(4, ["msg_a"]));
     expect(c.store.unread).toBe(0);
     // Reopening a read message changes nothing (no inbox_cursor).
-    void c.open("msg_a");
+    void inboxDetails(c).open("msg_a");
     await r.answer("read_messages", { messages: [{ ...message("msg_a", 2, 3000), body: "b" }], cursor: "dbs_a.9.x", replayed: false });
     expect(c.store.unread).toBe(0);
   });
@@ -287,22 +287,22 @@ describe("InboxController", () => {
     const ref = { board: "work", item: "tsk_a" };
     const cached = { ...message("msg_cached", 2, 3000, { ref }), body: "Cached message" };
     const { r, c } = await loaded([message("msg_a", 2)], 1);
-    const opening = c.open(cached.id);
+    const opening = inboxDetails(c).open(cached.id);
     await r.answer("read_messages", { messages: [cached] });
     await opening;
-    expect(c.message(cached.id)).toEqual(cached);
+    expect(inboxDetails(c).message(cached.id)).toEqual(cached);
 
-    const pendingOpen = c.open(cached.id);
+    const pendingOpen = inboxDetails(c).open(cached.id);
     const pendingLink = inboxDetails(c).refLink(ref);
     await r.answer("get_item", { item: { board_id: "work", number: 4, title: "Current title" } });
     const epoch = c.accessEpoch;
     const observed: { epoch: number; body?: string }[] = [];
-    const unsubscribe = c.store.subscribe(() => observed.push({ epoch: c.accessEpoch, body: c.message(cached.id)?.body }));
+    const unsubscribe = c.store.subscribe(() => observed.push({ epoch: c.accessEpoch, body: inboxDetails(c).message(cached.id)?.body }));
     const storeId = reason === "reset" ? store : "dbs_other";
     c.applyEvent({ cursor: cursor(5, storeId), seq: 5, at: 5, kind: reason === "reset" ? "reset" : "message_received", data: {} });
     unsubscribe();
     expect(observed, "recovery publishes the cleared cache before the list answers").toEqual([{ epoch: epoch + 1, body: undefined }]);
-    expect(c.message(cached.id)).toBeUndefined();
+    expect(inboxDetails(c).message(cached.id)).toBeUndefined();
 
     await r.answer("read_messages", { messages: [cached] });
     expect(await pendingOpen).toBeUndefined();
@@ -311,12 +311,12 @@ describe("InboxController", () => {
     await r.answer("list_inbox", { items: [], cursor: cursor(6, storeId) });
     await r.answer("inbox_counts", { unread: 0 });
     expect(c.store.storeId).toBe(storeId);
-    expect(c.message(cached.id)).toBeUndefined();
+    expect(inboxDetails(c).message(cached.id)).toBeUndefined();
   });
 
   it("a rejected read from before recovery cannot clear the newer cached body", async () => {
     const { r, c } = await loaded();
-    const stale = c.open("msg_a");
+    const stale = inboxDetails(c).open("msg_a");
     const denied = new ApiError({ code: "forbidden", message: "access denied", retryable: false }, 403);
     const rejection = expect(stale).rejects.toBe(denied);
     const [staleRead] = r.calls.splice(0, 1);
@@ -324,32 +324,32 @@ describe("InboxController", () => {
     c.applyEvent({ cursor: cursor(5), seq: 5, at: 5, kind: "reset", data: {} });
     await r.answer("list_inbox", { items: [], cursor: cursor(6), next: "history" });
     await r.answer("inbox_counts", { unread: 0 });
-    const fresh = c.open("msg_a");
+    const fresh = inboxDetails(c).open("msg_a");
     await r.answer("read_messages", { messages: [{ ...message("msg_a", 2, 3000), body: "Current body" }] });
     await fresh;
 
     staleRead?.reject(denied);
     await rejection;
-    expect(c.message("msg_a")?.body).toBe("Current body");
+    expect(inboxDetails(c).message("msg_a")?.body).toBe("Current body");
     c.applyEvent(removed(7, ["msg_a"]));
-    expect(c.message("msg_a")).toBeUndefined();
+    expect(inboxDetails(c).message("msg_a")).toBeUndefined();
   });
 
   it("membership removal during reload invalidates a body re-read while the list is pending", async () => {
     const { r, c } = await loaded();
     const reload = c.load();
-    const opening = c.open("msg_a");
+    const opening = inboxDetails(c).open("msg_a");
     await r.answer("read_messages", { messages: [{ ...message("msg_a", 2, 3000), body: "Re-read body" }] });
     await opening;
-    expect(c.message("msg_a")?.body).toBe("Re-read body");
+    expect(inboxDetails(c).message("msg_a")?.body).toBe("Re-read body");
 
     const epoch = c.accessEpoch;
     const observed: { epoch: number; body?: string }[] = [];
-    const unsubscribe = c.store.subscribe(() => observed.push({ epoch: c.accessEpoch, body: c.message("msg_a")?.body }));
+    const unsubscribe = c.store.subscribe(() => observed.push({ epoch: c.accessEpoch, body: inboxDetails(c).message("msg_a")?.body }));
     c.applyEvent(received(4, message("msg_access", 4, undefined, { topic: "member_removed" })));
     unsubscribe();
     expect(observed).toEqual([{ epoch: epoch + 1, body: undefined }]);
-    expect(c.message("msg_a")).toBeUndefined();
+    expect(inboxDetails(c).message("msg_a")).toBeUndefined();
     await r.answer("list_inbox", { items: [], cursor: cursor(4), next: "history" });
     await reload;
     await r.answer("inbox_counts", { unread: 0 });
@@ -360,18 +360,18 @@ describe("InboxController", () => {
     const cached = { ...message("msg_cached", 2, 2000, { ref }), body: "Cached message" };
     const late = { ...message("msg_late", 1, 2000, { ref }), body: "Pending message" };
     const { r, c } = await loaded([], 0);
-    const opening = c.open(cached.id);
+    const opening = inboxDetails(c).open(cached.id);
     await r.answer("read_messages", { messages: [cached] });
     await opening;
 
     const link = inboxDetails(c).refLink(ref);
     const item = { item: { board_id: "work", number: 4, title: "Current title" } };
     if (step === "get_board") await r.answer("get_item", item);
-    const pending = c.open(late.id);
+    const pending = inboxDetails(c).open(late.id);
     const event = received(4, message("msg_access", 4, undefined, { topic: "member_removed", ref: { board: "work" } }));
     const epoch = c.accessEpoch;
     const published: (MessageSummary | undefined)[] = [];
-    const unsubscribe = c.store.subscribe(() => published.push(c.message(cached.id)));
+    const unsubscribe = c.store.subscribe(() => published.push(inboxDetails(c).message(cached.id)));
     c.applyEvent(event);
     unsubscribe();
     expect.soft(published, "the removal is published with the cache already cleared").toEqual([undefined]);
@@ -379,7 +379,7 @@ describe("InboxController", () => {
 
     await r.answer("read_messages", { messages: [late] });
     expect(await pending).toBeUndefined();
-    expect(c.message(late.id)).toBeUndefined();
+    expect(inboxDetails(c).message(late.id)).toBeUndefined();
     if (step === "get_item") {
       await r.answer("get_item", item);
       expect(r.calls.some((call) => call.method === "get_board")).toBe(false);
@@ -388,13 +388,13 @@ describe("InboxController", () => {
     }
     expect(await link).toBeNull();
 
-    const reopened = c.open(cached.id);
+    const reopened = inboxDetails(c).open(cached.id);
     await r.answer("read_messages", { messages: [{ ...cached, ref: undefined }] });
     expect((await reopened)?.ref).toBeUndefined();
     const freshEpoch = c.accessEpoch;
     c.applyEvent(event);
     expect(c.accessEpoch).toBe(freshEpoch);
-    expect(c.message(cached.id)?.body).toBe("Cached message");
+    expect(inboxDetails(c).message(cached.id)?.body).toBe("Cached message");
   });
 
   it("a failed first history page stays retryable", async () => {
@@ -414,13 +414,22 @@ describe("InboxController", () => {
 
   it("mark all read counts down the ids it changed", async () => {
     const { r, c } = await loaded([message("msg_a", 2), message("msg_b", 1)], 3);
-    void c.markAllRead();
+    void inboxDetails(c).markAllRead();
     expect(r.calls[0]?.params).toEqual({ all: true });
     await r.answer("mark_read", { ids: ["msg_a", "msg_b", "msg_unloaded"], cursor: "dbs_a.9.x", inbox_cursor: cursor(4), replayed: false });
     expect(c.store.unread).toBe(0);
     expect(c.store.list().every((m) => m.read_at !== undefined)).toBe(true);
     c.applyEvent(read(4, ["msg_a", "msg_b", "msg_unloaded"]));
     expect(c.store.unread).toBe(0);
+
+    const pending = inboxDetails(c).markAllRead();
+    void c.load();
+    await r.answer("list_inbox", { items: [message("msg_new", 7)], next: "page2", cursor: cursor(6) });
+    await r.answer("inbox_counts", { unread: 1 });
+    await r.answer("mark_read", { ids: ["msg_new"], cursor: "dbs_a.8.x", inbox_cursor: cursor(5), replayed: false });
+    await pending;
+    expect(c.store.unread).toBe(1);
+    expect(c.store.isRead("msg_new")).toBe(false);
   });
 
   it("an event from another store re-lists and restreams", async () => {

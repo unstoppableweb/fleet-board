@@ -1,3 +1,4 @@
+import { saveInstructions } from "./boardWrites";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoot } from "solid-js";
 import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, Rpc, UploadMeta } from "../api/types";
@@ -2037,7 +2038,7 @@ describe("BoardController: instructions editor and move messages", () => {
     });
     const c = new BoardController(fake.rpc, "web", { self: "agt_h" });
     await c.load();
-    expect(await c.saveInstructions("v2 text", 1)).toEqual({ ok: true, version: 2 });
+    expect(await saveInstructions(c, "v2 text", 1)).toEqual({ ok: true, version: 2 });
     expect(fake.calls.find((x) => x.method === "update_board")?.params).toEqual({ board: boardId, instructions: "v2 text" });
     expect(c.store.board()?.instructions).toBe("v2 text");
     expect(c.store.board()?.instructions_version).toBe(2);
@@ -2051,7 +2052,7 @@ describe("BoardController: instructions editor and move messages", () => {
     });
     const c = new BoardController(fake.rpc, "web", { self: "agt_h" });
     await c.load();
-    expect(await c.saveInstructions("mine", 1)).toEqual({ ok: false, version: 3, text: "theirs" });
+    expect(await saveInstructions(c, "mine", 1)).toEqual({ ok: false, version: 3, text: "theirs" });
     expect(fake.calls.some((x) => x.method === "update_board")).toBe(false);
     expect(c.store.board()?.instructions).toBe("theirs");
   });
@@ -2067,7 +2068,7 @@ describe("BoardController: instructions editor and move messages", () => {
     });
     const c = new BoardController(fake.rpc, "web", { self: "agt_h" });
     await c.load();
-    expect(await c.saveInstructions("v2 text", 1, true)).toEqual({ ok: true, version: 2 });
+    expect(await saveInstructions(c, "v2 text", 1, true)).toEqual({ ok: true, version: 2 });
     expect(fake.calls.filter((x) => x.method === "get_board")).toHaveLength(0);
     expect(fake.calls.find((x) => x.method === "update_board")?.params).toEqual({ board: boardId, instructions: "v2 text", if_instructions_version: 1 });
     expect(c.store.board()?.instructions_version).toBe(2);
@@ -2085,7 +2086,7 @@ describe("BoardController: instructions editor and move messages", () => {
     });
     const c = new BoardController(fake.rpc, "web", { self: "agt_h" });
     await c.load();
-    expect(await c.saveInstructions("mine", 1, true)).toEqual({ ok: false, version: 2, text: "v1\n\nAppended rule." });
+    expect(await saveInstructions(c, "mine", 1, true)).toEqual({ ok: false, version: 2, text: "v1\n\nAppended rule." });
     expect(fake.calls.map((x) => x.method).filter((m) => m === "update_board" || m === "get_board")).toEqual(["update_board", "get_board"]);
     expect(c.store.board()?.instructions).toBe("v1\n\nAppended rule.");
   });
