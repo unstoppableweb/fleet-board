@@ -25207,6 +25207,8 @@ async fn sqlite_noop_replies_without_milestone_match_stored_card() -> TestResult
     let store = SqliteStore::open(&path)?;
     let agent = named_actor(&store, "ms-noop", 93).await?;
     let aid = agent.id().ok_or("agent id")?;
+    let other = named_actor(&store, "ms-noop-other", 94).await?;
+    let other_id = other.id().ok_or("other agent id")?;
     let ctx = WriteCtx {
         actor: agent,
         now: Timestamp(100),
@@ -25302,7 +25304,7 @@ async fn sqlite_noop_replies_without_milestone_match_stored_card() -> TestResult
             &ctx,
             task_id,
             board_core::input::SetWaiting {
-                agent: aid,
+                agent: other_id,
                 question: board_core::WaitingQuestion::parse("ready?")?,
                 questions: None,
             },
