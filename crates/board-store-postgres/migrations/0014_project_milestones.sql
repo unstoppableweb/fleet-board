@@ -19,7 +19,12 @@ BEGIN
   IF NEW.milestone_id IS NOT NULL AND (NEW.kind OPERATOR(pg_catalog.<>) 'task' OR NEW.project_id IS NULL OR NOT EXISTS (
    SELECT 1 FROM "__workspace__".project_milestones WHERE id OPERATOR(pg_catalog.=) NEW.milestone_id AND project_id OPERATOR(pg_catalog.=) NEW.project_id)) THEN
    RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'milestone_project_mismatch';
-  END IF; RETURN NEW;
+  END IF;
+  IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' AND NEW.kind OPERATOR(pg_catalog.<>) OLD.kind AND NEW.kind OPERATOR(pg_catalog.<>) 'project' AND EXISTS (
+   SELECT 1 FROM "__workspace__".project_milestones WHERE project_id OPERATOR(pg_catalog.=) OLD.id) THEN
+   RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'milestone_requires_project';
+  END IF;
+  RETURN NEW;
  END IF;
  IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' AND NEW.project_id OPERATOR(pg_catalog.<>) OLD.project_id THEN
   RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'milestone_project_immutable';

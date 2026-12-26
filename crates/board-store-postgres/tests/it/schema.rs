@@ -1533,33 +1533,30 @@ fn a_version_eleven_workspace_upgrades_and_title_fold_exists() -> TestResult {
     Ok(())
 }
 
-fn step_down_14_to_13(migrator: &mut Client, schema: &str) -> Result<(), String> {
-    migrator
+/// Builds a real version-13 PostgreSQL workspace by running migrations 0001
+/// through 0013 (and the 0012 `title_fold` trgm index) from scratch, never
+/// stepping a newer workspace down.
+fn version_thirteen_workspace() -> Result<Workspace, Box<dyn Error>> {
+    let workspace = predecessor_workspace(13)?;
+    let schema = &workspace.schema;
+    workspace
+        .migrator()?
         .batch_execute(&format!(
-            "BEGIN;
-             SELECT {schema}.acquire_workspace_write_lock();
-             DROP TRIGGER items_milestone_guard_insert ON {schema}.items;
-             DROP TRIGGER items_milestone_guard_update ON {schema}.items;
-             DROP TRIGGER project_milestones_project_insert ON {schema}.project_milestones;
-             DROP TRIGGER project_milestones_project_update ON {schema}.project_milestones;
-             DROP FUNCTION {schema}.guard_milestone();
-             DROP INDEX {schema}.items_milestone;
-             DROP INDEX {schema}.items_project_milestone_status;
-             ALTER TABLE {schema}.items DROP COLUMN milestone_id;
-             DROP TABLE {schema}.project_milestones;
-             UPDATE {schema}.meta SET value = '13' WHERE key = 'postgres_schema';
-             UPDATE {schema}.meta SET value = '50' WHERE key = 'sqlite_schema';
-             COMMIT;"
+            "DO $$ DECLARE trgm_ns text; BEGIN \
+             SELECT n.nspname::text INTO trgm_ns FROM pg_extension e \
+             JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm'; \
+             EXECUTE format('CREATE INDEX items_title_trgm ON \"{schema}\".items USING gin (title_fold %I.gin_trgm_ops)', trgm_ns); \
+             END $$;"
         ))
-        .map_err(safe("step down workspace from 14 to 13"))
+        .map_err(safe("create v12 title_fold trgm index"))?;
+    Ok(workspace)
 }
 
 #[test]
 fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
-    let workspace = migrated()?;
+    let workspace = version_thirteen_workspace()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
-    step_down_14_to_13(&mut migrator, schema)?;
     seed_slug_owner(&mut migrator, schema)?;
     let step = include_str!("../../../../docs/postgres.md")
         .split_once("### Downgrade from version 13 to version 12")
@@ -5881,12 +5878,31 @@ fn message_received_index_rejects_raw_nul_channels() -> TestResult {
     Ok(())
 }
 
+fn snapshot_pg_table(
+    client: &mut Client,
+    schema: &str,
+    table: &str,
+    drop_key: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let expr = match drop_key {
+        Some(key) => format!("(to_jsonb(r) - '{key}')::text"),
+        None => "to_jsonb(r)::text".into(),
+    };
+    client
+        .query_one(
+            &format!("SELECT ARRAY(SELECT {expr} FROM {schema}.{table} r ORDER BY r.id)"),
+            &[],
+        )
+        .map_err(safe("snapshot table rows"))?
+        .try_get(0)
+        .map_err(safe("extract table snapshot"))
+}
+
 #[test]
 fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
-    let workspace = migrated()?;
+    let workspace = version_thirteen_workspace()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
-    step_down_14_to_13(&mut migrator, schema)?;
     seed_slug_owner(&mut migrator, schema)?;
     let board: String = migrator
         .query_one(&format!("SELECT id FROM {schema}.boards LIMIT 1"), &[])
@@ -5914,22 +5930,32 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
     let p2 = board_core::ProjectId::new().to_string();
     let t1 = board_core::TaskId::new().to_string();
     let t2 = board_core::TaskId::new().to_string();
-    for (id, kind, st, num, proj) in [
-        (&p1, "project", &p_status, 1_i64, None::<&str>),
-        (&p2, "project", &p_status, 2, None),
-        (&t1, "task", &t_status, 3, Some(p1.as_str())),
-        (&t2, "task", &t_status, 4, None),
+    for (id, kind, st, num, proj, cc) in [
+        (&p1, "project", &p_status, 1_i64, None::<&str>, 0_i64),
+        (&p2, "project", &p_status, 2, None, 0),
+        (&t1, "task", &t_status, 3, Some(p1.as_str()), 1),
+        (&t2, "task", &t_status, 4, None, 0),
     ] {
         migrator
             .execute(
                 &format!(
                     "INSERT INTO {schema}.items(id,board_id,kind,status_id,number,title,description,priority,rank,project_id,version,comment_count,created_by,created_by_name,created_at,updated_at,status_changed_at,card,data,title_fold)
-                     VALUES($1,$2,$3,$4,$5,'T','',0,'a0',$6,1,0,$7,'A',1,1,1,'{{}}','{{}}','t')"
+                     VALUES($1,$2,$3,$4,$5,'T','',0,'a0',$6,1,$7,$8,'A',1,1,1,'{{}}','{{}}','t')"
                 ),
-                &[id, &board, &kind, st, &num, &proj, &agent],
+                &[id, &board, &kind, st, &num, &proj, &cc, &agent],
             )
             .map_err(safe("seed item"))?;
     }
+    let comment_id = board_core::CommentId::new().to_string();
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.comments(id,item_id,created_at,author,author_name,data)
+                 VALUES($1,$2,2,$3,'A','{{\"body\":\"pre-upgrade\"}}')"
+            ),
+            &[&comment_id, &t1, &agent],
+        )
+        .map_err(safe("seed comment"))?;
     let store_id_before: String = migrator
         .query_one(
             &format!("SELECT value FROM {schema}.meta WHERE key='store_id'"),
@@ -5938,6 +5964,11 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
         .map_err(safe("read store_id before upgrade"))?
         .try_get(0)
         .map_err(safe("extract store_id before upgrade"))?;
+    let before_boards = snapshot_pg_table(&mut migrator, schema, "boards", None)?;
+    let before_agents = snapshot_pg_table(&mut migrator, schema, "agents", None)?;
+    let before_statuses = snapshot_pg_table(&mut migrator, schema, "statuses", None)?;
+    let before_items = snapshot_pg_table(&mut migrator, schema, "items", Some("milestone_id"))?;
+    let before_comments = snapshot_pg_table(&mut migrator, schema, "comments", None)?;
 
     let outcome = migrate(&workspace.migrator_config(), NoTls, schema)?;
     assert_eq!(outcome.from_version, 13);
@@ -5948,6 +5979,36 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
     let meta_rows = meta(&mut migrator, schema)?;
     assert_eq!(meta_rows["postgres_schema"], "14");
     assert_eq!(meta_rows["sqlite_schema"], "51");
+
+    assert_eq!(
+        snapshot_pg_table(&mut migrator, schema, "boards", None)?,
+        before_boards
+    );
+    assert_eq!(
+        snapshot_pg_table(&mut migrator, schema, "agents", None)?,
+        before_agents
+    );
+    assert_eq!(
+        snapshot_pg_table(&mut migrator, schema, "statuses", None)?,
+        before_statuses
+    );
+    assert_eq!(
+        snapshot_pg_table(&mut migrator, schema, "items", Some("milestone_id"))?,
+        before_items
+    );
+    assert_eq!(
+        snapshot_pg_table(&mut migrator, schema, "comments", None)?,
+        before_comments
+    );
+    let non_null_milestones: i64 = migrator
+        .query_one(
+            &format!("SELECT count(*) FROM {schema}.items WHERE milestone_id IS NOT NULL"),
+            &[],
+        )
+        .map_err(safe("count non-null milestone_id"))?
+        .try_get(0)
+        .map_err(safe("extract non-null milestone_id count"))?;
+    assert_eq!(non_null_milestones, 0);
 
     let m1 = board_core::MilestoneId::new().to_string();
     let m2 = board_core::MilestoneId::new().to_string();
@@ -5964,6 +6025,15 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
     migrator
         .execute(&insert_ms, &[&m1, &p1, &"MVP", &"mvp", &0_i64])
         .map_err(safe("insert m1"))?;
+    // Guard: a project that owns milestones cannot change kind away from 'project'.
+    assert!(
+        migrator
+            .execute(
+                &format!("UPDATE {schema}.items SET kind='task' WHERE id=$1"),
+                &[&p1],
+            )
+            .is_err()
+    );
     migrator
         .execute(&insert_ms, &[&m2, &p2, &"MVP", &"mvp", &0_i64])
         .map_err(safe("insert m2"))?;

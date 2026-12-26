@@ -224,7 +224,7 @@ The command prints these lines on stdout:
 ```text
 schema: SCHEMA
 store_id: dbs_...
-version: 0 -> 13 (created)       # or "12 -> 13 (upgraded)", or "13 -> 13 (already current)"
+version: 0 -> 14 (created)       # or "13 -> 14 (upgraded)", or "14 -> 14 (already current)"
 ```
 
 The `store_id` stays the same on every next run.
