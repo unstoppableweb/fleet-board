@@ -10,6 +10,7 @@
 import { createSignal, type JSX } from "solid-js";
 import { MenuList, type MenuCreate, type MenuItem, type MenuListApi, type MenuSource } from "./Menu";
 import { uid } from "./ids";
+import { isComposing } from "./layers";
 import { Popover } from "./Popover";
 import "./field.css";
 
@@ -53,7 +54,7 @@ export function Combobox(props: ComboboxProps): JSX.Element {
   const [api, setApi] = createSignal<MenuListApi | undefined>(undefined);
   let field: HTMLInputElement | undefined;
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (e.isComposing) return;
+    if (isComposing(e)) return;
     switch (e.key) {
       case "ArrowDown":
       case "ArrowUp":

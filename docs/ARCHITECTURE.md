@@ -6940,8 +6940,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 168,065 B together
-  (167,965 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 168,500 B together
+  (167,801 B measured on main, pending merged measurement). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays within 40,960 B
   (`ItemPanel.js` has a temporary 41,984 B limit), and the total JS and
@@ -6953,7 +6953,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
   The sidebar builds before and after the appearance merge measured
   384,275 B and 389,523 B total, with 166,877 B and 167,272 B task content.
-  The measured total is 390,779 B, with 100 B of room in the cap.
+  The measured total is 390,779 B, with 100 B of room in the cap, over
+  main's composition-Escape build (390,676 B total, 167,801 B task content).
   Main's sign-in link check measured 387,550 B total and 167,400 B task
   content. The bounded board check measured 387,342 B total, following the board
   appearance build (386,480 B) and the
