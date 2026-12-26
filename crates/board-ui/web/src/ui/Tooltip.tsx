@@ -54,10 +54,11 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
     timer = window.setTimeout(hide, 120);
   };
   const onKey = (e: KeyboardEvent): void => {
-    if (e.key !== "Escape" || !shown()) return;
-    // One layer per press: this Esc only hides the tooltip.
-    e.stopPropagation();
+    if (e.key !== "Escape" || e.defaultPrevented || !shown()) return;
     hide();
+    // An unrelated editor or overlay owns its own key.
+    if (e.target === target || !(e.target instanceof Element &&
+      e.target.closest("[data-ui-layer], [data-draft], [aria-expanded=true], input, textarea, select, [contenteditable]"))) e.stopPropagation();
   };
   createEffect(() => {
     if (!props.dismissFromPage || !shown()) return;

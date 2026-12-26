@@ -350,7 +350,7 @@ export class ItemController {
   private readonly abort = new AbortController();
   private statusNames = new Map<string, { name: string; category: StatusCategory; role?: string }>();
   private statusRows: readonly Status[] = [];
-  private related = new Map<string, { item?: Related | null; version: number; seq: number }>();
+  private related = new Map<string, { item?: Related | null; version: number; seq: number; epoch?: number }>();
   /** The epoch of the comment or history page request in flight (-1: none). */
   private commentsEpoch = -1;
   private historyEpoch = -1;
@@ -1537,15 +1537,18 @@ export class ItemController {
   /** Another item on this board (the project or parent), kept current by stream events. */
   relatedItem(id: string): Related | null | undefined {
     const held = this.related.get(id);
-    if (held !== undefined) return held.item;
-    if (!this.unavailable) {
+    if (held?.item !== undefined || held?.epoch === this.epoch) return held.item;
+    if (!this.disposed && !this.unavailable && !this.reloadPending) {
       const epoch = this.epoch;
-      this.related.set(id, { version: -2, seq: -1 });
+      this.related.set(id, { version: -2, seq: -1, epoch });
+      const missing = () => { if (epoch === this.epoch) this.putRelated(id, null, -1, -1); };
       void this.call("get_item", { item: id }).then(
-        ({ item, cursor }) => epoch === this.epoch && this.sameStore(cursor) && this.putRelated(id, item, item.version, cursorSeq(cursor)),
-        () => {
-          if (epoch === this.epoch && this.related.get(id)?.item === undefined) this.putRelated(id, null, -1, -1);
+        ({ item, cursor }) => {
+          if (epoch !== this.epoch) return;
+          if (this.sameStore(cursor)) this.putRelated(id, item, item.version, cursorSeq(cursor));
+          else missing();
         },
+        missing,
       );
     }
     return undefined;

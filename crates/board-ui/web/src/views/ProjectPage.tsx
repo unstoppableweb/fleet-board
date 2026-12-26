@@ -21,6 +21,7 @@ import { hashQuery, panelItemHash, parseListedRoute, parseRoute, parseUnifiedRou
 import { redactText } from "../safeLinks";
 import { ActivityFeed, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../store/activity";
 import { ActivityActors } from "../store/activityActors";
+import { agentLabel } from "../store/agents";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
 import { inProjectScope, projectTasksDirty } from "../store/projectTasks";
 import { ago } from "../time";
@@ -229,7 +230,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const progressTasks = createMemo((): ProgressTask[] => tasks().map((card) => ({ category: category(card), created_at: card.created_at, completed_at: card.completed_at, owner: card.owner })));
   const counts = createMemo(() => progressCounts(progressTasks()));
   const owners = createMemo(() => ownerCounts(progressTasks()));
-  const assigneeRows = capped(owners);
+  const assigneeRows = capped(owners, undefined, (row) => row.id);
   const series = createMemo((): DayPoint[] => {
     const project = p.project();
     const end = Math.max(minuteNow(), dateDay(project.due ?? "") ?? 0);
@@ -283,7 +284,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       <Show when={!failed()} fallback={<LoadError retry={() => void read()} />}>
         <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
           <Show when={owners().length > 0} fallback={<p class="muted">No tasks yet.</p>}>
-            <ul class="column-list">
+            <ul ref={assigneeRows.bind} class="column-list">
               <For each={assigneeRows.shown()}>
                 {(row) => {
                   const agent = () => row.id === null ? undefined : p.agent(row.id);
@@ -291,7 +292,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
                     <li>
                       <button type="button" class="prop-row prop-btn assignee-row" data-testid="assignee-row" data-agent={row.id ?? "none"} onClick={() => showOwner(row.id)}>
                         <Show when={agent()}>{(known) => <PresenceDot ui={props.presence ?? null} agent={known()} />}</Show>
-                        <span class="assignee-name">{redactText(agent()?.display_name || row.name)}</span>
+                        <span class="assignee-name">{row.id === null ? row.name : agentLabel(agent() ?? row)}</span>
                         <span class="assignee-count">{row.count}</span>
                       </button>
                     </li>

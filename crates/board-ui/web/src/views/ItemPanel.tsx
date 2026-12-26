@@ -1523,7 +1523,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       </section>
       <section class="item-section">
         <h3>Labels <Show when={labels().length > 0}><span class="muted">{labels().length}</span></Show></h3>
-        <div class="labels property-labels" data-testid="item-labels">
+        <div ref={labelRows.bind} class="labels property-labels" data-testid="item-labels">
           <For each={labelRows.shown()}>{(label) => <span class="column-label" onPointerOver={(e) => {
             const text = e.currentTarget.querySelector<HTMLElement>(".label-text");
             if (text) text.title = text.scrollWidth > text.clientWidth ? redactText(label.name) : "";
@@ -1562,7 +1562,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         <Show when={card().parent_id}>
           <section class="item-section"><h3>Parent</h3>
             <div class="column-row">
-              <Show when={parent()} fallback={<span class="muted">…</span>}>
+              <Show when={parent()} fallback={<span class="muted">{parent() === null ? "Parent unavailable" : "…"}</span>}>
                 {(item) => <TaskReference href={itemHash(addressBoard(), "task", item().number)}
                   reference={`${props.slug()}#${item().number}`} title={item().title}
                   category={controller.status(item().status_id)?.category ?? item().status_category}
@@ -1581,7 +1581,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               disabled={disabled() || subscriberUnavailable()} onClick={(e) => openMenu("subscriber", e.currentTarget as HTMLElement)} />
           </Show>
         }>Subscribers</SectionHeading>
-        <ul class="column-list subscribers" data-testid="item-subscribers" data-count={card().subscriber_count}>
+        <ul ref={subscriberRows.bind} class="column-list subscribers" data-testid="item-subscribers" data-count={card().subscriber_count}>
           <For each={subscriberRows.shown()}>
             {(id) => {
               const personal = id === props.self;

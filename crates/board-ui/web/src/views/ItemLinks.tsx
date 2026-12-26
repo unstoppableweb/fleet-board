@@ -30,7 +30,7 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
     p.track();
     return store.links;
   };
-  const rows = capped(links);
+  const rows = capped(links, undefined, (link) => `${link.kind}:${link.target}`);
   let addButton: HTMLButtonElement | undefined;
   const add = (e: SubmitEvent): void => {
     e.preventDefault();
@@ -56,7 +56,7 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
         </Show>
       }>Links</SectionHeading>
       <Show when={links().length > 0}>
-        <ul class="column-list item-links" data-testid="item-links">
+        <ul ref={rows.bind} class="column-list item-links" data-testid="item-links">
           <For each={rows.shown()}>
             {(link) => {
               // An access link to this daemon, or any target holding a board-format

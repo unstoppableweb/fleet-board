@@ -919,6 +919,34 @@ test("the mention lists: no editing session starts after the field loses focus, 
   await lists[1]!.nothing();
 });
 
+test("live subscriber changes keep the focused row reachable", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "subscriber-focus");
+  const agents = [];
+  for (let i = 0; i < 6; i += 1) agents.push((await newAgent(state, "subscriber-focus")).agent);
+  agents.sort((a, b) => a.id < b.id ? -1 : 1);
+  const [incoming, ...initial] = agents;
+  const { item } = await createTask(state, board, "Keep the focused subscriber", {
+    creator_level: "none", subscribers: initial.map((agent) => agent.name),
+  });
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const rows = panel.getByTestId("subscriber-chip");
+  await expect(rows).toHaveCount(5);
+  const fifth = rows.nth(4);
+  const id = await fifth.getAttribute("data-agent");
+  const level = panel.locator(`[data-testid="subscriber-chip"][data-agent="${id}"]`).getByTestId("subscriber-level");
+  await level.focus();
+  await rpc(state, "add_subscribers", { item: item.id, agents: [incoming!.id] });
+  await expect(rows.first()).toHaveAttribute("data-agent", incoming!.id);
+  await expect(level).toBeFocused();
+  await level.press("Enter");
+  await expect(page.getByTestId("subscription-level-menu")).toBeVisible();
+  await rpc(state, "remove_subscribers", { item: item.id, agents: [id] });
+  await expect(page.getByTestId("subscription-level-menu")).toHaveCount(0);
+  await expect(panel).toBeFocused();
+});
+
 test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-in human", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "pickers");
@@ -1989,6 +2017,23 @@ test("due dates: Shift D, typed and grid picks, the card date and its marks, his
 // Escape, an outside press or focus leaving the due row cancels a pending open.
 // Focus returns to the due-date button unless it moved to another control.
 // A cancelled open never shows the picker when the chunk arrives.
+test("Escape dismisses the focused date picker with a reference preview under the pointer", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "date-reference");
+  const parent = await createTask(state, board, "Parent reference");
+  const { item } = await createTask(state, board, "Task with a due date", { parent: parent.item.id });
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  await panel.getByTestId("item-parent").hover();
+  await expect(page.getByTestId("task-reference-preview")).toBeVisible();
+  await page.keyboard.press("Shift+D");
+  await expect(page.getByTestId("due-input")).toBeFocused();
+  await expect(page.getByTestId("task-reference-preview")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("due-popover")).toHaveCount(0);
+  await expect(panel).toBeVisible();
+});
+
 test("an open date picker follows a refreshed date and keeps typed text", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "date-refresh");

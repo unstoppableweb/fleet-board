@@ -3444,4 +3444,36 @@ describe("ItemStore: task relations reconcile by seq (phase 16)", () => {
     await settle();
     expect(controller.relatedItem(parentId)?.title).toBe("Parent after reload");
   });
+
+  it("restarts pending parent and project lookups when a reload fails", async () => {
+    const pending = ["tsk_parent", "prj_project"];
+    const releases = new Map<string, (value: { item: ItemDetail; cursor: Cursor }) => void>();
+    let failReload = false;
+    const result = (id: string, title: string, seq: number) => ({ item: detail(seq, "", { id, title }), cursor: cursor(seq) });
+    const fake = fakeRpc({
+      get_item: ({ item }) => {
+        const id = String(item);
+        if (pending.includes(id)) {
+          if (!releases.has(id)) return new Promise((resolve) => releases.set(id, resolve));
+          return result(id, "Fresh reference", 20);
+        }
+        if (failReload) throw new Error("Refresh failed");
+        return { item: detail(1, "", { parent_id: pending[0], project_id: pending[1] }), cursor: cursor(10) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 10),
+      item_history: () => page([], 10),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    for (const id of pending) expect(controller.relatedItem(id)).toBeUndefined();
+    failReload = true;
+    await expect(controller.load()).rejects.toThrow("Refresh failed");
+    for (const id of pending) {
+      expect(controller.relatedItem(id)).toBeUndefined();
+      releases.get(id)?.(result(id, "Stale reference", 30));
+    }
+    await settle();
+    for (const id of pending) expect(controller.relatedItem(id)?.title).toBe("Fresh reference");
+  });
 });
