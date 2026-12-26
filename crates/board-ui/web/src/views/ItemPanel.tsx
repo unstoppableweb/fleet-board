@@ -396,10 +396,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const hasSubTasks = (): boolean => subTaskCounts().total > 0;
   const [addingSubTask, setAddingSubTask] = createSignal(false);
   // Once loaded, the block stays: a last child that goes away never drops a title being typed.
-  const [subTasksOn, setSubTasksOn] = createSignal(false);
-  createEffect(() => {
-    if (hasSubTasks() || addingSubTask()) setSubTasksOn(true);
-  });
+  const subTasksOn = createMemo((shown) => shown || hasSubTasks() || addingSubTask(), false);
   const addressBoard = (): string => props.addressBoard ?? props.slug();
   const itemRef = createMemo(() => panelItemRefs(props.slug(), props.number).label);
   /** The full task page rather than the side panel (the peek); `pane` is the page's layout inside a view. */
@@ -1169,8 +1166,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   });
   const labelRows = capped(labels);
   const statusName = (): string => {
-    track();
-    return controller.statusName(card().status_id) ?? "…";
+    return statusInfo()?.name ?? "…";
   };
   const agentOf = (id: string): AgentRef => agentsById().get(id) ?? { id, name: id };
   const nameOf = (id: string): string => agentLabel(agentOf(id));
@@ -1398,7 +1394,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     contains: (node) => aside()?.contains(node) === true,
     blocked: disabled,
   }));
-  const statusInfo = (): { category: StatusCategory; color?: string } | undefined => {
+  const statusInfo = (): { name: string; category: StatusCategory; color?: string } | undefined => {
     track();
     return controller.status(card().status_id);
   };
