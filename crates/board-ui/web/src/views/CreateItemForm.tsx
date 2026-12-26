@@ -12,7 +12,7 @@
 // Subscribers. Cancel shows Esc and Create shows Ctrl/⌘ Enter
 // (docs/design/buttons.md, "Dialog actions").
 import { HiddenDialog, wrapTab } from "../ui/Popover";
-import { keepFocusOnChange } from "../ui/layers";
+import { FOCUSABLE, keepFocusOnChange } from "../ui/layers";
 import { createEffect, createMemo, createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { TextArea, TextField } from "../ui/Field";
@@ -97,7 +97,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   let titleInput: HTMLInputElement | undefined;
   let joinButton: HTMLButtonElement | undefined;
   const active = document.activeElement;
-  const opener = active instanceof HTMLElement && active !== document.body && active !== document.documentElement ? active : null;
+  const opener = active instanceof HTMLElement && active.matches(FOCUSABLE) ? active : null;
   // A form closed while its create is in flight (the view navigated away)
   // ignores the answer: it must not close a later form or open the panel.
   let alive = true;
