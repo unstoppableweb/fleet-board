@@ -1081,8 +1081,18 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
             .map_err(error)?;
     }
     if from < PROJECT_MILESTONES_SCHEMA_VERSION {
-        conn.execute_batch(include_str!("../migrations/0051_project_milestones.sql"))
+        // Skip if already present (older upgrade tests lower user_version by hand).
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name='milestone_id')",
+                [],
+                |row| row.get(0),
+            )
             .map_err(error)?;
+        if !present {
+            conn.execute_batch(include_str!("../migrations/0051_project_milestones.sql"))
+                .map_err(error)?;
+        }
         conn.pragma_update(None, "user_version", PROJECT_MILESTONES_SCHEMA_VERSION)
             .map_err(error)?;
     }

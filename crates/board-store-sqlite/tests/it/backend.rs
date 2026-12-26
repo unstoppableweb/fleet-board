@@ -16400,9 +16400,9 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
 
     let step = runbook_51_to_50()?;
     run_in_sqlite3_shell(&path, &step)?;
-    refused_44_to_43(&path, &step, "this step needs user_version 51", 50)?;
     let pre_count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
     assert_eq!(pre_count.schema_version, 50);
+    refused_44_to_43(&path, &step, "this step needs user_version 51", 50)?;
 
     let upgraded = SqliteStore::open(&path)?;
     assert_eq!(upgraded.store_id(), store_id);
