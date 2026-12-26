@@ -216,8 +216,8 @@ mod mentions;
 pub use mentions::{
     creator_subscription_contract, mentions_caps_changes_and_mentioners_contract,
     mentions_concurrent_subscriber_limit_contract, mentions_notice_routing_and_hourly_cap_contract,
-    mentions_pair_rate_limit_and_replay_contract, mentions_resolution_bounds_contract,
-    mentions_side_effects_and_current_search_contract,
+    mentions_pair_rate_limit_and_replay_contract, mentions_rate_limited_comment_fallback_contract,
+    mentions_resolution_bounds_contract, mentions_side_effects_and_current_search_contract,
 };
 mod relations;
 pub use relations::{
@@ -3788,6 +3788,7 @@ where
     ))
     .await?;
     mentions_pair_rate_limit_and_replay_contract(factory().await).await?;
+    mentions_rate_limited_comment_fallback_contract(factory().await).await?;
     mentions_notice_routing_and_hourly_cap_contract(factory().await).await?;
     mentions_resolution_bounds_contract(factory().await).await?;
     mentions_caps_changes_and_mentioners_contract(factory().await).await?;
@@ -5309,6 +5310,14 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::mentions_pair_rate_limit_and_replay_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mentions_rate_limited_comment_fallback_contract()
+            -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::mentions_rate_limited_comment_fallback_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

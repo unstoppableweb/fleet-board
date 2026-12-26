@@ -1289,9 +1289,14 @@ description or in a comment (maintainer request, phase 15).
   They can't be read from `mentions`, which holds only the current
   occurrences and loses a removed mention. One notice per (mentioner,
   mentioned, item) per minute, later ones coalesced; at most 30 per
-  (mentioner, mentioned) and 300 per mentioner per hour, over which the
-  notice is dropped. The occurrence, subscription and history are written
-  either way, and the result's `mention_notices` says what happened.
+  (mentioner, mentioned) and 300 per mentioner per hour. Over an hourly
+  limit, no `mentioned` notice is sent; a comment mention still sends a
+  plain `comment` notice (including to a recipient who did not follow the
+  item before, subject to normal digest delivery) if they do not already
+  have one for the event, while non-comment writes keep any ordinary
+  notice (such as `subscribe` on item creation). The occurrence,
+  subscription and history are written either way, and the result's
+  `mention_notices` still reports `rate_limited`.
 - **History**: `item_created`, `item_updated`, `comment_added` and
   `comment_edited` (an edit re-indexes the comment's mentions)
   carry `{field: "mentions", source, added, removed}` with agent snapshots,

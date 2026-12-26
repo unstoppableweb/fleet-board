@@ -157,7 +157,7 @@ pub enum MentionNoticeStatus {
     Sent,
     /// The same pair and item was notified within the last minute.
     Coalesced,
-    /// An hourly pair or sender limit dropped the notice.
+    /// An hourly pair or sender limit stopped the `mentioned` notice.
     RateLimited,
 }
 

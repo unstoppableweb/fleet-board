@@ -1678,3 +1678,303 @@ pub async fn creator_subscription_contract(store: Arc<dyn Store>) -> CaseResult 
     );
     Ok(())
 }
+
+/// Checks that over the hourly pair limit a comment mention still sends a plain
+/// `comment` notice (also to a non-follower, with digest urgency) while keeping
+/// `rate_limited` on the wire, and under the limit sends only `mentioned`.
+pub async fn mentions_rate_limited_comment_fallback_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{SetWaiting, Urgency, WaitingQuestion};
+
+    let sender = context(store.as_ref(), 1).await?;
+    let board = make_board(&store, "mentions-fallback", 2).await?;
+    let target = context_as(store.as_ref(), "mention-fallback-target", 3).await?;
+    let target_id = actor_id(&target)?;
+    store.join_board(&target, board.board.id).await?;
+
+    let under_item = store
+        .create_item(
+            &WriteCtx {
+                now: Timestamp(4),
+                ..sender.clone()
+            },
+            mention_item(board.board.id, "Under limit item", "", None)?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    store
+        .add_subscribers(
+            &WriteCtx {
+                now: Timestamp(5),
+                ..sender.clone()
+            },
+            under_item.id,
+            vec![target_id],
+            Some(SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+
+    // Under the pair limit: `mentioned` only, no duplicate plain `comment` notice.
+    let under = store
+        .add_comment(
+            &WriteCtx {
+                now: Timestamp(10_000),
+                ..sender.clone()
+            },
+            under_item.id,
+            CommentBody::parse("Under limit @mention-fallback-target")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        under.value.mentions.mention_notices[0].notice,
+        MentionNoticeStatus::Sent
+    );
+    let under_comments = store
+        .list_inbox(
+            target_id,
+            InboxFilter {
+                topic: Some(Topic::Comment),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(under_comments.items.len(), 0);
+    let under_mentions = store
+        .list_inbox(
+            target_id,
+            InboxFilter {
+                topic: Some(Topic::Mentioned),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(under_mentions.items.len(), 1);
+
+    // Exhaust the remaining 29 hourly pair-limit slots on separate items.
+    for index in 1..30_i64 {
+        let write = store
+            .create_item(
+                &WriteCtx {
+                    now: Timestamp(10_000 + index * 1_000),
+                    ..sender.clone()
+                },
+                mention_item(
+                    board.board.id,
+                    &format!("Fill {index} @mention-fallback-target"),
+                    "",
+                    None,
+                )?,
+                None,
+            )
+            .await?;
+        assert_eq!(
+            write.value.mentions.mention_notices[0].notice,
+            MentionNoticeStatus::Sent,
+            "fill index: {index}"
+        );
+    }
+
+    // Over the pair limit on a task the target did not follow before:
+    // wire status stays `rate_limited`, and the target receives one plain
+    // `comment` notice eligible for digest delivery.
+    let unfollowed = store
+        .create_item(
+            &WriteCtx {
+                now: Timestamp(50_000),
+                ..sender.clone()
+            },
+            mention_item(board.board.id, "Unfollowed item", "", None)?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let over = store
+        .add_comment(
+            &WriteCtx {
+                now: Timestamp(51_000),
+                ..sender.clone()
+            },
+            unfollowed.id,
+            CommentBody::parse("Over limit @mention-fallback-target")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        over.value.mentions.mention_notices[0].notice,
+        MentionNoticeStatus::RateLimited
+    );
+
+    // Over the pair limit when already subscribed at `all`: still one plain
+    // `comment` notice, no double.
+    let followed = store
+        .create_item(
+            &WriteCtx {
+                now: Timestamp(52_000),
+                ..sender.clone()
+            },
+            mention_item(board.board.id, "Followed item", "", None)?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    store
+        .add_subscribers(
+            &WriteCtx {
+                now: Timestamp(52_500),
+                ..sender.clone()
+            },
+            followed.id,
+            vec![target_id],
+            Some(SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    let over_followed = store
+        .add_comment(
+            &WriteCtx {
+                now: Timestamp(53_000),
+                ..sender.clone()
+            },
+            followed.id,
+            CommentBody::parse("Followed over limit @mention-fallback-target")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        over_followed.value.mentions.mention_notices[0].notice,
+        MentionNoticeStatus::RateLimited
+    );
+
+    // Over the pair limit on a comment edit: plain `comment` notice.
+    let edited_item = store
+        .create_item(
+            &WriteCtx {
+                now: Timestamp(54_000),
+                ..sender.clone()
+            },
+            mention_item(board.board.id, "Edited comment item", "", None)?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let initial = store
+        .add_comment(
+            &WriteCtx {
+                now: Timestamp(54_500),
+                ..sender.clone()
+            },
+            edited_item.id,
+            CommentBody::parse("Initial text")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    let edited = store
+        .edit_comment(
+            &WriteCtx {
+                now: Timestamp(55_000),
+                ..sender.clone()
+            },
+            initial.id,
+            CommentBody::parse("Edited text @mention-fallback-target")?,
+            None,
+        )
+        .await?;
+    assert_eq!(
+        edited.value.mentions.mention_notices[0].notice,
+        MentionNoticeStatus::RateLimited
+    );
+
+    // A wait question still arrives immediately as `waiting_on`.
+    store
+        .set_waiting(
+            &WriteCtx {
+                now: Timestamp(56_000),
+                ..sender.clone()
+            },
+            unfollowed.id,
+            SetWaiting {
+                agent: target_id,
+                question: WaitingQuestion::parse("Need a decision")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+
+    let mentions = store
+        .list_inbox(
+            target_id,
+            InboxFilter {
+                topic: Some(Topic::Mentioned),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(mentions.items.len(), 30);
+
+    let comments = store
+        .list_inbox(
+            target_id,
+            InboxFilter {
+                topic: Some(Topic::Comment),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(comments.items.len(), 3);
+    for (comment_id, expected_body) in [
+        (over.value.comment.id, "Over limit @mention-fallback-target"),
+        (
+            over_followed.value.comment.id,
+            "Followed over limit @mention-fallback-target",
+        ),
+        (initial.id, "Edited text @mention-fallback-target"),
+    ] {
+        let notice = comments
+            .items
+            .iter()
+            .find(|msg| {
+                msg.reference
+                    .as_ref()
+                    .and_then(|reference| reference.comment)
+                    == Some(comment_id)
+            })
+            .ok_or_else(|| StoreError::Internal("missing fallback comment notice".into()))?;
+        assert_eq!(notice.body.as_str(), expected_body);
+        assert_eq!(notice.urgency, Some(Urgency::Digest));
+    }
+
+    let waits = store
+        .list_inbox(
+            target_id,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(waits.items.len(), 1);
+    assert_eq!(waits.items[0].urgency, Some(Urgency::Immediate));
+    Ok(())
+}

@@ -234,7 +234,8 @@ mod items {
         board_watch_expiry_boundary_contract,
         creator_subscription_contract, mentions_caps_changes_and_mentioners_contract,
         mentions_concurrent_subscriber_limit_contract,
-        mentions_pair_rate_limit_and_replay_contract, mentions_resolution_bounds_contract,
+        mentions_pair_rate_limit_and_replay_contract,
+        mentions_rate_limited_comment_fallback_contract, mentions_resolution_bounds_contract,
         // Comment threads, edits, revisions and reactions; full delete contract.
         comment_delete_contract, wait_answered_comment_delete_contract,
         comment_edit_contract, comment_edit_participants_contract,

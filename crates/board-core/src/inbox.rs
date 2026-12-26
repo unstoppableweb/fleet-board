@@ -2253,6 +2253,23 @@ fn push_notifications(
     );
 }
 
+/// Plain `comment` notice for one recipient.
+pub fn comment_notification(
+    recipient: AgentId,
+    (board, item, comment): (&crate::Board, &ItemCard, &crate::Comment),
+    seq: Seq,
+) -> Notification {
+    let author = match comment.author.name.as_str() {
+        name if crate::holds_token(name) => "comment author".to_owned(),
+        name => format!("@{name}"),
+    };
+    let (n, title, body) = (item.number, &item.title, comment.body.as_str());
+    let subject = format!("{author} commented on {}#{n} {title}", board.slug);
+    let r = item_reference(board.id, item.id, Some(comment.id), seq);
+    let (role, topic) = (RecipientRole::Subscriber, Topic::Comment);
+    notification(recipient, role, topic, &subject, body, &r)
+}
+
 fn notification(
     recipient: crate::AgentId,
     role: RecipientRole,
