@@ -57,7 +57,7 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
     if (e.key !== "Escape" || !shown()) return;
     // An unrelated editor or overlay owns its own key.
     if (e.target === target || !(e.target instanceof Element &&
-      e.target.closest("[data-ui-layer], [data-draft], [aria-expanded=true], input, textarea, select, [contenteditable]"))) e.stopPropagation();
+      e.target.closest("[data-ui-layer], [role=dialog], [role=alertdialog], [data-draft], [aria-expanded=true], input, textarea, select, [contenteditable]"))) e.stopPropagation();
     hide();
   };
   createEffect(() => {

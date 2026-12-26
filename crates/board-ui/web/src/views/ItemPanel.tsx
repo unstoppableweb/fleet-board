@@ -1558,8 +1558,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               <Show when={parent()} fallback={<span class="muted">{parent() === null ? "Parent unavailable" : "…"}</span>}>
                 {(item) => <TaskReference href={itemHash(addressBoard(), "task", item().number)}
                   reference={`${props.slug()}#${item().number}`} title={item().title}
-                  category={controller.status(item().status_id)?.category ?? item().status_category}
-                  status={controller.statusName(item().status_id)} testid="item-parent" />}
+                  category={(track(), controller.status(item().status_id)?.category ?? item().status_category)}
+                  status={(track(), controller.statusName(item().status_id))} testid="item-parent" />}
               </Show>
             </div>
           </section>
