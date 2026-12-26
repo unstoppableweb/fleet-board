@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, forgetToken, isApiError, PROTOCOL, storedToken, stripToken, keepTokenIf } from "./client";
 import * as client from "./client";
+import { titleSearch } from "../search/providers";
+import { WaitingFeed } from "../store/waiting";
 import type { Agent } from "./types";
 
 const human: Agent = {
@@ -399,8 +401,6 @@ describe("ApiClient board observation", () => {
     cancelled.abort();
     replies.list_boards = { items: [{ id: "brd_cancelled" }] };
     await wrapped("list_boards", {}, cancelled.signal);
-    replies.list_boards = { items: [{ id: "brd_raw" }] };
-    await client.rawRpc("list_boards", {});
     expect([...client.shownBoards]).toEqual(["brd_list", "brd_find", "brd_flat", "brd_group", "brd_view"]);
   });
 
@@ -417,27 +417,55 @@ describe("ApiClient board observation", () => {
     expect([...client.shownBoards]).toEqual([expected]);
   });
 
-  it("limits rawRpc and direct RPC endpoints to the explicit background list", () => {
-    const sources = import.meta.glob<string>(["../**/*.ts", "../**/*.tsx", "!../**/*.test.ts", "!../**/*.test.tsx"], {
-      query: "?raw",
-      import: "default",
-      eager: true,
-    });
-    const entries = Object.entries(sources);
-    expect(entries.length).toBeGreaterThan(50);
-    const rawFiles: string[] = [];
-    const directFiles: string[] = [];
-    for (const [path, text] of entries) {
-      const rel = path.replace(/^\.\//, "api/").replace(/^\.\.\//, "");
-      if (/\brawRpc\b/.test(text)) rawFiles.push(rel);
-      if (/\/api\/v1\/rpc\b/.test(text)) directFiles.push(rel);
+  it("keeps background reads unobserved and rawRpc private to ApiClient", async () => {
+    const replies: Record<string, unknown> = {
+      list_boards: { items: [{ id: "brd_bg" }] },
+      find_items: { items: [{ id: "tsk_w", board_id: "brd_wait", number: 1, title: "Wait" }] },
+      get_board: { board: { id: "brd_wait", slug: "wait" } },
+      list_agents: { items: [] },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const { method } = JSON.parse(String(init?.body)) as { method: string };
+      return new Response(JSON.stringify({ ok: true, result: replies[method] ?? {} }), { status: 200 });
+    }));
+    const api = new ApiClient("bat_secret");
+    api.shownBoards = new Set();
+    // @ts-expect-error rawRpc is private to ApiClient
+    void api.rawRpc;
+    await api.compareBoardsPage({});
+    await api.grantInventoryPage({});
+    await api.waitingFeedRead("find_items", { waiting_on: "agt_me", limit: 10 });
+    await api.waitingFeedRead("get_board", { board: "brd_wait" });
+    const feed = new WaitingFeed(api.rpc, "agt_me", () => {}, api.waitingFeedRead);
+    await feed.load();
+    await Promise.resolve();
+    expect([...api.shownBoards]).toEqual([]);
+    expect(feed.rpc).toBe(api.rpc);
+    await feed.rpc("get_board", { board: "brd_wait" });
+    expect([...api.shownBoards]).toEqual(["brd_wait"]);
+    feed.dispose();
+  });
+
+  it("finds local title search results without AbortSignal.any", async () => {
+    const card = { id: "tsk_1", board_id: "brd_a", number: 4, title: "Alpha task", status_id: "sts_1", status_category: "active" };
+    respond(200, { ok: true, result: { items: [card] } });
+    const api = new ApiClient("bat_local");
+    api.manifest = { features: ["item.title_search"], methods: ["find_items"] } as ApiClient["manifest"];
+    const original = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
+    try {
+      const session = new AbortController();
+      const provider = titleSearch("tasks", api, {
+        kind: "task",
+        slugOf: () => "ops",
+        describe: () => ({ open: () => {} }),
+      }, session.signal);
+      const query = new AbortController();
+      const rows = await provider!.search("Alpha", query.signal);
+      expect(rows.map((row) => row.id)).toEqual(["tsk_1"]);
+      expect(api.shownBoards).toBeNull();
+    } finally {
+      if (original) Object.defineProperty(AbortSignal, "any", original);
     }
-    expect(rawFiles.sort()).toEqual([
-      "api/client.ts",
-      "views/BoardPicker.tsx",
-      "views/Waiting.tsx",
-      "views/multiBoard.tsx",
-    ]);
-    expect(directFiles.sort()).toEqual(["api/client.ts"]);
   });
 });

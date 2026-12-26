@@ -37,9 +37,20 @@ const flush = async () => {
 };
 
 function mount(rpc: ApiClient["rpc"], accessSignals = true) {
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    const { method, params } = JSON.parse(String(init?.body)) as { method: Parameters<Rpc>[0]; params: Parameters<Rpc>[1] };
+    try {
+      const result = await rpc(method, params as never, init?.signal ?? undefined);
+      return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+    } catch (error) {
+      if (error instanceof ApiError) {
+        return new Response(JSON.stringify({ ok: false, error: { code: error.code, message: error.message, retryable: error.retryable } }), { status: error.status });
+      }
+      throw error;
+    }
+  }));
   const client = new ApiClient("bat_test");
   client.manifest = { events: accessSignals ? ["board_access_ended"] : [] } as ApiClient["manifest"];
-  Object.defineProperty(client, "rawRpc", { value: rpc });
   setHostedRpc(client.rpc, accessSignals);
   const inbox = createRoot((dispose) => {
     disposers.push(dispose);
@@ -424,7 +435,7 @@ it("observes selector boards through wrapped client RPC calls", async () => {
   aborted.abort();
   await client.rpc("list_boards", {}, aborted.signal);
   phase = "bypass";
-  await client.rawRpc("list_boards", {});
+  await client.compareBoardsPage({});
   phase = "check1";
   seq = 3;
   overflow(2);

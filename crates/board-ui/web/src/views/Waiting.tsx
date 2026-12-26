@@ -38,10 +38,10 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
   const self = client.agent?.id;
   if (!hasWaiting(client.manifest) || !hasFindItems(client.manifest) || self === undefined) return null;
   const [tick, setTick] = createSignal(0, { equals: false });
-  const feed = new WaitingFeed(client.rawRpc, self, () => {
+  const feed = new WaitingFeed(client.rpc, self, () => {
     if (isApiError(feed.error) && feed.error.code === "unauthorized") onUnauthorized();
     setTick(0);
-  });
+  }, client.waitingFeedRead);
   // Notices, and snapshot recoveries (which replay no notices).
   if (inbox) {
     onCleanup(inbox.onEvent((event) => feed.applyInboxEvent(event)));

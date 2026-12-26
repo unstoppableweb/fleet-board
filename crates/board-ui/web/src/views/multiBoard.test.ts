@@ -679,3 +679,41 @@ it("falls back to client filtering when an explicit board subset exceeds 200 boa
   expect(filterBoardScope(over200, 201, true)).toEqual({ all_boards: true });
   expect(filterBoardScope(over200, 201, false)).toEqual({ all_boards: true });
 });
+
+it("observes a self-granted board discovered through the client", async () => {
+  const board = { id: "brd_granted", slug: "granted", name: "Granted" };
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    const { method } = JSON.parse(String(init?.body)) as { method: string };
+    const result = method === "get_board" ? { board, cursor: "dbs_test.2.tag" } : { items: [], cursor: "dbs_test.1.tag" };
+    return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+  }));
+  const { ApiClient } = await import("../api/client");
+  const client = new ApiClient("bat_test");
+  client.agent = { id: "agt_self" } as ApiClient["agent"];
+  client.manifest = { features: ["board.join_requires_grant"] } as ApiClient["manifest"];
+  client.shownBoards = new Set();
+  const entries = new Map<string, BoardEntry>([["brd_0", {
+    id: "brd_0",
+    controller: { onReloaded: () => () => {}, store: { cursor: "dbs_test.1.tag", lastSeq: 1, boardUnavailable: false }, applyEvent: vi.fn(), isDisposed: false, reset: vi.fn(async () => {}) },
+    view: { board: vi.fn() },
+  } as unknown as BoardEntry]]);
+  const collect = vi.fn();
+  const stream = new MultiBoardStream({
+    client, entries, presence: null, hasInbox: false, poll: true,
+    onState: vi.fn(), onUnauthorized: vi.fn(), onEvent: vi.fn(), onBoards: collect,
+  });
+  try {
+    stream.queueRestart();
+    await Promise.resolve();
+    const event = vi.mocked(EventStream).mock.lastCall?.[0].handlers.event;
+    event?.({
+      cursor: "dbs_test.2.tag", seq: 2, at: 2, actor: null, actor_name: "admin",
+      kind: "member_joined", board: board.id, data: { agent: { id: "agt_self" } },
+    } as never);
+    await vi.waitFor(() => expect(collect).toHaveBeenCalledExactlyOnceWith([board]));
+    expect(client.shownBoards.has(board.id)).toBe(true);
+  } finally {
+    stream.dispose();
+    vi.unstubAllGlobals();
+  }
+});

@@ -102,6 +102,12 @@ export function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export function anySignal(first: AbortSignal | undefined, second: AbortSignal): AbortSignal;
+export function anySignal(first?: AbortSignal, second?: AbortSignal): AbortSignal | undefined;
+export function anySignal(first?: AbortSignal, second?: AbortSignal): AbortSignal | undefined {
+  return first && second && typeof AbortSignal.any === "function" ? AbortSignal.any([first, second]) : first ?? second;
+}
+
 /** A fresh idempotency key: printable ASCII, no spaces, at most 128 characters. */
 export function newIdempotencyKey(): string {
   const c = globalThis.crypto;
@@ -306,7 +312,7 @@ export class ApiClient {
    * its query budget is sent again after a jittered wait
    * (`queryStopRetryDelay`); the caller sees only the last answer.
    */
-  readonly rawRpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
+  readonly #rawRpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
     const body = JSON.stringify(meta === undefined ? { method, params } : { method, params, meta });
     const readUnread = method !== "inbox_after" && method !== "events_after";
     const once = (): Promise<ResultOf<M>> =>
@@ -323,10 +329,13 @@ export class ApiClient {
     }
   };
   readonly rpc: Rpc = async <M extends MethodName>(...args: [M, ParamsOf<M>, AbortSignal?, RequestMeta?]): Promise<ResultOf<M>> => {
-    const result = await this.rawRpc(...args);
+    const result = await this.#rawRpc(...args);
     if (this.shownBoards && !args[2]?.aborted) observeReply(this.shownBoards, args[0], result);
     return result;
   };
+  readonly compareBoardsPage = (params: ParamsOf<"list_boards">, signal?: AbortSignal) => this.#rawRpc("list_boards", params, signal);
+  readonly grantInventoryPage = (params: ParamsOf<"list_boards">, signal?: AbortSignal) => this.#rawRpc("list_boards", params, signal);
+  readonly waitingFeedRead = <M extends "find_items" | "get_board">(method: M, params: ParamsOf<M>, signal?: AbortSignal) => this.#rawRpc(method, params, signal);
 
   /**
    * Uploads one file (`PUT /api/v1/attachments`, the raw bytes as the body)

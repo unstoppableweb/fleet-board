@@ -268,7 +268,7 @@ export class MultiBoardStream<E extends BoardEntry> {
     const onBoards = this.opts.onBoards;
     if (this.disposed || !onBoards || this.discovering.size >= 200) return;
     this.discovering.set(id, readScopedBoard(
-      () => (this.opts.client.rawRpc ?? this.opts.client.rpc)("get_board", { board: id }),
+      () => this.opts.client.rpc("get_board", { board: id }),
       (info) => {
         this.discovering.delete(id);
         if (info) {
@@ -285,7 +285,7 @@ export class MultiBoardStream<E extends BoardEntry> {
   private scheduleGrantCheck(): void {
     this.grantCheck ??= setTimeout(async () => {
       const check = this.grantCheck;
-      const boards = await allBoards({ rpc: this.opts.client.rawRpc ?? this.opts.client.rpc }).catch(() => undefined);
+      const boards = await allBoards(this.opts.client, undefined, undefined, this.opts.client.grantInventoryPage).catch(() => undefined);
       if (this.grantCheck !== check) return;
       this.grantCheck = undefined;
       this.scheduleGrantCheck();
@@ -372,7 +372,7 @@ export class MultiBoardStream<E extends BoardEntry> {
       }
       if (readable === unavailable) this.refreshGrants(entry, readable);
     };
-    void (this.opts.client.rawRpc ?? this.opts.client.rpc)("get_board", { board: entry.id }).then(
+    void this.opts.client.rpc("get_board", { board: entry.id }).then(
       () => confirmed(true),
       (error: unknown) => confirmed(errorCode(error) === "not_found" ? false : undefined),
     );
