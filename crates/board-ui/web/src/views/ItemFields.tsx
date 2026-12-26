@@ -185,7 +185,7 @@ export function ItemFieldsSection(p: {
                     }>
                       <form class="link-form field-edit-form" data-testid="field-edit-form" data-draft onSubmit={save}
                         onKeyDown={(e) => {
-                          if (e.key !== "Escape") return;
+                          if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
                           e.preventDefault();
                           closeEdit();
                         }}>

@@ -1172,7 +1172,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const nameOf = (id: string): string => agentLabel(agentOf(id));
   const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule; subscriber?: string } | null>(null);
   const subscribers = (): string[] => card().subscriber_ids ?? [];
-  const subscriberRows = capped(subscribers, () => menu()?.subscriber);
+  const subscriberRows = capped(() => [...subscribers()].sort((a, b) => Number(b === props.self) - Number(a === props.self)),
+    () => menu()?.subscriber);
   const subscribed = (): boolean => props.self !== null && subscribers().includes(props.self);
   const owning = (): boolean => props.self !== null && card().owner?.id === props.self;
 

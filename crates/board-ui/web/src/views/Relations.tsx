@@ -9,7 +9,7 @@
 // `task.cross_board_dependencies`). The lists come from the item
 // store, reconciled by seq (`store/item.ts`); writes follow the panel's rules
 // (`write`: disabled while a reload is pending, failures as its notice).
-import { createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import type { ItemCard, RelatedItem, Rpc } from "../api/types";
 import { MAX_RELATIONS } from "../api/types";
@@ -104,6 +104,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   let relateButton: HTMLElement | undefined;
   /** Ends the open that waits for the picker, if one does. */
   let stopWaiting: (() => void) | undefined;
+  createEffect(() => { if (p.frozen()) stopWaiting?.(); });
   onCleanup(() => {
     alive = false;
     stopWaiting?.();

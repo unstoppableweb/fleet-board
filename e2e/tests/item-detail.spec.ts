@@ -136,7 +136,15 @@ test("fields: add, edit and remove in the panel with update_item, values as text
   // Edit.
   await entry("brief").getByTestId("field-edit").focus();
   await entry("brief").getByTestId("field-edit").press("Enter");
-  await entry("brief").locator('[data-testid="field-edit-value"]').fill("docs/brief-2.md");
+  const draft = entry("brief").getByTestId("field-edit-value");
+  await draft.fill("docs/brief-2.md");
+  for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+    const allowed = await draft.evaluate((el, ime) => el.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", ...ime, bubbles: true, cancelable: true }),
+    ), ime);
+    expect(allowed).toBe(true);
+    await expect(draft).toHaveValue("docs/brief-2.md");
+  }
   await entry("brief").locator('[data-testid="field-save"]').click();
   await expect(entry("brief").locator('[data-testid="field-value"]')).toHaveText("docs/brief-2.md");
 

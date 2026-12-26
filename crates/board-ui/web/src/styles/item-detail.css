@@ -105,7 +105,7 @@
   flex: none;
 }
 
-@media (hover: hover) and (pointer: fine) {
+@media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
   .column-row:not(:hover, :focus-within) .row-action,
   .item-section:not(:hover, :focus-within) .subscriber-controls > .prop-row:not([data-unset]),
   .page-gutter .item-section:not(:hover, :focus-within) .section-head .ui-icon-button {
@@ -113,7 +113,7 @@
   }
 }
 
-@media (hover: none), (pointer: coarse) {
+@media (hover: none), (any-pointer: coarse) {
   .column-row,
   .page-gutter .prop-row {
     min-height: 44px;
