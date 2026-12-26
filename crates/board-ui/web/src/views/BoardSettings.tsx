@@ -192,6 +192,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   const [saved, setSaved] = createSignal(false);
   const [draft, setDraft] = createSignal<{ base: Appearance; patch: Appearance }>();
   const [anchor, setAnchor] = createSignal<HTMLElement>();
+  const [hexError, setHexError] = createSignal(false);
   let appearanceTrigger: HTMLButtonElement;
   const offered = canSetAppearance(props.client.manifest?.features);
   const { store } = ctx;
@@ -295,6 +296,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
       return true;
     });
   const save = (overwrite = false): void => {
+    if (hexError()) return;
     const appearance = draft();
     if (busy() || !readyToSave() || (appearance && (!mayEdit() || (conflict() && !overwrite)))) return;
     const params: Omit<ParamsOf<"update_board">, "board"> = changes();
@@ -409,6 +411,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
                 }, { signal });
                 onCleanup(() => events.abort());
                 return <Picker value={shownAppearance()} anchor={opener}
+                  onInvalid={setHexError}
                   fallback={props.board().id} busy={!canOpen()} onPick={pickAppearance} onClose={closePicker} />;
               }}
             </Show>
@@ -429,7 +432,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
               <Button size="sm" disabled={busy()} onClick={discardAppearance}>Use current</Button>
               <Button variant="primary" size="sm" disabled={!canOpen()} onClick={() => save(true)}>Save mine</Button>
             </>}>
-              <Button variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || !readyToSave() || !dirty()}>
+              <Button variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || hexError() || !readyToSave() || !dirty()}>
                 {busy() ? "Saving…" : "Save"}
               </Button>
             </Show>

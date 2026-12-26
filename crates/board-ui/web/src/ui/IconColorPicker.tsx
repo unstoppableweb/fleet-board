@@ -1,4 +1,4 @@
-import { createSignal, For, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { EntityIcon } from "./EntityIcon";
 import drawings from "./entityDrawings";
 import { Popover } from "./Popover";
@@ -16,6 +16,7 @@ interface Props {
   busy: boolean;
   onPick(patch: Appearance): void;
   onClose(): void;
+  onInvalid(bad: boolean): void;
 }
 
 const { presets, setDrawings } = EntityIcon.choices;
@@ -69,6 +70,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
   const [plane, setPlane] = createSignal<HSV>();
   const color = () => props.value.color;
   const invalid = () => hex() !== undefined && !parseHex(hex()!);
+  createEffect(() => { props.onInvalid(custom() && invalid()); onCleanup(() => props.onInvalid(false)); });
   const hsv = () => plane() ?? toHSV(color() ?? fallbackColor);
 
   const selectColor = (text?: string) => {
@@ -152,7 +154,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
             onInput={(event) => selectHSV([event.currentTarget.valueAsNumber, hsv()[1], hsv()[2]])} /></label>
           <label>Hex
             <input class="editor" value={hex() ?? color() ?? fallbackColor} readOnly={props.busy} aria-invalid={invalid()} aria-describedby={invalid() ? "appearance-invalid" : undefined}
-              onInput={(event) => selectColor(event.currentTarget.value)} />
+              onInput={(event) => { const v = event.currentTarget.value; v.trim().length === 7 ? selectColor(v) : setHex(v); }} onChange={(event) => selectColor(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") selectColor(event.currentTarget.value); }} />
           </label>
           <Show when={invalid()}><p id="appearance-invalid" class="notice error" role="alert">Enter a color like #3976cb.</p></Show>
         </div>
@@ -171,6 +173,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
 
   function pickPoint(event: PointerEvent & { currentTarget: HTMLButtonElement }) {
     if (event.type === "pointermove" && event.buttons !== 1) return;
+    if (event.type === "pointerdown") event.currentTarget.setPointerCapture(event.pointerId);
     const { clientWidth, clientHeight } = event.currentTarget;
     selectHSV([hsv()[0], clamp(event.offsetX / clientWidth), clamp(1 - event.offsetY / clientHeight)]);
   }

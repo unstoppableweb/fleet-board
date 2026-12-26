@@ -874,6 +874,7 @@ appearanceTest("appearance: recovery keeps the picker and waits for the role", a
     await picker.getByRole("button", { name: "Custom color" }).click();
     const hex = picker.getByRole("textbox", { name: "Hex" });
     await hex.fill("#AbC");
+    await hex.press("Enter");
     const choice = picker.getByRole("button", { name: "Folder", exact: true });
     recover = true;
     const reloading = page.waitForRequest((request) => request.postDataJSON()?.method === "get_board_view");
@@ -1350,4 +1351,97 @@ appearanceTest("appearance: a refused save still shows an error when the board c
   await expect(page.getByTestId("general-saved")).toBeVisible();
   await expect(error).toHaveCount(0);
   expect((await rpc(state, "get_board", { board })).board.icon).toBe("folder");
+});
+
+appearanceTest("appearance: hex typing applies only 6-digit values, commits 3-digit on Enter or blur, and disables Save only while the error shows", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  const save = page.getByTestId("general-save");
+  await appearanceTrigger(page).click();
+  const picker = appearancePicker(page);
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await expect(save).toBeEnabled();
+
+  const customToggle = picker.getByRole("button", { name: "Custom color" });
+  await customToggle.click();
+  const hex = picker.getByRole("textbox", { name: "Hex" });
+  await hex.fill("");
+  await hex.pressSequentially("#12345z");
+  await expect(picker.getByText("Enter a color like #3976cb.")).toBeVisible();
+  await expect(save).toBeDisabled();
+
+  await customToggle.click();
+  await expect(picker.getByText("Enter a color like #3976cb.")).toHaveCount(0);
+  await expect(save).toBeEnabled();
+  await customToggle.click();
+  await expect(picker.getByText("Enter a color like #3976cb.")).toBeVisible();
+  await expect(save).toBeDisabled();
+
+  await page.keyboard.press("Escape");
+  await expect(picker).toHaveCount(0);
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  const savedAfterBad = (await rpc(state, "get_board", { board })).board;
+  expect([savedAfterBad.icon, savedAfterBad.color]).toEqual(["folder", undefined]);
+
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Custom color" }).click();
+  await hex.fill("");
+  await hex.pressSequentially("#0f8");
+  await expect(save).toBeDisabled();
+  await hex.press("Enter");
+  await expect(save).toBeEnabled();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await save.click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.color).toBe("#00ff88");
+
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Custom color" }).click();
+  await hex.fill("");
+  await hex.pressSequentially("#123456");
+  await expect(save).toBeEnabled();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await save.click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.color).toBe("#123456");
+
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Custom color" }).click();
+  await hex.fill("");
+  await hex.pressSequentially("#abc");
+  await expect(save).toBeDisabled();
+  await hex.press("Tab");
+  await expect(save).toBeEnabled();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await save.click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.color).toBe("#aabbcc");
+});
+
+appearanceTest("appearance: dragging past the color area edge captures the pointer and clamps to the edge", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  await appearanceTrigger(page).click();
+  const picker = appearancePicker(page);
+  await picker.getByRole("button", { name: "Custom color" }).click();
+  const plane = picker.getByRole("button", { name: "Saturation and brightness" });
+  const hex = picker.getByRole("textbox", { name: "Hex" });
+  const box = (await plane.boundingBox())!;
+
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width + 120, box.y + box.height + 120, { steps: 1 });
+  await expect(hex).toHaveValue("#000000");
+  await page.mouse.move(box.x - 120, box.y - 120, { steps: 1 });
+  await expect(hex).toHaveValue("#ffffff");
+  await page.mouse.up();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(hex).toHaveValue("#ffffff");
+
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByTestId("general-save").click();
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.color).toBe("#ffffff");
 });
