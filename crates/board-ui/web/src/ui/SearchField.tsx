@@ -7,6 +7,7 @@
 import { Show, type JSX } from "solid-js";
 import { redactText } from "../safeLinks";
 import { IconButton } from "./Button";
+import { isComposing } from "./layers";
 import { CloseIcon, SearchIcon } from "./icons";
 import { uid } from "./ids";
 import { keyLabel } from "./shortcuts";
@@ -70,7 +71,7 @@ export function SearchField(props: SearchFieldProps): JSX.Element {
           props.onInput(field.value);
         }}
         onKeyDown={(e) => {
-          if (e.isComposing || props.readOnly) return;
+          if (isComposing(e) || props.readOnly) return;
           if (e.key === "Escape") {
             // Esc clears first (and stops there, so no panel closes under it); then leaves.
             if (props.value !== "") {
