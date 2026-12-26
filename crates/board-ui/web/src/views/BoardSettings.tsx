@@ -41,7 +41,7 @@ import "../styles/board-settings-page.css";
 
 export interface AppearanceEditor {
   open(opener: HTMLElement): void;
-  preview: Accessor<{ value: Appearance } | undefined>;
+  preview: Accessor<Appearance>;
 }
 
 export interface BoardSettingsProps {
@@ -189,7 +189,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   const [confirming, setConfirming] = createSignal(false);
   const { busy, error, setError, run } = busyState();
   const [saved, setSaved] = createSignal(false);
-  const [draft, setDraft] = createSignal<{ base: Appearance; value: Appearance }>();
+  const [draft, setDraft] = createSignal<{ base: Appearance; patch: Appearance }>();
   const [anchor, setAnchor] = createSignal<HTMLElement>();
   let appearanceTrigger: HTMLButtonElement;
   const offered = canSetAppearance(props.client.manifest?.features);
@@ -213,7 +213,15 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     setAnchor(opener);
     return true;
   };
-  props.setOpenAppearance({ open: openPicker, preview: draft });
+  const currentAppearance = (): Appearance => {
+    const { icon, color } = props.board();
+    return { icon, color };
+  };
+  const shownAppearance = (): Appearance => {
+    const edit = draft();
+    return edit ? { ...currentAppearance(), ...edit.patch } : props.board();
+  };
+  props.setOpenAppearance({ open: openPicker, preview: shownAppearance });
   onCleanup(() => {
     discardAppearance();
     props.setOpenAppearance(undefined);
@@ -222,19 +230,15 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     if (props.openAppearance && openPicker(appearanceTrigger)) relocate(settingsHash(props.board().slug, "general"));
   });
   const conflict = () => !!draft() && !sameAppearance(draft()!.base, props.board());
-  const currentAppearance = (): Appearance => {
-    const { icon, color } = props.board();
-    return { icon, color };
-  };
   const pickAppearance = (patch: Appearance) => {
     if (!canOpen()) return;
     const edit = draft();
-    const base = edit?.base ?? currentAppearance();
-    const value = { ...(edit?.value ?? base), ...patch };
+    const current = currentAppearance();
+    const next = { ...edit?.patch, ...patch };
     // The picker is portaled outside the settings form's edit listeners.
     noteEdit();
     setSaved(false);
-    setDraft(sameAppearance(base, value) ? undefined : { base, value });
+    setDraft(sameAppearance(current, { ...current, ...next }) ? undefined : { base: edit?.base ?? current, patch: next });
   };
   const held = (): "any" | "owner" => (props.board().move_policy === "owner" ? "owner" : "any");
   const heldScale = (): Scale => scaleOf(props.board().estimate_scale) as Scale;
@@ -270,20 +274,19 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     run(async () => {
       setSaved(false);
       const sentTimeline = store.timeline;
-      const canSend = () => draft() === appearance && sentTimeline === store.timeline && mayEdit();
+      const liveDraft = () => draft() === appearance && sentTimeline === store.timeline && !ctx.lost();
       let mismatch: string | undefined;
       const result = await ctx.write(action, "update_board", { board: ctx.board(), ...params }, (message, error) => {
         if (appearance && errorReason(error) === "board_appearance_mismatch") mismatch = message;
         else setError(message);
-      }, appearance ? canSend : undefined);
-      if (mismatch && canSend()) {
+      }, appearance ? () => liveDraft() && mayEdit() : undefined);
+      if (mismatch && liveDraft()) {
         const current = await props.client.rpc("get_board", { board: ctx.board() }).catch(() => undefined);
-        if (!canSend()) return false;
+        if (!liveDraft()) return false;
         if (current && cursorStoreId(current.cursor) === store.storeId) store.applyBoard(current.board);
         else setError(mismatch);
       }
-      if (result === undefined || (appearance && !canSend())) return false;
-      if (!ctx.accept(result)) return !appearance;
+      if (result === undefined || result.board.id !== props.board().id || !ctx.accept(result)) return result !== undefined && !appearance;
       store.applyBoard(result.board);
       ctx.statuses.applySet("task", result.task_statuses, result.cursor);
       ctx.statuses.applySet("project", result.project_statuses, result.cursor);
@@ -294,9 +297,8 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     if (busy() || !readyToSave() || (appearance && (!mayEdit() || (conflict() && !overwrite)))) return;
     const params: Omit<ParamsOf<"update_board">, "board"> = changes();
     if (appearance) {
-      const { base, value } = appearance;
       for (const field of ["icon", "color"] as const) {
-        if (base[field] !== value[field]) params[field] = value[field] ?? null;
+        if (field in appearance.patch) params[field] = appearance.patch[field] ?? null;
       }
       params.if_appearance = currentAppearance();
     }
@@ -405,7 +407,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
                   opener.focus();
                 }, { signal });
                 onCleanup(() => events.abort());
-                return <Picker value={draft()?.value ?? props.board()} anchor={opener}
+                return <Picker value={shownAppearance()} anchor={opener}
                   fallback={props.board().id} busy={!canOpen()} onPick={pickAppearance} onClose={closePicker} />;
               }}
             </Show>

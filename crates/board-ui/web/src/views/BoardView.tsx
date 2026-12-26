@@ -913,10 +913,12 @@ export function BoardView(props: {
   const heading = (
     <span class="entity-label">
       <Show when={board()}>{(current) => {
-        const shown = () => appearanceEditor()?.preview()?.value ?? current();
+        const shown = () => appearanceEditor()?.preview() ?? current();
         return <a class="entity-label"
           href={appearance && admin() ? settingsHash(current().slug, (appearanceEditor() && section()) ?? "appearance") : undefined}
           aria-label={appearance && admin() ? "Change board icon and color" : undefined}
+          onFocusOut={() => { if (section() === "appearance") relocate(settingsHash(current().slug, "general")); }}
+          onKeyDown={(event) => { if (event.key === "Escape" && section() === "appearance") relocate(settingsHash(current().slug, "general")); }}
           onClick={(event) => {
             const open = appearanceEditor()?.open;
             if (!open || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

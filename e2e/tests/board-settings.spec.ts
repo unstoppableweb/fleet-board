@@ -1172,3 +1172,76 @@ appearanceTest("appearance: invalid hex does not change the draft and only known
   const cleared = (await rpc(state, "get_board", { board })).board;
   expect([cleared.icon, cleared.color]).toEqual([undefined, undefined]);
 });
+
+appearanceTest("appearance: a save that lands during a same-timeline reload clears the draft instead of conflicting", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  await appearanceTrigger(page).click();
+  const picker = appearancePicker(page);
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await picker.getByRole("button", { name: "Close", exact: true }).click();
+
+  let markCommitted!: () => void;
+  const committed = new Promise<void>((resolve) => { markCommitted = resolve; });
+  let releaseReply!: () => void;
+  const holdReply = new Promise<void>((resolve) => { releaseReply = resolve; });
+  let releaseSnapshot!: () => void;
+  const holdSnapshot = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+  let holdReload = false;
+  await page.route("**/api/v1/rpc", async (route) => {
+    const method = route.request().postDataJSON()?.method;
+    if (method === "update_board") {
+      const response = await route.fetch();
+      markCommitted();
+      await holdReply;
+      return route.fulfill({ response });
+    }
+    if (holdReload && method === "get_board_view") {
+      await holdSnapshot;
+    }
+    return route.fallback();
+  });
+  try {
+    await page.getByTestId("general-save").click();
+    await committed;
+    holdReload = true;
+    const reloading = page.waitForRequest((request) => request.postDataJSON()?.method === "get_board_view");
+    await rpc(state, "create_status", { board, kind: "task", name: "Reload during save", category: "active" });
+    await reloading;
+    const replied = page.waitForResponse((response) => response.request().postDataJSON()?.method === "update_board");
+    releaseReply();
+    await (await replied).finished();
+    releaseSnapshot();
+    await expect(page.getByTestId("general-saved")).toBeVisible();
+    await expect(page.getByTestId("general-unsaved")).toHaveCount(0);
+    await expect(page.getByText("The board icon or color changed.", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Save mine" })).toHaveCount(0);
+    expect((await rpc(state, "get_board", { board })).board.icon).toBe("folder");
+  } finally {
+    releaseReply();
+    releaseSnapshot();
+  }
+});
+
+appearanceTest("appearance: Reset after another actor's icon change keeps the clear draft and restores defaults on Save mine", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  const picker = appearancePicker(page);
+  await appearanceTrigger(page).click();
+  await picker.getByRole("button", { name: "Folder", exact: true }).click();
+  await expect(page.getByTestId("general-unsaved")).toHaveText("Not saved");
+
+  await rpc(state, "update_board", { board, icon: "gem", color: "#13579b" });
+  const conflict = page.getByText("The board icon or color changed.", { exact: true });
+  await expect(conflict).toBeVisible();
+  await picker.getByRole("button", { name: "Reset", exact: true }).click();
+  await expect(conflict).toBeVisible();
+  await expect(page.getByTestId("general-unsaved")).toHaveText("Not saved");
+  const saveMine = page.getByRole("button", { name: "Save mine" });
+  await expect(saveMine).toBeEnabled();
+  await saveMine.click();
+  await expect(conflict).toHaveCount(0);
+  await expect(page.getByTestId("general-saved")).toBeVisible();
+  const cleared = (await rpc(state, "get_board", { board })).board;
+  expect([cleared.icon, cleared.color]).toEqual([undefined, undefined]);
+});
