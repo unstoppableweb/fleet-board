@@ -6123,6 +6123,124 @@ async fn a_channel_change_stops_a_local_probe_without_recording_a_failure() -> T
     Ok(())
 }
 
+fn test_board(store: Arc<board_store_sqlite::SqliteStore>) -> crate::Board {
+    let meta = crate::DaemonMeta {
+        version: "test".to_owned(),
+        build: "delivery-test".to_owned(),
+        pid: std::process::id(),
+        started_at: Timestamp(1),
+        http_url: None,
+        fleet_bin: None,
+    };
+    crate::Board::new(store as Arc<dyn Store>, meta)
+}
+
+async fn paused_exec_update(
+    dir: &Path,
+    initial: DeliveryChannelRegistration,
+    params: &serde_json::Value,
+) -> TestResult<(Arc<dyn Store>, AgentId, Arc<RecordedExec>)> {
+    let (store, batch) = claimed_channel(dir, initial).await?;
+    let id = batch.agent.id;
+    let daemon = test_board(store.clone());
+    let (pause, due, resume) = SendPause::after_the_check();
+    let recorded = Arc::new(RecordedExec::default());
+    let t = transports(dir);
+    let worker = tokio::spawn(deliver_batch(
+        store.clone(),
+        ExecChannel::with_runner(recorded.clone()),
+        t.webhook,
+        t.fleet,
+        batch,
+        store.redaction_generation().finished,
+        daemon.disables.watch(id, inactive_shutdown()),
+        Some(Arc::new(pause)),
+    ));
+    tokio::time::timeout(DECISION_BUDGET, due).await??;
+    let body = serde_json::json!({"method": "update_agent", "params": params});
+    let admin = board_core::ActorRef::LocalAdmin;
+    daemon
+        .dispatch(serde_json::from_value(body)?, &admin)
+        .await?;
+    let _ = resume.send(());
+    let done = tokio::time::timeout(DECISION_BUDGET, worker).await??;
+    assert!(done.is_none());
+    Ok((store, id, recorded))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_channel_update_holds_the_delivery_stop_until_store_return() -> TestResult {
+    use board_core::{ActorRef, AgentLookup};
+    let dir = tempfile::tempdir()?;
+    let exec = registration(serde_json::json!({"kind": "exec", "argv": ["/nonexistent/a"]}));
+    let (store, batch) = claimed_channel(dir.path(), exec).await?;
+    let id = batch.agent.id;
+    let daemon = test_board(store.clone());
+    let mut epochs = daemon.disables.watch(id, inactive_shutdown());
+    assert_eq!(epochs.settled().await, Some(0));
+    let (release, reached) = board_store_sqlite::test_support::hold_next_batch(&store);
+    let wait = tokio::task::spawn_blocking(move || reached.recv_timeout(DECISION_BUDGET));
+    let body = serde_json::json!({"method": "update_agent", "params": {"agent": "backstop", "delivery_channels": []}});
+    let req = serde_json::from_value(body)?;
+    let caller = tokio::spawn(async move { daemon.dispatch(req, &ActorRef::LocalAdmin).await });
+    wait.await??;
+    caller.abort();
+    let _ = caller.await;
+    let mut settled = Box::pin(epochs.settled());
+    let held = futures::poll!(settled.as_mut()).is_pending();
+    let _ = release.send(());
+    assert!(held, "stop stays pending until the store write returns");
+    let epoch = tokio::time::timeout(DECISION_BUDGET, settled).await?;
+    assert_eq!(epoch, Some(1));
+    let after = store.get_agent(&AgentLookup::Id(id)).await?;
+    assert_eq!(
+        after.delivery_channels,
+        [] as [board_core::DeliveryChannel; 0]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_update_without_channels_takes_no_delivery_stop() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let exec = registration(serde_json::json!({"kind": "exec", "argv": ["/nonexistent/b"]}));
+    let params = serde_json::json!({"agent": "backstop", "display_name": "renamed"});
+    let (_, _, recorded) = paused_exec_update(dir.path(), exec, &params).await?;
+    assert_eq!(recorded.starts.load(Ordering::SeqCst), 1);
+    let inputs = recorded.inputs.lock().map_err(|_| "poisoned")?;
+    assert_eq!(inputs.len(), 1);
+    assert!(!inputs[0].is_empty(), "claimed batch arrives");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_channel_has_no_failure_or_failing_time_after_a_channel_change() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let keep = serde_json::json!({"kind": "exec", "argv": ["/nonexistent/keep"]});
+    let add = serde_json::json!({"kind": "exec", "argv": ["/nonexistent/add"]});
+    let keep_reg = registration(keep.clone());
+    let params = serde_json::json!({"agent": "backstop", "delivery_channels": [keep, add]});
+    let (store, id, recorded) = paused_exec_update(dir.path(), keep_reg.clone(), &params).await?;
+    let after = store.get_agent(&board_core::AgentLookup::Id(id)).await?;
+    let kept = after
+        .delivery_channels
+        .into_iter()
+        .find(|c| c.registration == keep_reg)
+        .ok_or("kept")?;
+    assert_eq!(kept.state, board_core::DeliveryChannelState::Ok);
+    assert!(kept.last_error.is_none());
+    let db = dir.path().join("backstop.db");
+    let sql = "SELECT COALESCE(MAX(failing_ms), 0) FROM deliveries";
+    let max_failing: i64 = tokio::task::spawn_blocking(move || {
+        rusqlite::Connection::open(db)?.query_row(sql, [], |r| r.get(0))
+    })
+    .await??;
+    assert_eq!(max_failing, 0);
+    let inputs = recorded.inputs.lock().map_err(|_| "poisoned")?;
+    assert!(inputs.iter().all(Vec::is_empty));
+    Ok(())
+}
+
 #[tokio::test]
 async fn hosted_credential_expiry_cancels_probe_output() -> TestResult {
     let dir = tempfile::tempdir()?;
