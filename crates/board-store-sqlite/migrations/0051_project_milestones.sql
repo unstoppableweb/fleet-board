@@ -2,7 +2,7 @@
 CREATE TABLE project_milestones (
  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
  name TEXT NOT NULL, name_fold TEXT NOT NULL, position INTEGER NOT NULL CHECK(position >= 0),
- UNIQUE(project_id, name_fold), UNIQUE(project_id, position));
+ UNIQUE(project_id, name_fold), UNIQUE(project_id, position)) WITHOUT ROWID;
 CREATE INDEX project_milestones_order ON project_milestones(project_id, position, id);
 ALTER TABLE items ADD COLUMN milestone_id TEXT REFERENCES project_milestones(id) ON DELETE RESTRICT;
 CREATE INDEX items_milestone ON items(milestone_id) WHERE milestone_id IS NOT NULL;
