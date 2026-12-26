@@ -204,7 +204,7 @@ export class InboxController {
     this.overflowRuns = this.reloadQueued ? this.overflowRuns + 1 : 0;
     if (!this.boardCheckStopped) return false;
     this.loading = false;
-    this.options.onGateChange?.(false);
+    this.startAccessCheck();
     this.store.changed();
     return true;
   }

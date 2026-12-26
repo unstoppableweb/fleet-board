@@ -46,6 +46,7 @@ function ActivityEntry(p: {
   board?: () => BoardSummary | undefined;
   now: () => number;
 }): JSX.Element {
+  const boardLabel = useBoardLabel();
   const described = createMemo(() => p.describe(p.event));
   const id = eventItemId(p.event);
   const info = () => {
@@ -56,7 +57,7 @@ function ActivityEntry(p: {
   const link = createMemo(() => {
     const found = info();
     if (found === undefined || found.gone) return;
-    if (!p.board) return itemLink(found, p.boardId, p.slug());
+    if (!p.board) return itemLink(found, p.boardId, p.slug(), boardLabel);
     if (found.board === undefined) return;
     const slug = found.slug ?? (found.board === p.boardId ? p.slug() : p.ctx.boardSlug?.(found.board));
     return {

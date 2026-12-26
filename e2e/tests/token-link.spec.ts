@@ -1052,6 +1052,51 @@ test("while the questions' chunk loads or fails, nothing is adopted or stored; R
   await expect(signedIn).toHaveAttribute("title", new RegExp(`Signed in as ${state.agent.name} `));
 });
 
+test("a sign-in link offers a retry after the preview request fails", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "preview-retry");
+  const other = await newAgent(state, "preview-retry-human", "human");
+  await openBoard(page, state, board);
+  let status = 503;
+  await page.route("**/api/v1/hello", (route) =>
+    route.request().headers().authorization === `Bearer ${other.token}` && status
+      ? route.fulfill({ status }) : route.fallback());
+  const dialog = switchDialog(page);
+  const retry = dialog.getByRole("button", { name: "Try again" });
+  await pasteLink(page, other.token);
+  await expect(dialog.getByRole("heading")).toHaveText("Could not check this link");
+  expect(await storedIs(page, state.token)).toBe(true);
+  expect(page.url().includes("token=")).toBe(false);
+  status = 401;
+  await retry.click();
+  await expect(dialog.getByRole("heading")).toHaveText("This sign-in link isn't valid");
+  await expect(retry).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  status = 503;
+  await pasteLink(page, other.token);
+  await expect(retry).toBeVisible();
+  status = 0;
+  await retry.click();
+  await expect(dialog.getByRole("heading")).toContainText(other.agent.name);
+  expect(await storedIs(page, state.token)).toBe(true);
+});
+
+test("a sign-in link offers a retry after the preview script fails to load", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "preview-script");
+  const other = await newAgent(state, "preview-script-human", "human");
+  await openBoard(page, state, board);
+  let fail = true;
+  await page.route("**/assets/SignInHelp-*.js", (route) => fail ? route.abort() : route.fallback());
+  await pasteLink(page, other.token);
+  const dialog = switchDialog(page);
+  await expect(dialog.getByRole("heading")).toHaveText("Could not check this link");
+  fail = false;
+  await dialog.getByRole("button", { name: "Try again" }).click();
+  await expect(dialog.getByRole("heading")).toContainText(other.agent.name);
+  expect(await storedIs(page, state.token)).toBe(true);
+});
+
 // PR #93 review run 1: a link adopted without asking is stored only once its
 // session's hello names a human, and while that hello fails some other way
 // (the daemon unreachable) no view loads, so nothing but hello is ever sent

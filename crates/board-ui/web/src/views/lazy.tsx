@@ -15,7 +15,7 @@ import { createSignal, Match, onCleanup, Switch, untrack, type Component, type J
  * and the error ("Loading the board activity…"). `preload()` starts the load
  * early, so the first render has the component at once.
  */
-export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string, onFailure?: () => void): ((props: P) => JSX.Element) & { preload: () => void } {
+export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string, onFailure?: () => void, loadError?: (props: P) => string | undefined): ((props: P) => JSX.Element) & { preload: () => void } {
   let loaded: Component<P> | undefined;
   let pending: Promise<Component<P>> | undefined;
   const get = (): Promise<Component<P>> => {
@@ -71,7 +71,7 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
         <Match when={component()}>{(c) => untrack(() => c()(props))}</Match>
         <Match when={failures() > 0}>
           <p ref={() => onFailure?.()} class="notice error lazy-error" role="alert" data-testid="lazy-error">
-            Could not load {label}.{" "}
+            {loadError?.(props) ?? `Could not load ${label}.`}{" "}
             <button type="button" class="tool" data-testid="lazy-retry" onClick={attempt}>
               Retry
             </button>
