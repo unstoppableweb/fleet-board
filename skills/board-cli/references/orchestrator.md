@@ -586,11 +586,11 @@ board activity -b web --kind mentions --since "$CURSOR"
 - **Rate limits:** one notice per mentioner, mentioned agent and item per
   minute (later ones are coalesced), 30 per pair per hour and 300 per
   mentioner per hour. Over an hourly limit, `mention_notices` reports
-  `rate_limited` (the CLI warns on stderr that the person got only the
-  plain notice, not a mention notice): a comment mention still sends a
-  plain `comment` notice (even if they did not follow the item before, and
-  it can go into a digest), and the mention and subscription are still
-  written.
+  `rate_limited` and the CLI warns on stderr that the person got no
+  mention notice. A comment mention still gives a plain `comment` notice
+  (also to a person who did not follow the item, and it can go into a
+  digest). A mention in a title or description edit sends nothing. The
+  mention and the subscription are still written.
 - **Editing:** an edit notifies only newly mentioned agents. Removing a
   mention doesn't unsubscribe anyone.
 

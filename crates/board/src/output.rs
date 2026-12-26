@@ -448,7 +448,7 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
             .filter(|notice| notice["notice"] == "rate_limited")
         {
             eprintln!(
-                "warning: @{} got only the plain notice, not a mention notice (rate limited)",
+                "warning: @{} got no mention notice (rate limited); a comment still gives a plain notice, a title or description edit sends nothing",
                 text(&notice["agent"], "name")
             );
         }
