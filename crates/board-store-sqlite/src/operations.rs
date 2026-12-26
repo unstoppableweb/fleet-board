@@ -9826,6 +9826,7 @@ fn reactivate_wait(
     pre: Precondition,
 ) -> Result<ItemCard> {
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
+    db::project_item_detail(m.conn, &mut item)?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
     if !m.ctx.actor.is_local_admin() {
         item_member(m, item.card.board_id)?;
@@ -9989,6 +9990,7 @@ fn clear_waiting(
     let reason =
         board_core::normalize_wait_clear_reason(clear.reason.as_deref()).map_err(db::invalid)?;
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
+    db::project_item_detail(m.conn, &mut item)?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
     if !m.ctx.actor.is_local_admin() {
         item_member(m, item.card.board_id)?;
@@ -10212,6 +10214,7 @@ fn set_subscription_level(
         ));
     }
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
+    db::project_item_detail(m.conn, &mut item)?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
     item_member(m, item.card.board_id)?;
     precondition(&item.card, pre)?;

@@ -507,10 +507,8 @@ impl<'a> HostedGate<'a> {
                     .map_err(db::error)?;
                 if let Some(name) = name {
                     saved.name = board_core::MilestoneName::parse(&name).map_err(db::invalid)?;
-                    Some(saved)
-                } else {
-                    None
                 }
+                Some(saved)
             }
             _ => None,
         };

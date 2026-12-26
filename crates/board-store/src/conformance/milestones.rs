@@ -3,7 +3,8 @@ use std::sync::Arc;
 use board_core::{
     AgentLookup, ConflictReason, EventBody, Fingerprint, IdempotencyKey, ItemChange, ItemId,
     ItemKind, ItemRef, MilestoneCounts, MilestoneName, PageRequest, ProjectId, StatusCategory,
-    input::{ItemPatch, MoveTo, Position, Precondition, SetOwner},
+    SubscriptionLevel, WaitingQuestion,
+    input::{ItemPatch, MoveTo, Position, Precondition, SetOwner, SetWaiting},
     limits,
 };
 
@@ -1224,7 +1225,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     let clear_replayed = run(
         member_id,
         "set_task_milestone",
-        clear_target,
+        clear_target.clone(),
         store.set_task_milestone(
             &clear_key,
             t_clear_replay,
@@ -1237,6 +1238,150 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     assert!(clear_replayed.replayed);
     assert_eq!(clear_replayed.value.project_id, Some(p1));
     assert!(clear_replayed.value.milestone.is_none());
+
+    // Hosted no-op mutations project the current milestone on return and replay.
+    let noop_item_target = Target::Item(ItemRef::Id(ItemId::Task(t_clear_replay)), None);
+    let clear_wait_key = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: IdempotencyKey::parse("ms-noop-clear-wait")?,
+            method: "clear_waiting".into(),
+            fingerprint: Fingerprint::from_bytes([23; 32]),
+        }),
+        ..member.clone()
+    };
+    let noop_clear_wait = run(
+        member_id,
+        "clear_waiting",
+        noop_item_target.clone(),
+        store.clear_waiting(
+            &clear_wait_key,
+            ItemId::Task(t_clear_replay),
+            None,
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert_eq!(
+        noop_clear_wait
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "GammaRenamed"))
+    );
+    let noop_upd = run(
+        member_id,
+        "update_item",
+        noop_item_target.clone(),
+        store.update_item(
+            &member,
+            ItemId::Task(t_clear_replay),
+            ItemPatch::default(),
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert_eq!(
+        noop_upd
+            .value
+            .item
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "GammaRenamed"))
+    );
+    let noop_set_ms = run(
+        member_id,
+        "set_task_milestone",
+        clear_target,
+        store.set_task_milestone(
+            &member,
+            t_clear_replay,
+            p1,
+            Some(m2.id),
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert_eq!(
+        noop_set_ms
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "GammaRenamed"))
+    );
+    run(
+        member_id,
+        "add_subscribers",
+        noop_item_target.clone(),
+        store.add_subscribers(
+            &member,
+            ItemId::Task(t_clear_replay),
+            vec![member_id],
+            Some(SubscriptionLevel::All),
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    let noop_sub = run(
+        member_id,
+        "set_subscription_level",
+        noop_item_target.clone(),
+        store.set_subscription_level(
+            &member,
+            ItemId::Task(t_clear_replay),
+            member_id,
+            SubscriptionLevel::All,
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert_eq!(
+        noop_sub
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "GammaRenamed"))
+    );
+    run(
+        member_id,
+        "set_waiting",
+        noop_item_target.clone(),
+        store.ask(
+            &member,
+            ItemId::Task(t_clear_replay),
+            SetWaiting {
+                agent: owner_id,
+                question: WaitingQuestion::parse("ready?")?,
+                questions: None,
+            },
+            false,
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    let noop_reactivate = run(
+        member_id,
+        "reactivate_wait",
+        noop_item_target.clone(),
+        store.reactivate_wait(
+            &member,
+            ItemId::Task(t_clear_replay),
+            None,
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert_eq!(
+        noop_reactivate
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "GammaRenamed"))
+    );
 
     let move_replay_key = WriteCtx {
         idempotency: Some(Idempotency {
@@ -1351,7 +1496,51 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     .await?;
     assert!(moved_after_del.replayed);
     assert_eq!(moved_after_del.value.project_id, Some(p1));
-    assert!(moved_after_del.value.milestone.is_none());
+    assert_eq!(
+        moved_after_del
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "GammaRenamed"))
+    );
+    let set_after_del = run(
+        member_id,
+        "set_task_milestone",
+        set_target.clone(),
+        store.set_task_milestone(&set_key, t1, p1, Some(m2.id), Precondition::default()),
+    )
+    .await?;
+    assert!(set_after_del.replayed);
+    assert_eq!(
+        set_after_del
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "Gamma"))
+    );
+    let clear_wait_after_del = run(
+        member_id,
+        "clear_waiting",
+        noop_item_target.clone(),
+        store.clear_waiting(
+            &clear_wait_key,
+            ItemId::Task(t_clear_replay),
+            None,
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert!(clear_wait_after_del.replayed);
+    assert_eq!(
+        clear_wait_after_del
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "GammaRenamed"))
+    );
     let del_replay = run(
         member_id,
         "delete_project_milestone",
@@ -1413,6 +1602,21 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     .await?;
     assert!(del_after_proj.replayed);
     assert_eq!(del_after_proj.value, m2.id);
+    let clear_wait_after_proj = run(
+        member_id,
+        "clear_waiting",
+        noop_item_target,
+        store.clear_waiting(
+            &clear_wait_key,
+            ItemId::Task(t_clear_replay),
+            None,
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    assert!(clear_wait_after_proj.replayed);
+    assert!(clear_wait_after_proj.value.project_id.is_none());
+    assert!(clear_wait_after_proj.value.milestone.is_none());
     store.set_admin_grants_only(false);
     Ok(())
 }
