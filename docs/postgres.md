@@ -83,7 +83,8 @@ role its table privileges:
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE ON
     SCHEMA.attachments, SCHEMA.blob_erasures, SCHEMA.comments,
-    SCHEMA.item_relations, SCHEMA.item_subscribers, SCHEMA.items TO RUNTIME;
+    SCHEMA.item_relations, SCHEMA.item_subscribers, SCHEMA.items,
+    SCHEMA.project_milestones TO RUNTIME;
 GRANT SELECT, INSERT, UPDATE ON
     SCHEMA.blob_states, SCHEMA.item_waits, SCHEMA.mention_events, SCHEMA.mention_sources,
     SCHEMA.wiki_pages, SCHEMA.wiki_vault_usage TO RUNTIME;
@@ -197,6 +198,16 @@ cover it.
 **Version 13 (board appearance).** Migration `0013` checks the board JSON
 for the reserved `icon` and `color` keys. It preserves all board rows.
 The migration needs no additional grant.
+
+**Version 14 (project milestones).** Migration `0014` adds
+`project_milestones`, nullable `items.milestone_id` (`ON DELETE RESTRICT`),
+three indexes, and the `guard_milestone()` trigger function. After
+upgrading to version 14, grant the runtime role access to
+`project_milestones`:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON SCHEMA.project_milestones TO RUNTIME;
+```
 
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It

@@ -1581,7 +1581,7 @@ column|project_milestones|4|name_fold|text|true||||pg_catalog.C
 column|project_milestones|5|position|bigint|true||||
 constraint|items|items_milestone_id_fkey|f|{41}|true|false|false||project_milestones|true|{1}|a|r|s
 constraint|project_milestones|project_milestones_pkey|p|{1}|true|false|false|||||||
-constraint|project_milestones|project_milestones_position_check|c|{5}|true|false|false|(position >= (0)::bigint)||||||
+constraint|project_milestones|project_milestones_position_check|c|{5}|true|false|false|(\"position\" >= (0)::bigint)||||||
 constraint|project_milestones|project_milestones_project_id_fkey|f|{2}|true|false|false||items|true|{1}|a|c|s
 constraint|project_milestones|project_milestones_project_id_name_fold_key|u|{2,4}|true|false|false|||||||
 constraint|project_milestones|project_milestones_project_id_position_key|u|{2,5}|true|false|false|||||||
@@ -2628,9 +2628,32 @@ pub(crate) fn verify_schema(
             return Err(MigrateError::SchemaCorrupt);
         }
     }
+    let m_facts = if milestones {
+        let att = actual
+            .iter()
+            .find(|r| {
+                r.get(..4)
+                    .is_some_and(|p| p[0] == "column" && p[1] == "items" && p[3] == "milestone_id")
+            })
+            .and_then(|r| r.get(2))
+            .filter(|n| n.parse::<i16>().is_ok_and(|n| n >= 41))
+            .ok_or(MigrateError::SchemaCorrupt)?;
+        PROJECT_MILESTONES_FACTS.replace("41", att)
+    } else {
+        String::new()
+    };
     let mut expected: Vec<Vec<&str>> = facts
         .iter()
-        .flat_map(|facts| facts.trim().lines())
+        .enumerate()
+        .flat_map(|(i, f)| {
+            if milestones && i + 1 == facts.len() {
+                m_facts.as_str()
+            } else {
+                *f
+            }
+            .trim()
+            .lines()
+        })
         .map(|line| line.split('|').collect())
         .collect();
     actual.sort_unstable();
