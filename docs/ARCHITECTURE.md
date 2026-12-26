@@ -3475,6 +3475,9 @@ generation right before they send:
   `maybe_started` (§8.5): the worker records it and retries with the usual
   backoff. A nonzero exit or timeout keeps its failure outcome.
   The daemon raises the receiver's disable epoch before the store call.
+  An `update_agent` request with `delivery_channels` raises the same epoch
+  before its store call and holds it until the write returns, so a channel
+  removal or replacement stops an attempt or probe at its next check.
   The worker waits for pending disables to settle before it notes the epoch.
   The expiry sweep raises the epoch of each due agent with a live entry
   before its store call. The worker also checks `expires_at` at handoff.
