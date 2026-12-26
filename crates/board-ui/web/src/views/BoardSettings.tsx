@@ -229,7 +229,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   createEffect(() => {
     if (props.openAppearance && openPicker(appearanceTrigger)) relocate(settingsHash(props.board().slug, "general"));
   });
-  const conflict = () => !!draft() && !sameAppearance(draft()!.base, props.board());
+  const conflict = () => !busy() && !!draft() && !sameAppearance(draft()!.base, props.board());
   const pickAppearance = (patch: Appearance) => {
     if (!canOpen()) return;
     const edit = draft();
@@ -284,10 +284,11 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
         const current = await props.client.rpc("get_board", { board: ctx.board() }).catch(() => undefined);
         if (!liveDraft()) return false;
         if (current && cursorStoreId(current.cursor) === store.storeId) store.applyBoard(current.board);
-        else setError(mismatch);
+        if (sameAppearance(appearance!.base, props.board())) setError(mismatch);
       }
       if (result === undefined || result.board.id !== props.board().id || !ctx.accept(result)) return result !== undefined && !appearance;
       store.applyBoard(result.board);
+      if (appearance && draft() === appearance) discardAppearance();
       ctx.statuses.applySet("task", result.task_statuses, result.cursor);
       ctx.statuses.applySet("project", result.project_statuses, result.cursor);
       return true;
@@ -306,7 +307,6 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     const sent = { name: name(), description: description(), policy: policy(), scale: scale() };
     void send("general", params, appearance).then((ok) => {
       if (!ok) return;
-      if (draft() === appearance) discardAppearance();
       // Only the drafts that were sent follow the board again: an edit typed
       // while the save was in flight stays (and Save stays offered for it).
       if (name() === sent.name) setName(null);
