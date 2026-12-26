@@ -761,6 +761,14 @@ that duplicate's board.
   project's tasks, and the project's card carries the counters for progress
   bars. Deleting a project with tasks is `conflict/has_tasks` unless
   `detach` is set (the tasks keep existing, without a project).
+- **Project milestones** belong to one project and live in `project_milestones`
+  (`id` `mil_…`, `project_id`, `name`, `name_fold`, `position`), referenced by
+  tasks via nullable `items.milestone_id` (`ON DELETE RESTRICT`). At most 64
+  milestones per project (`limits::MAX_PROJECT_MILESTONES`); names are 1–80
+  characters (`limits::MAX_MILESTONE_NAME_LEN`), single line, unique per
+  project under ASCII case folding. A task's milestone must belong to that
+  task's project. Deleting a milestone with tasks is `conflict/milestone_in_use`
+  unless `detach` is set.
 - **Status change with a message.** Every call that changes an item's status
   (`move_item`, `claim_*`, `release_*`) takes an optional `message` (markdown
   ≤ 4 KiB). It is stored in the status-change event, so the item's history
@@ -4895,7 +4903,21 @@ One database file `$BOARD_HOME/board.db`.
     The table adds one text column (`board_id`, an id) to the token pass.
     PostgreSQL migration `0010` adds the same table and index. Redaction
     rewrites an event payload and leaves its rows as they were.
-    `CURRENT_SCHEMA_VERSION = 49` (exported as
+  - `0051` (project milestones) adds the `WITHOUT ROWID` table
+    `project_milestones(id, project_id, name, name_fold, position)` (primary
+    key `id`, cascading foreign key to `items(id)`, `UNIQUE(project_id,
+    name_fold)`, `UNIQUE(project_id, position)`, `CHECK(position >= 0)`, index
+    `project_milestones_order(project_id, position, id)`), nullable
+    `items.milestone_id` referencing `project_milestones(id) ON DELETE
+    RESTRICT`, partial indexes `items_milestone` and
+    `items_project_milestone_status`, and four triggers enforcing project kind,
+    immutable `project_id`, and task/project membership. Limits: at most 64
+    milestones per project (`MAX_PROJECT_MILESTONES`) and names of 1–80
+    characters (`MAX_MILESTONE_NAME_LEN`). Existing data, `store_id`, and
+    cursors are kept. `token_pass.rs` registers `items.milestone_id` and
+    `project_milestones`. PostgreSQL migration `0014` adds the same table,
+    column, indexes, and triggers.
+    `CURRENT_SCHEMA_VERSION = 51` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4983,6 +5005,40 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **51 → 50 downgrade (project milestones).** Stop the daemon and every agent
+  that can start it. Keep the schema 50 backup. Use the file-based procedure
+  above. This step requires `user_version` 51 and refuses when any milestone
+  row or any task with a milestone would be lost. A refusal changes nothing.
+  Rehearse the procedure on a copy.
+
+  ```sql
+  -- 51 → 50: remove the project milestones table, column, indexes and triggers.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 51" CHECK (v=51));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version();
+  CREATE TEMP TABLE downgrade_milestones_guard (
+    ok INTEGER NOT NULL CONSTRAINT "project milestone data must be absent" CHECK (ok=1));
+  INSERT INTO downgrade_milestones_guard
+    SELECT NOT EXISTS (SELECT 1 FROM project_milestones)
+       AND NOT EXISTS (SELECT 1 FROM items WHERE milestone_id IS NOT NULL);
+  DROP TRIGGER items_milestone_guard_insert;
+  DROP TRIGGER items_milestone_guard_update;
+  DROP TRIGGER project_milestones_project_insert;
+  DROP TRIGGER project_milestones_project_update;
+  DROP INDEX items_milestone;
+  DROP INDEX items_project_milestone_status;
+  ALTER TABLE items DROP COLUMN milestone_id;
+  DROP TABLE project_milestones;
+  PRAGMA user_version=50;
+  DROP TABLE downgrade_milestones_guard;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -6359,6 +6415,14 @@ full path and reports SQLSTATE `23505` for a duplicate within the board.
 Reads sort the original path under `pg_catalog."C"` for bytewise order.
 Current pages and retained revisions store validated UTF-8 Markdown as
 `bytea`, including any NUL bytes.
+
+Migration `0014` upgrades workspace schema 13 to 14 and keeps the store ID
+and existing rows. It acquires `acquire_workspace_write_lock()`, adds
+`project_milestones` and `items.milestone_id` (`ON DELETE RESTRICT`), creates
+the three milestone indexes (`NULLS FIRST` on nullable columns for SQLite
+order parity), installs `guard_milestone()` (`SET search_path TO ''`, execute
+revoked from `PUBLIC`) with the four matching triggers, and updates
+`meta.sqlite_schema` to `51`.
 
 ## 7. Agent coordination semantics
 

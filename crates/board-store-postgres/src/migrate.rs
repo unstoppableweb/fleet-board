@@ -69,12 +69,14 @@ END $$;
 const TITLE_FOLD_VERSION: i64 = 12;
 const BOARD_APPEARANCE_SQL: &str = include_str!("../migrations/0013_board_appearance.sql");
 const BOARD_APPEARANCE_VERSION: i64 = 13;
+const PROJECT_MILESTONES_SQL: &str = include_str!("../migrations/0014_project_milestones.sql");
+const PROJECT_MILESTONES_VERSION: i64 = 14;
 
 /// Events that one scope backfill step reads.
 const EVENT_SCOPE_BATCH: usize = 1000;
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = BOARD_APPEARANCE_VERSION;
+pub const CURRENT_VERSION: i64 = PROJECT_MILESTONES_VERSION;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -279,6 +281,19 @@ JOIN pg_catalog.pg_class c ON c.relnamespace OPERATOR(pg_catalog.=) w.oid
 WHERE c.relname OPERATOR(pg_catalog.=) 'item_key_locks'::pg_catalog.name
   AND c.relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog."char"
 "#;
+
+const MILESTONES_GUARD_FACTS: &str = "SELECT ARRAY['function', p.proname::pg_catalog.text, l.lanname::pg_catalog.text, \
+ (p.prorettype OPERATOR(pg_catalog.=) 'pg_catalog.trigger'::pg_catalog.regtype \
+  AND p.pronargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND NOT p.proretset \
+  AND NOT p.proisstrict AND NOT p.proleakproof AND NOT p.prosecdef \
+  AND p.prokind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" \
+  AND p.proparallel OPERATOR(pg_catalog.=) 'u'::pg_catalog.\"char\" AND p.proowner OPERATOR(pg_catalog.=) w.nspowner \
+  AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f'::pg_catalog.\"char\", p.proowner))) AS acl WHERE acl.grantee OPERATOR(pg_catalog.<>) p.proowner) \
+  AND p.prosrc COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $2::pg_catalog.text \
+  AND coalesce(p.proconfig OPERATOR(pg_catalog.=) ARRAY['search_path=\"\"']::pg_catalog.text[], false))::pg_catalog.text] \
+ FROM pg_catalog.pg_namespace w JOIN pg_catalog.pg_proc p ON p.pronamespace OPERATOR(pg_catalog.=) w.oid \
+ JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) p.prolang \
+ WHERE w.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name AND p.proname OPERATOR(pg_catalog.=) 'guard_milestone'::pg_catalog.name";
 
 const V4_GUARD_FACTS: &str = r#"
 SELECT ARRAY['function', p.proname::pg_catalog.text, l.lanname::pg_catalog.text,
@@ -1557,6 +1572,47 @@ index key|event_scope_boards|event_scope_boards_pkey|2|pg_catalog.C|pg_catalog|t
 table|event_scope_boards|r|p|false|false
 ";
 
+const PROJECT_MILESTONES_FACTS: &str = "\
+column|items|41|milestone_id|text|false||||pg_catalog.C
+column|project_milestones|1|id|text|true||||pg_catalog.C
+column|project_milestones|2|project_id|text|true||||pg_catalog.C
+column|project_milestones|3|name|text|true||||pg_catalog.C
+column|project_milestones|4|name_fold|text|true||||pg_catalog.C
+column|project_milestones|5|position|bigint|true||||
+constraint|items|items_milestone_id_fkey|f|{41}|true|false|false||project_milestones|true|{1}|a|r|s
+constraint|project_milestones|project_milestones_pkey|p|{1}|true|false|false|||||||
+constraint|project_milestones|project_milestones_position_check|c|{5}|true|false|false|(\"position\" >= (0)::bigint)||||||
+constraint|project_milestones|project_milestones_project_id_fkey|f|{2}|true|false|false||items|true|{1}|a|c|s
+constraint|project_milestones|project_milestones_project_id_name_fold_key|u|{2,4}|true|false|false|||||||
+constraint|project_milestones|project_milestones_project_id_position_key|u|{2,5}|true|false|false|||||||
+fk_triggers|items|items_milestone_id_fkey|4|true
+fk_triggers|project_milestones|project_milestones_project_id_fkey|4|true
+function|guard_milestone|plpgsql|true
+index|items|items_milestone|btree|false|false|true|41|2||(milestone_id IS NOT NULL)
+index|items|items_project_milestone_status|btree|false|false|true|13 41 4|2 2 0||((kind = 'task'::text) AND (project_id IS NOT NULL))
+index|project_milestones|project_milestones_order|btree|false|false|true|2 5 1|0 0 0||
+index|project_milestones|project_milestones_pkey|btree|true|true|true|1|0||
+index|project_milestones|project_milestones_project_id_name_fold_key|btree|true|false|true|2 4|0 0||
+index|project_milestones|project_milestones_project_id_position_key|btree|true|false|true|2 5|0 0||
+index key|items|items_milestone|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_project_milestone_status|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_project_milestone_status|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_project_milestone_status|3|pg_catalog.C|pg_catalog|text_ops
+index key|project_milestones|project_milestones_order|1|pg_catalog.C|pg_catalog|text_ops
+index key|project_milestones|project_milestones_order|2||pg_catalog|int8_ops
+index key|project_milestones|project_milestones_order|3|pg_catalog.C|pg_catalog|text_ops
+index key|project_milestones|project_milestones_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|project_milestones|project_milestones_project_id_name_fold_key|1|pg_catalog.C|pg_catalog|text_ops
+index key|project_milestones|project_milestones_project_id_name_fold_key|2|pg_catalog.C|pg_catalog|text_ops
+index key|project_milestones|project_milestones_project_id_position_key|1|pg_catalog.C|pg_catalog|text_ops
+index key|project_milestones|project_milestones_project_id_position_key|2||pg_catalog|int8_ops
+table|project_milestones|r|p|false|false
+trigger|items|items_milestone_guard_insert|7||O|guard_milestone|true|true
+trigger|items|items_milestone_guard_update|19|3 13 41|O|guard_milestone|true|true
+trigger|project_milestones|project_milestones_project_insert|7||O|guard_milestone|true|true
+trigger|project_milestones|project_milestones_project_update|19|2|O|guard_milestone|true|true
+";
+
 pub(crate) const SCHEMA_FACTS: &[&str] = &[
     V1_FACTS,
     V2_FACTS,
@@ -1568,6 +1624,7 @@ pub(crate) const SCHEMA_FACTS: &[&str] = &[
     V8_FACTS,
     ITEM_WAITS_FACTS,
     EVENT_SCOPE_FACTS,
+    PROJECT_MILESTONES_FACTS,
 ];
 
 /// Verifies that `items_title_trgm` is a live GIN index backed by
@@ -2055,6 +2112,9 @@ fn migrate_on(
         if version < BOARD_APPEARANCE_VERSION {
             transaction.batch_execute(&workspace_sql(BOARD_APPEARANCE_SQL, schema))?;
         }
+        if version < PROJECT_MILESTONES_VERSION {
+            transaction.batch_execute(&workspace_sql(PROJECT_MILESTONES_SQL, schema))?;
+        }
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
         if version >= 1 {
             transaction.batch_execute("SET LOCAL log_parameter_max_length_on_error = 0")?;
@@ -2456,7 +2516,8 @@ pub(crate) fn verify_schema(
     version: &str,
     meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
-    let title_fold = matches!(version, "12" | "13");
+    let milestones = version == PROJECT_MILESTONES_VERSION.to_string();
+    let title_fold = milestones || matches!(version, "12" | "13");
     let trgm = title_fold || version == TRGM_VERSION.to_string();
     let scope = trgm || version == EVENT_SCOPE_VERSION.to_string();
     let waits = scope || version == ITEM_WAITS_VERSION.to_string();
@@ -2471,10 +2532,20 @@ pub(crate) fn verify_schema(
         "7" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..7]),
         "8" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..8]),
         "9" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..9]),
-        _ if scope => (V4_CATALOG_FACTS, SCHEMA_FACTS),
+        _ if milestones => (V4_CATALOG_FACTS, SCHEMA_FACTS),
+        _ if scope => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..10]),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let mut rows = transaction.query(query, &[&schema])?;
+    if milestones {
+        rows.extend(transaction.query(catalog_facts!("'project_milestones'"), &[&schema])?);
+        let body = PROJECT_MILESTONES_SQL
+            .split("$milestone$")
+            .nth(1)
+            .ok_or(MigrateError::SchemaCorrupt)?;
+        let body = workspace_sql(body, schema);
+        rows.extend(transaction.query(MILESTONES_GUARD_FACTS, &[&schema, &body])?);
+    }
     if scope {
         rows.extend(transaction.query(catalog_facts!("'event_scope_boards'"), &[&schema])?);
     }
@@ -2557,9 +2628,32 @@ pub(crate) fn verify_schema(
             return Err(MigrateError::SchemaCorrupt);
         }
     }
+    let m_facts = if milestones {
+        let att = actual
+            .iter()
+            .find(|r| {
+                r.get(..4)
+                    .is_some_and(|p| p[0] == "column" && p[1] == "items" && p[3] == "milestone_id")
+            })
+            .and_then(|r| r.get(2))
+            .filter(|n| n.parse::<i16>().is_ok_and(|n| n >= 41))
+            .ok_or(MigrateError::SchemaCorrupt)?;
+        PROJECT_MILESTONES_FACTS.replace("41", att)
+    } else {
+        String::new()
+    };
     let mut expected: Vec<Vec<&str>> = facts
         .iter()
-        .flat_map(|facts| facts.trim().lines())
+        .enumerate()
+        .flat_map(|(i, f)| {
+            if milestones && i + 1 == facts.len() {
+                m_facts.as_str()
+            } else {
+                *f
+            }
+            .trim()
+            .lines()
+        })
         .map(|line| line.split('|').collect())
         .collect();
     actual.sort_unstable();
@@ -2581,6 +2675,7 @@ pub(crate) fn verify_schema(
         &[&VERSION_KEY, &meta_oid],
     )?;
     let sqlite_schema = match version {
+        "14" => "51",
         "13" => "50",
         _ if scope => "49",
         _ if waits || version == "8" => "48",

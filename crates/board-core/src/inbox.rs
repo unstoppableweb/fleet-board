@@ -2506,6 +2506,7 @@ mod tests {
             pull_requests: Vec::new(),
             fields: crate::field::ItemFields::new(),
             project_id: None,
+            milestone: None,
             parent_id: None,
             version: 1,
             comment_count: 0,

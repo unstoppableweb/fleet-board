@@ -130,7 +130,8 @@ impl Workspace {
             .batch_execute(&format!(
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON
                      {schema}.attachments, {schema}.blob_erasures, {schema}.comments,
-                     {schema}.item_relations, {schema}.item_subscribers, {schema}.items TO {runtime};
+                     {schema}.item_relations, {schema}.item_subscribers, {schema}.items,
+                     {schema}.project_milestones TO {runtime};
                  GRANT SELECT, INSERT, UPDATE ON
                      {schema}.blob_states, {schema}.item_waits, {schema}.mention_events, {schema}.mention_sources,
                      {schema}.wiki_pages, {schema}.wiki_vault_usage TO {runtime};

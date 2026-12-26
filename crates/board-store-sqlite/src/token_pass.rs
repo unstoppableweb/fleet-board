@@ -226,6 +226,7 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("items", "owner", ID),
     ("items", "rank", RANK),
     ("items", "project_id", ID),
+    ("items", "milestone_id", ID),
     ("items", "parent_id", ID),
     ("items", "created_by", ID),
     ("items", "created_by_name", Special(18)),
@@ -270,6 +271,10 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("messages", "data", Json(19)),
     ("meta", "key", META),
     ("meta", "value", META),
+    ("project_milestones", "id", ID),
+    ("project_milestones", "project_id", ID),
+    ("project_milestones", "name", Special(28)),
+    ("project_milestones", "name_fold", Special(28)),
     ("settings", "key", META),
     // The inbox settings: `escalate_to` names an agent (place 18).
     ("settings", "value", SpecialJson(18)),
@@ -537,6 +542,8 @@ pub fn count(path: &Path, approved: &std::fs::Metadata) -> std::result::Result<C
             || (schema_version < db::FAVORITES_SCHEMA_VERSION && *table == "favorites")
             || (schema_version < db::EVENT_SCOPE_BOARDS_SCHEMA_VERSION
                 && *table == "event_scope_boards")
+            || (schema_version < db::PROJECT_MILESTONES_SCHEMA_VERSION
+                && *table == "project_milestones")
     }) {
         return Err(Refused::NotABoardDatabase);
     }

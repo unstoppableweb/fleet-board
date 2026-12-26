@@ -533,6 +533,10 @@ impl<'a> HostedGate<'a> {
                 | ConflictReason::HasChildren { .. }
                 | ConflictReason::NoStatusInCategory { .. }
                 | ConflictReason::HasTasks { .. }
+                | ConflictReason::MilestoneInUse { .. }
+                | ConflictReason::MilestoneLimit { .. }
+                | ConflictReason::MilestoneOrderChanged
+                | ConflictReason::TaskProjectChanged
                 | ConflictReason::SlugTaken
                 | ConflictReason::SlugReserved { .. }
                 | ConflictReason::TooManyAliases { .. }
@@ -618,6 +622,10 @@ impl<'a> HostedGate<'a> {
                 | ConflictReason::HasChildren { .. }
                 | ConflictReason::NoStatusInCategory { .. }
                 | ConflictReason::HasTasks { .. }
+                | ConflictReason::MilestoneInUse { .. }
+                | ConflictReason::MilestoneLimit { .. }
+                | ConflictReason::MilestoneOrderChanged
+                | ConflictReason::TaskProjectChanged
                 | ConflictReason::SlugTaken
                 | ConflictReason::SlugReserved { .. }
                 | ConflictReason::TooManyAliases { .. }

@@ -177,6 +177,10 @@ typed_id!(
     /// A wiki page whose identity does not change when its path changes.
     WikiPageId, "wpg_", "wiki_page_id"
 );
+typed_id!(
+    /// A project-scoped milestone.
+    MilestoneId, "mil_", "milestone_id"
+);
 
 #[cfg(test)]
 mod tests {

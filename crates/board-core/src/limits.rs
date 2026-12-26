@@ -51,6 +51,10 @@ pub const MAX_LABELS: usize = 32;
 pub const MAX_SUBSCRIBERS: usize = 64;
 /// Most labels on one board.
 pub const MAX_BOARD_LABELS: usize = 500;
+/// Most milestones on one project.
+pub const MAX_PROJECT_MILESTONES: usize = 64;
+/// Longest milestone name, in Unicode characters.
+pub const MAX_MILESTONE_NAME_LEN: usize = 80;
 /// Longest label name, in characters.
 pub const MAX_LABEL_NAME_LEN: usize = 64;
 /// Longest label description, in Unicode characters.
