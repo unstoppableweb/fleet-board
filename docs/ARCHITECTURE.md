@@ -6940,21 +6940,21 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 167,372 B together
-  (167,272 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 167,415 B together
+  (167,315 B measured with the bounded board check, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays within 40,960 B
   (`ItemPanel.js` has a temporary 41,984 B limit), and the total JS and
-  CSS stays at or below 389,623 B (about 380.5 KB)
+  CSS stays at or below 387,442 B (about 378.4 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The sidebar build before board appearance measured 384,275 B total and
-  166,877 B for task content.
-  The measured total is 389,523 B, with 100 B of room in the cap.
-  The board appearance build measured 386,480 B, following the
+  The sidebar builds before and after the appearance merge measured
+  384,275 B and 389,523 B total, with 166,877 B and 167,272 B task content.
+  The cap uses the measured total with the bounded board check (387,342 B),
+  plus 100 B of room, over main's board picker build (386,480 B), main's
   one-client board check build (381,375 B,
   with 166,567 B task content), main's hosted inbox and board check build
   (381,285 B, with 166,210 B task content), main's first-load trim build

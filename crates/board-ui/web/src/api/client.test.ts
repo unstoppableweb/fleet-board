@@ -363,6 +363,24 @@ describe("token writes under the same-origin lock", () => {
 });
 
 describe("ApiClient board observation", () => {
+  it("records named board labels for the hosted session", () => {
+    const api = new ApiClient("bat_secret");
+    expect(api.boardLabel("brd_local", "local")).toBe("local");
+    expect(api.shownBoards).toBeNull();
+    api.shownBoards = new Set();
+    expect(api.boardLabel("brd_target", "target")).toBe("target");
+    expect(api.boardLabel("brd_source", "source")).toBe("source");
+    expect(api.boardLabel("brd_other", "")).toBe("");
+    expect(api.boardLabel("brd_other", "brd_other")).toBe("brd_other");
+    expect([...api.shownBoards]).toEqual(["brd_target", "brd_source"]);
+  });
+
+  it("keeps transport methods private at runtime", () => {
+    const api = new ApiClient("bat_secret");
+    expect("send" in api).toBe(false);
+    expect("request" in api).toBe(false);
+  });
+
   it("records display RPC boards in hosted mode and skips cancelled, raw, or inbox/event replies", async () => {
     const replies: Record<string, unknown> = {
       list_boards: { items: [{ id: "brd_list" }] },
@@ -421,7 +439,7 @@ describe("ApiClient board observation", () => {
     const replies: Record<string, unknown> = {
       list_boards: { items: [{ id: "brd_bg" }] },
       find_items: { items: [{ id: "tsk_w", board_id: "brd_wait", number: 1, title: "Wait" }] },
-      get_board: { board: { id: "brd_wait", slug: "wait" } },
+      get_board: { board: { id: "brd_wait", slug: "wait", name: "Waiting work" } },
       list_agents: { items: [] },
     };
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
@@ -432,13 +450,14 @@ describe("ApiClient board observation", () => {
     api.shownBoards = new Set();
     // @ts-expect-error rawRpc is private to ApiClient
     void api.rawRpc;
-    await api.compareBoardsPage({});
-    await api.waitingFeedRead("find_items", { waiting_on: "agt_me", limit: 10 });
-    await api.waitingFeedRead("get_board", { board: "brd_wait" });
-    const feed = new WaitingFeed(api.rpc, "agt_me", () => {}, api.waitingFeedRead);
+    const { signal } = new AbortController();
+    expect(await api.compareBoardsPage(undefined, signal)).toEqual({ items: ["brd_bg"] });
+    expect(await api.waitingBoardDetails("brd_wait", signal)).toEqual({ slug: "wait", name: "Waiting work" });
+    const feed = new WaitingFeed(api.rpc, "agt_me", () => {}, api);
     await feed.load();
     await Promise.resolve();
     expect([...api.shownBoards]).toEqual([]);
+    expect(feed.items.map(({ id }) => id)).toEqual(["tsk_w"]);
     expect(feed.rpc).toBe(api.rpc);
     await feed.rpc("get_board", { board: "brd_wait" });
     expect([...api.shownBoards]).toEqual(["brd_wait"]);

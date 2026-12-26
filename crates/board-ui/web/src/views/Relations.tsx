@@ -24,6 +24,7 @@ import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import { dismissPending, onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
 import { TaskReference } from "./TaskReference";
 import { knownBoardName } from "./BoardPicker";
+import { useBoardLabel } from "./Activity";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -285,13 +286,15 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
       });
   };
 
+  const boardLabel = useBoardLabel();
+  const otherName = (id: string): string => boardLabel(id, knownBoardName(p.rpc, id) ?? p.boardSlug(id, "name") ?? slugOf(id) ?? "") || "Another board";
   const Row = (q: { item: Omit<RelatedItem, "title"> & { title?: string }; kind: string; remove?: () => void }): JSX.Element => (
     <ColumnRow testid="rel-entry" data={{ kind: q.kind, ref: name(q.item), done: q.item.status_category === "done" }}
       disabled={busy() || frozen()} readOnly={p.readOnly()} remove={q.remove ? {
       label: redactText(`Unrelate ${name(q.item)}`), testid: "rel-remove", click: q.remove,
     } : undefined}>
       <TaskReference href={href(q.item)} reference={q.item.board_id === p.boardId ? p.slug() + name(q.item) : name(q.item)}
-        title={q.item.title} board={q.item.board_id === p.boardId ? undefined : knownBoardName(p.rpc, q.item.board_id) ?? p.boardSlug(q.item.board_id, "name") ?? slugOf(q.item.board_id) ?? "Another board"}
+        title={q.item.title} board={q.item.board_id === p.boardId ? undefined : otherName(q.item.board_id)}
         category={q.item.status_category} status={q.item.status_category === "unknown" ? undefined : q.item.status_category} testid="rel-link" />
     </ColumnRow>
   );

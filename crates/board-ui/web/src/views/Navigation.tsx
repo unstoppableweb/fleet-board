@@ -29,6 +29,7 @@ interface Account {
 }
 
 export const Navigation = createContext<{
+  client: ApiClient;
   favoritesInbox: InboxUi | null;
   loadBoards(): void;
   notify(text: string): void;
@@ -153,6 +154,7 @@ export function Shell(props: {
   onCleanup(() => document.removeEventListener("keydown", keyboard));
   return (
     <Navigation.Provider value={{
+      client,
       favoritesInbox: agent && hasFavorites(manifest) ? inbox : null,
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
       loadBoards,

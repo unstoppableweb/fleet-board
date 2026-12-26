@@ -22,6 +22,7 @@ import type { BoardSummary, DependencyRef, Rpc } from "../api/types";
 import { itemHash } from "../route";
 import { cycleDependency, dependencyRef, errorCode, type ItemController } from "../store/itemController";
 import { pickedTaskRef } from "../relations";
+import { useBoardLabel } from "./Activity";
 import { allBoards, knownBoardName } from "./BoardPicker";
 import { redactText } from "../safeLinks";
 import { ItemPicker, looksLikeRef } from "./relationPicker";
@@ -106,6 +107,7 @@ export function DependenciesSection(p: {
     p.track();
     return dep.board === undefined ? p.controller.status(dep.status_id) : undefined;
   };
+  const boardLabel = useBoardLabel();
   const href = (dep: DependencyRef): string => itemHash(p.addressBoard === undefined ? (dep.board?.slug ?? p.slug()) : (dep.board?.id ?? p.addressBoard), "task", dep.number);
   /** Another board's slug by id (the boards read for the picker), this board's own. */
   const slugOf = (id: string): string | undefined => (id === p.boardId ? p.slug() : boards()?.find((b) => b.id === id)?.slug);
@@ -153,7 +155,8 @@ export function DependenciesSection(p: {
     void p.write("remove the dependency", setBusy, () => p.controller.removeDependency(dep.id)).then(() => restoreItemFocus(addButton));
   };
   const otherBoard = (board: NonNullable<DependencyRef["board"]>): string =>
-    knownBoardName(p.rpc, board.id) ?? p.boardSlug(board.id, "name") ?? boards()?.find((item) => item.id === board.id)?.name ?? board.slug;
+    boardLabel(board.id, knownBoardName(p.rpc, board.id) ?? p.boardSlug(board.id, "name")
+      ?? boards()?.find((item) => item.id === board.id)?.name ?? board.slug);
   const row = (dep: DependencyRef, blocker: boolean): JSX.Element => (
     <ColumnRow testid={blocker ? "dep-entry" : "blocks-entry"}
       data={{ dep: dep.number, ref: refName(dep), done: dep.done }}

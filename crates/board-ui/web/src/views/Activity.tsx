@@ -6,12 +6,13 @@
 // (`lazy.tsx`). Every agent-written value is a text node, never HTML, and
 // shows no sign-in token (`redactText`); label colors are CSS
 // hex only, set through the CSSOM.
-import { For, Show, type Accessor, type JSX } from "solid-js";
+import { For, Show, useContext, type Accessor, type JSX } from "solid-js";
 import { type Described, type Part } from "../history";
 import { itemHash, panelItemHash } from "../route";
 import { redactText } from "../safeLinks";
 import { formatBytes } from "../store/attachments";
 import { HEX } from "./context";
+import { Navigation } from "./Navigation";
 import { PrChip } from "./PullRequests";
 import { lazyPanel } from "./lazy";
 import "./panelStyles";
@@ -41,7 +42,9 @@ export interface PartContext {
   openRevision?: Accessor<number | null>;
 }
 
+export const useBoardLabel = () => useContext(Navigation)?.client.boardLabel ?? ((_id: string | undefined, name: string) => name);
 function PartView(props: { part: Part; ctx: PartContext }): JSX.Element {
+  const boardLabel = useBoardLabel();
   const part = props.part;
   switch (part.t) {
     case "text":
@@ -89,7 +92,7 @@ function PartView(props: { part: Part; ctx: PartContext }): JSX.Element {
       const other = (): string | undefined => (board !== undefined && board !== props.ctx.boardId?.() ? (part.slug ?? props.ctx.boardSlug?.(board) ?? board) : undefined);
       return (
         <a class="act-item" href={board !== undefined && other() !== undefined ? itemHash(board, part.kind, part.number) : panelItemHash(props.ctx, part.kind, part.number)} data-testid="act-item">
-          {redactText(`${other() ?? ""}#${part.number} ${part.title}`)}
+          {redactText(`${boardLabel(board, other() ?? "")}#${part.number} ${part.title}`)}
         </a>
       );
     }
@@ -98,7 +101,7 @@ function PartView(props: { part: Part; ctx: PartContext }): JSX.Element {
       // number on a renamed board still opens the task (the view redirects to its current route).
       return (
         <a class="act-item" href={itemHash(part.board, "task", part.number)} data-testid="act-ref" data-board={part.board} data-number={part.number}>
-          {part.slug ?? part.board}#{part.number}
+          {boardLabel(part.board, part.slug ?? part.board)}#{part.number}
         </a>
       );
     case "revision": {
