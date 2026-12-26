@@ -110,6 +110,7 @@
   --line-focus: #209424;
   --line-destructive: color-mix(in srgb, #D80318 73.1%, transparent);
   /* Overlays (hover, selection and press washes; the scrim behind dialogs) */
+  --overlay-hover-subtle: rgba(0, 0, 0, 0.042);
   --overlay-hover: rgba(0, 0, 0, 0.075);
   --overlay-hover-strong: rgba(0, 0, 0, 0.109);
   --overlay-selected: rgba(0, 0, 0, 0.089);
@@ -240,6 +241,7 @@
     --line-focus: #65BD63;
     --line-destructive: color-mix(in srgb, #FF7367 64%, transparent);
     /* Overlays (hover, selection and press washes; the scrim behind dialogs) */
+    --overlay-hover-subtle: rgba(255, 255, 255, 0.042);
     --overlay-hover: rgba(255, 255, 255, 0.075);
     --overlay-hover-strong: rgba(255, 255, 255, 0.109);
     --overlay-selected: rgba(255, 255, 255, 0.089);
