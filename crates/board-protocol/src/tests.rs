@@ -471,6 +471,7 @@ fn item_card() -> ItemCard {
             })
             .collect(),
         project_id: Some(project_id()),
+        milestone: None,
         parent_id: Some(parent_task_id()),
         version: 5,
         comment_count: 2,
@@ -816,6 +817,7 @@ fn requests() -> Vec<Request> {
             move_policy: Some(MovePolicy::Owner),
             append_instructions: None,
             if_instructions_version: Some(3),
+            if_appearance: Some(board_core::appearance::BoardAppearance::default()),
         })),
         request(RequestBody::ReleaseBoardAlias(ReleaseBoardAliasParams {
             board: board_ref(),
@@ -3405,6 +3407,10 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
         (
             "version_mismatch",
             ConflictReason::VersionMismatch { current_version: 6 },
+        ),
+        (
+            "board_appearance_mismatch",
+            ConflictReason::BoardAppearanceMismatch,
         ),
         (
             "status_mismatch",

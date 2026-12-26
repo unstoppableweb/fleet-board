@@ -74,8 +74,11 @@ pub(crate) const EVENT_SCOPE_BOARDS_SCHEMA_VERSION: u32 = 49;
 
 const BOARD_APPEARANCE_SCHEMA_VERSION: u32 = 50;
 
+/// Migration 0051 adds `project_milestones` and `items.milestone_id`.
+pub(crate) const PROJECT_MILESTONES_SCHEMA_VERSION: u32 = 51;
+
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = BOARD_APPEARANCE_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = PROJECT_MILESTONES_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1075,6 +1078,22 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.execute_batch(include_str!("../migrations/0050_board_appearance.sql"))
             .map_err(error)?;
         conn.pragma_update(None, "user_version", BOARD_APPEARANCE_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
+    if from < PROJECT_MILESTONES_SCHEMA_VERSION {
+        // Skip if already present (older upgrade tests lower user_version by hand).
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name='milestone_id')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        if !present {
+            conn.execute_batch(include_str!("../migrations/0051_project_milestones.sql"))
+                .map_err(error)?;
+        }
+        conn.pragma_update(None, "user_version", PROJECT_MILESTONES_SCHEMA_VERSION)
             .map_err(error)?;
     }
     Ok(())

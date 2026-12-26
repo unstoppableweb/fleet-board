@@ -1,6 +1,20 @@
 //! Shared validation for optional entity appearance.
 
-use crate::CoreError;
+use serde::{Deserialize, Serialize};
+
+use crate::{Color, CoreError};
+
+/// The icon and color of a board at the time an editor read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardAppearance {
+    /// The current icon, or none for the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// The current color, or none for the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
+}
 
 const ICON_NAMES: &str = "\
     kanban folder box flag target briefcase calendar clipboard-list book-open bookmark library \

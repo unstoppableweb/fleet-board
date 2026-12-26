@@ -3681,7 +3681,7 @@ where
     unresolved_mentions_contract(factory().await).await?;
     member_item_statuses_contract(factory().await).await?;
     board_aliases_contract(factory().await).await?;
-    board_roles_admin_operations_contract(factory().await).await?;
+    Box::pin(board_roles_admin_operations_contract(factory().await)).await?;
     board_move_policy_contract(factory().await).await?;
     estimate_scale_contract(factory().await).await?;
     Box::pin(estimate_write_contract(factory().await)).await?;
@@ -3779,7 +3779,7 @@ where
     pagination_board_contract(factory().await).await?;
     viewer_role_contract(factory().await).await?;
     client_session_contract(factory().await).await?;
-    comments_counters_contract(factory().await).await?;
+    Box::pin(comments_counters_contract(factory().await)).await?;
     commit_generation_contract(factory().await).await?;
     Box::pin(mentions_side_effects_and_current_search_contract(
         factory().await,
@@ -3799,7 +3799,7 @@ where
     Box::pin(duplicate_permission_and_races_contract(factory().await)).await?;
     Box::pin(duplicate_replacement_and_deletion_contract(factory().await)).await?;
     default_categories_contract(factory().await).await?;
-    claim_next_ordering_contract(factory().await).await?;
+    Box::pin(claim_next_ordering_contract(factory().await)).await?;
     let _elapsed = claim_next_concurrency_contract(factory().await).await?;
     events_feed_cursor_contract(factory().await).await?;
     concurrent_event_order_contract(factory().await).await?;
@@ -4644,7 +4644,7 @@ macro_rules! __conformance_tests {
             async fn board_roles_admin_operations() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
-                $crate::conformance::board_roles_admin_operations_contract($store).await
+                Box::pin($crate::conformance::board_roles_admin_operations_contract($store)).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn board_move_policy() -> Result<(), $crate::StoreError> {

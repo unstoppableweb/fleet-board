@@ -256,6 +256,10 @@ impl EventBody {
             | EventBody::LabelCreated { .. }
             | EventBody::LabelUpdated { .. }
             | EventBody::LabelDeleted { .. }
+            | EventBody::ProjectMilestoneCreated { .. }
+            | EventBody::ProjectMilestoneRenamed { .. }
+            | EventBody::ProjectMilestonesReordered { .. }
+            | EventBody::ProjectMilestoneDeleted { .. }
             | EventBody::SettingsChanged { .. }
             | EventBody::AgentRegistered { .. }
             | EventBody::AgentUpdated { .. } => None,
@@ -308,6 +312,10 @@ impl EventBody {
             | EventBody::LabelCreated { .. }
             | EventBody::LabelUpdated { .. }
             | EventBody::LabelDeleted { .. }
+            | EventBody::ProjectMilestoneCreated { .. }
+            | EventBody::ProjectMilestoneRenamed { .. }
+            | EventBody::ProjectMilestonesReordered { .. }
+            | EventBody::ProjectMilestoneDeleted { .. }
             | EventBody::SettingsChanged { .. }
             | EventBody::AgentRegistered { .. }
             | EventBody::AgentUpdated { .. } => None,
@@ -531,6 +539,11 @@ pub enum ItemChange {
     ProjectId {
         from: Option<ItemSnapshot>,
         to: Option<ItemSnapshot>,
+    },
+    /// Associated project milestone changed (ids only).
+    MilestoneId {
+        from: Option<crate::id::MilestoneId>,
+        to: Option<crate::id::MilestoneId>,
     },
     /// Parent task changed.
     ParentId {
@@ -1339,6 +1352,26 @@ pub enum EventBody {
         /// Deleted label id.
         label_id: LabelId,
     },
+    /// A project milestone was created.
+    ProjectMilestoneCreated {
+        project_id: ProjectId,
+        milestone: crate::milestone::ProjectMilestone,
+    },
+    /// A project milestone was renamed.
+    ProjectMilestoneRenamed {
+        project_id: ProjectId,
+        milestone: crate::milestone::ProjectMilestone,
+    },
+    /// A project's milestones were reordered.
+    ProjectMilestonesReordered {
+        project_id: ProjectId,
+        order: Vec<crate::id::MilestoneId>,
+    },
+    /// A project milestone was deleted.
+    ProjectMilestoneDeleted {
+        project_id: ProjectId,
+        milestone_id: crate::id::MilestoneId,
+    },
     /// A daemon setting changed.
     SettingsChanged {
         /// Setting name.
@@ -1442,6 +1475,14 @@ pub enum EventKind {
     LabelUpdated,
     /// `label_deleted`
     LabelDeleted,
+    /// `project_milestone_created`
+    ProjectMilestoneCreated,
+    /// `project_milestone_renamed`
+    ProjectMilestoneRenamed,
+    /// `project_milestones_reordered`
+    ProjectMilestonesReordered,
+    /// `project_milestone_deleted`
+    ProjectMilestoneDeleted,
     /// `settings_changed`
     SettingsChanged,
     /// `agent_registered`
@@ -1544,6 +1585,10 @@ impl EventKind {
             Self::LabelCreated => "label_created",
             Self::LabelUpdated => "label_updated",
             Self::LabelDeleted => "label_deleted",
+            Self::ProjectMilestoneCreated => "project_milestone_created",
+            Self::ProjectMilestoneRenamed => "project_milestone_renamed",
+            Self::ProjectMilestonesReordered => "project_milestones_reordered",
+            Self::ProjectMilestoneDeleted => "project_milestone_deleted",
             Self::SettingsChanged => "settings_changed",
             Self::AgentRegistered => "agent_registered",
             Self::AgentUpdated => "agent_updated",
@@ -1553,10 +1598,16 @@ impl EventKind {
 
     /// Looks up a known kind, returning Unknown for future values.
     pub fn from_name(name: &str) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|kind| kind.as_str() == name)
-            .unwrap_or(Self::Unknown)
+        match name {
+            "project_milestone_created" => Self::ProjectMilestoneCreated,
+            "project_milestone_renamed" => Self::ProjectMilestoneRenamed,
+            "project_milestones_reordered" => Self::ProjectMilestonesReordered,
+            "project_milestone_deleted" => Self::ProjectMilestoneDeleted,
+            _ => Self::ALL
+                .into_iter()
+                .find(|kind| kind.as_str() == name)
+                .unwrap_or(Self::Unknown),
+        }
     }
 }
 
@@ -1604,6 +1655,10 @@ impl EventBody {
             Self::LabelCreated { .. } => EventKind::LabelCreated,
             Self::LabelUpdated { .. } => EventKind::LabelUpdated,
             Self::LabelDeleted { .. } => EventKind::LabelDeleted,
+            Self::ProjectMilestoneCreated { .. } => EventKind::ProjectMilestoneCreated,
+            Self::ProjectMilestoneRenamed { .. } => EventKind::ProjectMilestoneRenamed,
+            Self::ProjectMilestonesReordered { .. } => EventKind::ProjectMilestonesReordered,
+            Self::ProjectMilestoneDeleted { .. } => EventKind::ProjectMilestoneDeleted,
             Self::SettingsChanged { .. } => EventKind::SettingsChanged,
             Self::AgentRegistered { .. } => EventKind::AgentRegistered,
             Self::AgentUpdated { .. } => EventKind::AgentUpdated,
@@ -1667,6 +1722,7 @@ mod tests {
             pull_requests: Vec::new(),
             fields: crate::field::ItemFields::new(),
             project_id: None,
+            milestone: None,
             parent_id: None,
             version: 1,
             comment_count: 0,

@@ -4850,6 +4850,7 @@ impl Store for SqliteStore {
                 db::member(m.conn, m.ctx, id)?;
             }
             patch.validate().map_err(db::invalid)?;
+            patch.check_appearance(&old)?;
             if let Some(expected) = patch.if_instructions_version
                 && expected != old.instructions_version
             {
@@ -10345,6 +10346,7 @@ fn create_item(
         pull_requests: new.pull_requests,
         fields: new.fields,
         project_id: new.project,
+        milestone: None,
         parent_id: new.parent,
         version: 1,
         comment_count: 0,

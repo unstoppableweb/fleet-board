@@ -83,7 +83,8 @@ role its table privileges:
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE ON
     SCHEMA.attachments, SCHEMA.blob_erasures, SCHEMA.comments,
-    SCHEMA.item_relations, SCHEMA.item_subscribers, SCHEMA.items TO RUNTIME;
+    SCHEMA.item_relations, SCHEMA.item_subscribers, SCHEMA.items,
+    SCHEMA.project_milestones TO RUNTIME;
 GRANT SELECT, INSERT, UPDATE ON
     SCHEMA.blob_states, SCHEMA.item_waits, SCHEMA.mention_events, SCHEMA.mention_sources,
     SCHEMA.wiki_pages, SCHEMA.wiki_vault_usage TO RUNTIME;
@@ -198,6 +199,16 @@ cover it.
 for the reserved `icon` and `color` keys. It preserves all board rows.
 The migration needs no additional grant.
 
+**Version 14 (project milestones).** Migration `0014` adds
+`project_milestones`, nullable `items.milestone_id` (`ON DELETE RESTRICT`),
+three indexes, and the `guard_milestone()` trigger function. After
+upgrading to version 14, grant the runtime role access to
+`project_milestones`:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON SCHEMA.project_milestones TO RUNTIME;
+```
+
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
 creates or upgrades the schema. A run on a current schema changes
@@ -213,7 +224,7 @@ The command prints these lines on stdout:
 ```text
 schema: SCHEMA
 store_id: dbs_...
-version: 0 -> 13 (created)       # or "12 -> 13 (upgraded)", or "13 -> 13 (already current)"
+version: 0 -> 14 (created)       # or "13 -> 14 (upgraded)", or "14 -> 14 (already current)"
 ```
 
 The `store_id` stays the same on every next run.
@@ -331,6 +342,9 @@ or a panic, the daemon keeps the lock to the end of the process. The
 lock is per database, not per role. It never waits: a second daemon
 exits 5 immediately. `boardd migrate` takes the lock too and
 exits 3. The lock does not replace the offline upgrade.
+
+Change milestones and the kind of an item only through the board, not with
+direct SQL.
 
 - **The key:** one 64-bit number for `pg_try_advisory_lock(bigint)`. It
   is the first 8 bytes of SHA-256 over the text `fleet-board workspace

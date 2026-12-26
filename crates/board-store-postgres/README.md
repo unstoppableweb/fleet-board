@@ -34,6 +34,7 @@ and existing rows.
 | `0011_items_title_trgm.sql` | GIN trigram index on `lower(title)` for fast substring title search. Requires the `pg_trgm` extension (see `docs/postgres.md`). |
 | `0012_items_title_fold.sql` | Adds `title_fold` column (Unicode-lowercase title, written by the Rust runtime; backfilled on upgrade) and moves the GIN trigram index onto it. No new grant is required. |
 | `0013_board_appearance.sql` | Checks existing board JSON for the reserved `icon` and `color` keys. Advances the stored format to 50 without changing board rows. See the [downgrade procedure](../../docs/postgres.md#downgrade-from-version-13-to-version-12). |
+| `0014_project_milestones.sql` | Project milestones catalog (`project_milestones`), nullable `items.milestone_id` (`ON DELETE RESTRICT`), indexes, and integrity triggers, matching SQLite schema 51. |
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
@@ -212,7 +213,7 @@ columns accept validated UTF-8 bytes as `bytea`.
 
 | Privileges | Tables |
 | --- | --- |
-| `SELECT, INSERT, UPDATE, DELETE` | `attachments`, `blob_erasures`, `comments`, `item_relations`, `item_subscribers`, `items` |
+| `SELECT, INSERT, UPDATE, DELETE` | `attachments`, `blob_erasures`, `comments`, `item_relations`, `item_subscribers`, `items`, `project_milestones` |
 | `SELECT, INSERT, UPDATE` | `blob_states`, `item_waits`, `mention_events`, `mention_sources`, `wiki_pages`, `wiki_vault_usage` |
 | `SELECT, INSERT, DELETE` | `comment_reaction_notices`, `comment_reactions`, `comment_revisions`, `comment_thread_participants`, `item_description_revisions`, `item_fields`, `item_labels`, `item_links`, `item_pull_requests`, `mentions`, `task_deps`, `wiki_revisions` |
 | `SELECT, INSERT` | `blob_erasure_sources`, `event_scope_boards`, `item_aliases`, `item_key_aliases` |

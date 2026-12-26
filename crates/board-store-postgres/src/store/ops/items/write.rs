@@ -422,7 +422,7 @@ pub(in crate::store) fn create_item(
         status_category: Some(status.category), rank, owner_active_at: owner.as_ref().map(|_| now),
         owner, subscriber_count, attachment_count: 0, subscriber_ids: subscribers,
         priority: new.priority, labels, pull_requests: new.pull_requests, fields: new.fields,
-        project_id: new.project, parent_id: new.parent, version: 1, comment_count: 0,
+        project_id: new.project, milestone: None, parent_id: new.parent, version: 1, comment_count: 0,
         child_count: task.then_some(0), open_child_count: task.then_some(0),
         open_deps: (dep_count > 0).then_some(open_deps), dep_count: (dep_count > 0).then_some(dep_count), task_count: project.then_some(0), open_task_count: project.then_some(0),
         created_by: creator, created_at: now, updated_at: now, status_changed_at: now,

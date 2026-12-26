@@ -21,10 +21,11 @@ use board_core::{
     BoardRef, BoardRole, BoardSlug, ClearedRelation, Comment, CommentBody, CommentId, CommentKind,
     CommentRevision, ConflictReason, ContentType, CoreError, Cursor, DescriptionRevision, Event,
     Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind, ItemRef,
-    ItemSort, Label, LabelId, LabelRef, MentionListItem, MentionOutcome, NewAgent, NotRepointed,
-    NotSubscribedRelation, Page, PageRequest, PageToken, PresenceState, ProjectId, PullRequestRef,
-    ReactionName, ReactionSummary, RelatedItem, RelationRecord, RepoRef, ResolvedRef, Sha256Hex,
-    Status, StatusId, StatusMessage, StatusRef, Timestamp, TokenDigest, WikiLimits, WikiPath,
+    ItemSort, Label, LabelId, LabelRef, MentionListItem, MentionOutcome, MilestoneCatalog,
+    MilestoneId, MilestoneName, NewAgent, NotRepointed, NotSubscribedRelation, Page, PageRequest,
+    PageToken, PresenceState, ProjectId, ProjectMilestone, PullRequestRef, ReactionName,
+    ReactionSummary, RelatedItem, RelationRecord, RepoRef, ResolvedRef, Sha256Hex, Status,
+    StatusId, StatusMessage, StatusRef, TaskId, Timestamp, TokenDigest, WikiLimits, WikiPath,
     filter::{QueryOrder, ResolvedFilter},
     id::WikiPageId,
     input::{
@@ -1291,6 +1292,63 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         _page: Option<PageRequest>,
     ) -> Result<FavoritesPage, StoreError> {
         Err(StoreError::Unsupported("favorites"))
+    }
+
+    /// Whether the store supports project milestones.
+    fn supports_milestones(&self) -> bool {
+        false
+    }
+    async fn list_project_milestones(
+        &self,
+        _project: ProjectId,
+        _member: Option<AgentId>,
+    ) -> Result<Snapshot<MilestoneCatalog>, StoreError> {
+        Err(StoreError::Unsupported("project_milestones"))
+    }
+    async fn create_project_milestone(
+        &self,
+        _ctx: &WriteCtx,
+        _project: ProjectId,
+        _name: MilestoneName,
+    ) -> Result<Written<ProjectMilestone>, StoreError> {
+        Err(StoreError::Unsupported("project_milestones"))
+    }
+    async fn rename_project_milestone(
+        &self,
+        _ctx: &WriteCtx,
+        _project: ProjectId,
+        _milestone: MilestoneId,
+        _name: MilestoneName,
+    ) -> Result<Written<ProjectMilestone>, StoreError> {
+        Err(StoreError::Unsupported("project_milestones"))
+    }
+    async fn reorder_project_milestones(
+        &self,
+        _ctx: &WriteCtx,
+        _project: ProjectId,
+        _order: Vec<MilestoneId>,
+        _if_order: Option<Vec<MilestoneId>>,
+    ) -> Result<Written<Vec<ProjectMilestone>>, StoreError> {
+        Err(StoreError::Unsupported("project_milestones"))
+    }
+    async fn delete_project_milestone(
+        &self,
+        _ctx: &WriteCtx,
+        _project: ProjectId,
+        _milestone: MilestoneId,
+        _detach: bool,
+    ) -> Result<Written<MilestoneId>, StoreError> {
+        Err(StoreError::Unsupported("project_milestones"))
+    }
+    async fn set_task_milestone(
+        &self,
+        _ctx: &WriteCtx,
+        _task: TaskId,
+        _project: ProjectId,
+        _milestone: Option<MilestoneId>,
+        _precondition: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError> {
+        Err(StoreError::Unsupported("project_milestones"))
     }
 
     /// Configures the policy for this store before serving requests.

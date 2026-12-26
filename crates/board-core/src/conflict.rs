@@ -24,6 +24,9 @@ pub enum ConflictReason {
         /// Current instructions version.
         current_version: u64,
     },
+    /// The icon or color changed since the caller read the board.
+    #[error("the board icon or color changed")]
+    BoardAppearanceMismatch,
     /// An optimistic status check did not match.
     #[error("status mismatch: the item is in {current_status}")]
     StatusMismatch {
@@ -174,6 +177,18 @@ pub enum ConflictReason {
         /// Number of tasks associated with the project.
         count: u64,
     },
+    /// A project milestone still has tasks and requires detach.
+    #[error("the milestone has {count} task(s); pass detach")]
+    MilestoneInUse { count: u64 },
+    /// Creating another milestone would exceed the per-project cap.
+    #[error("a project may have at most {limit} milestones")]
+    MilestoneLimit { limit: u64 },
+    /// An optimistic milestone order check did not match the current order.
+    #[error("milestone order changed since it was read")]
+    MilestoneOrderChanged,
+    /// The task is no longer in the expected project.
+    #[error("the task is no longer in the requested project")]
+    TaskProjectChanged,
     /// The board slug is already in use.
     #[error("the board slug is taken")]
     SlugTaken,

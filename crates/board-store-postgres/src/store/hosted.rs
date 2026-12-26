@@ -138,6 +138,7 @@ pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) ->
         StoreError::Conflict(
             ConflictReason::VersionMismatch { .. }
             | ConflictReason::InstructionsVersionMismatch { .. }
+            | ConflictReason::BoardAppearanceMismatch
             | ConflictReason::StatusMismatch { .. }
             | ConflictReason::AlreadyOwned { .. }
             | ConflictReason::OwnerMismatch { .. }
@@ -161,6 +162,10 @@ pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) ->
             | ConflictReason::HasChildren { .. }
             | ConflictReason::NoStatusInCategory { .. }
             | ConflictReason::HasTasks { .. }
+            | ConflictReason::MilestoneInUse { .. }
+            | ConflictReason::MilestoneLimit { .. }
+            | ConflictReason::MilestoneOrderChanged
+            | ConflictReason::TaskProjectChanged
             | ConflictReason::SlugTaken
             | ConflictReason::TooManyAliases { .. }
             | ConflictReason::NameTaken

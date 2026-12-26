@@ -459,7 +459,16 @@ pub fn event_scope_index_contract(new: NewFixture<'_>) -> TestResult {
     let role = fixture.runtime.get_user().ok_or("no runtime role")?;
     let mut migrator = fixture.migrator.connect(NoTls)?;
     migrator.batch_execute(&format!(
-        "DROP INDEX {schema}.items_title_trgm; \
+        "DROP TRIGGER items_milestone_guard_insert ON {schema}.items; \
+         DROP TRIGGER items_milestone_guard_update ON {schema}.items; \
+         DROP TRIGGER project_milestones_project_insert ON {schema}.project_milestones; \
+         DROP TRIGGER project_milestones_project_update ON {schema}.project_milestones; \
+         DROP FUNCTION {schema}.guard_milestone(); \
+         DROP INDEX {schema}.items_milestone; \
+         DROP INDEX {schema}.items_project_milestone_status; \
+         ALTER TABLE {schema}.items DROP COLUMN milestone_id; \
+         DROP TABLE {schema}.project_milestones; \
+         DROP INDEX {schema}.items_title_trgm; \
          ALTER TABLE {schema}.items DROP COLUMN title_fold; \
          DROP TABLE {schema}.event_scope_boards; \
          UPDATE {schema}.meta SET value = '9' WHERE key = 'postgres_schema'; \
@@ -470,7 +479,8 @@ pub fn event_scope_index_contract(new: NewFixture<'_>) -> TestResult {
     let outcome = crate::migrate::migrate(&fixture.migrator, NoTls, schema)?;
     assert_eq!(outcome.from_version, 9);
     migrator.batch_execute(&format!(
-        "GRANT SELECT, INSERT ON {schema}.event_scope_boards TO {role}"
+        "GRANT SELECT, INSERT ON {schema}.event_scope_boards TO {role}; \
+         GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.project_milestones TO {role}"
     ))?;
     assert_eq!(event_scope_rows(&fixture.migrator, schema)?, expected);
     drop(PgStore::open(&fixture.runtime, NoTls, schema, None)?);

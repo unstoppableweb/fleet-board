@@ -16339,9 +16339,459 @@ fn runbook_50_to_49() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 50 → 49: remove the board appearance format marker.")
 }
 
+fn runbook_51_to_50() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 51 → 50: remove the project milestones table, column, indexes and triggers.")
+}
+
+fn step_down_51_to_50(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &runbook_51_to_50()?)
+}
+
 fn downgrade_to_event_actor(path: &std::path::Path) -> TestResult {
+    step_down_51_to_50(path)?;
     run_in_sqlite3_shell(path, &runbook_50_to_49()?)?;
     run_in_sqlite3_shell(path, &runbook_49_to_48()?)
+}
+
+/// Builds a real schema-50 SQLite database by running migrations 0002 through
+/// 0050 from scratch (never stepping a newer database down).
+fn create_real_v50_db(path: &std::path::Path, store_id: board_core::StoreId) -> TestResult {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(include_str!("../../migrations/0002_agents.sql"))?;
+    tx.execute_batch(
+        "DROP TABLE task_labels; DROP TABLE task_links; DROP TABLE comments; \
+         DROP TABLE tasks; DROP TABLE statuses; DROP TABLE projects; \
+         DROP TABLE events; DROP TABLE idempotency;",
+    )?;
+    tx.execute_batch(include_str!("../../migrations/0003_boards_items.sql"))?;
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES('store_id',?1)",
+        [store_id.to_string()],
+    )?;
+    let mut steps = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))? {
+        let p = entry?.path();
+        let Some(name) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some((num, _)) = name.split_once('_') else {
+            continue;
+        };
+        let num: u32 = num.parse()?;
+        if (4..=50).contains(&num) {
+            steps.insert(num, p);
+        }
+    }
+    assert!(steps.keys().copied().eq(4..=50));
+    for (_, p) in steps {
+        tx.execute_batch(&std::fs::read_to_string(p)?)?;
+    }
+    tx.execute("DELETE FROM meta WHERE key = 'vacuum_pending'", [])?;
+    tx.pragma_update(None, "user_version", 50_u32)?;
+    tx.commit()?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(())
+}
+
+/// Reads every row of `table` for the given `cols`, ordered deterministically.
+fn snapshot_sqlite_table(
+    conn: &Connection,
+    table: &str,
+    cols: &[String],
+) -> TestResult<Vec<Vec<rusqlite::types::Value>>> {
+    let list = cols
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn.prepare(&format!("SELECT {list} FROM \"{table}\" ORDER BY {list}"))?;
+    let width = cols.len();
+    let rows = stmt
+        .query_map([], |row| {
+            (0..width)
+                .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("milestones-upgrade.db");
+    let store_id = board_core::StoreId::new();
+    create_real_v50_db(&path, store_id)?;
+
+    let agent_id = board_core::AgentId::new();
+    let board_id = board_core::BoardId::new();
+    let p_status = board_core::StatusId::new();
+    let t_status = board_core::StatusId::new();
+    let p1_proj = board_core::ProjectId::new();
+    let p2_proj = board_core::ProjectId::new();
+    let p1_id = board_core::ItemId::Project(p1_proj);
+    let p2_id = board_core::ItemId::Project(p2_proj);
+    let t1_id = board_core::ItemId::Task(board_core::TaskId::new());
+    let t2_id = board_core::ItemId::Task(board_core::TaskId::new());
+    let comment_id = board_core::CommentId::new();
+    let author = AgentRef {
+        id: agent_id,
+        name: AgentName::parse("tester")?,
+        presence: None,
+    };
+    let make_card = |id: board_core::ItemId,
+                     kind: ItemKind,
+                     status_id: board_core::StatusId,
+                     number: u64,
+                     title: &str,
+                     project_id: Option<board_core::ProjectId>,
+                     comment_count: u64,
+                     with_field: bool|
+     -> TestResult<String> {
+        let mut fields = serde_json::Map::new();
+        if with_field {
+            fields.insert("milestone".into(), serde_json::json!("MVP"));
+        }
+        Ok(serde_json::json!({
+            "id": id,
+            "board_id": board_id,
+            "kind": kind,
+            "number": number,
+            "title": title,
+            "status_id": status_id,
+            "rank": "a0",
+            "fields": fields,
+            "project_id": project_id,
+            "version": 1,
+            "comment_count": comment_count,
+            "created_by": author,
+            "created_at": 10,
+            "updated_at": 10,
+            "status_changed_at": 10,
+        })
+        .to_string())
+    };
+    let p1_json = make_card(
+        p1_id,
+        ItemKind::Project,
+        p_status,
+        1,
+        "Alpha",
+        None,
+        0,
+        false,
+    )?;
+    let p2_json = make_card(
+        p2_id,
+        ItemKind::Project,
+        p_status,
+        2,
+        "Beta",
+        None,
+        0,
+        false,
+    )?;
+    let t1_json = make_card(
+        t1_id,
+        ItemKind::Task,
+        t_status,
+        3,
+        "Alpha task",
+        Some(p1_proj),
+        1,
+        true,
+    )?;
+    let t2_json = make_card(t2_id, ItemKind::Task, t_status, 4, "Loose", None, 0, false)?;
+    let comment_json = serde_json::json!({
+        "id": comment_id,
+        "item_id": t1_id,
+        "author": author,
+        "body": "pre-upgrade note",
+        "kind": "comment",
+        "created_at": 11,
+    })
+    .to_string();
+
+    let seeded_tables = [
+        "meta",
+        "agents",
+        "boards",
+        "board_aliases",
+        "board_members",
+        "statuses",
+        "items",
+        "item_fields",
+        "comments",
+    ];
+    let (v50_tables, v50_cols, before_rows) = {
+        let conn = Connection::open(&path)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.execute(
+            "INSERT INTO agents(id,name,token_sha256,kind,state,created_at,data) \
+             VALUES(?1,'tester',zeroblob(32),'agent','active',1,'{}')",
+            [agent_id.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO boards(id,slug,name,description,instructions,instructions_version,\
+             version,created_by,created_at,updated_at,next_number,data) \
+             VALUES(?1,'milestones','Milestones','','',0,1,?2,2,2,5,'{}')",
+            params![board_id.to_string(), agent_id.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO board_aliases(slug,board_id) VALUES('old-milestones',?1)",
+            [board_id.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO board_members(board_id,agent_id,joined_at,role) VALUES(?1,?2,2,'admin')",
+            params![board_id.to_string(), agent_id.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO statuses(id,board_id,kind,name,category,position,data) \
+             VALUES(?1,?3,'project','Active','active',0,'{}'),\
+                   (?2,?3,'task','Todo','queued',0,'{}')",
+            params![
+                p_status.to_string(),
+                t_status.to_string(),
+                board_id.to_string()
+            ],
+        )?;
+        for (id, kind, st, num, title, proj, cc, json) in [
+            (
+                p1_id,
+                "project",
+                p_status,
+                1_i64,
+                "Alpha",
+                None::<String>,
+                0_i64,
+                &p1_json,
+            ),
+            (p2_id, "project", p_status, 2, "Beta", None, 0, &p2_json),
+            (
+                t1_id,
+                "task",
+                t_status,
+                3,
+                "Alpha task",
+                Some(p1_id.to_string()),
+                1,
+                &t1_json,
+            ),
+            (t2_id, "task", t_status, 4, "Loose", None, 0, &t2_json),
+        ] {
+            conn.execute(
+                "INSERT INTO items(id,board_id,kind,status_id,number,title,description,priority,\
+                 rank,project_id,version,comment_count,created_by,created_by_name,created_at,\
+                 updated_at,status_changed_at,card,data) \
+                 VALUES(?1,?2,?3,?4,?5,?6,'',0,'a0',?7,1,?8,?9,'tester',10,10,10,?10,?10)",
+                params![
+                    id.to_string(),
+                    board_id.to_string(),
+                    kind,
+                    st.to_string(),
+                    num,
+                    title,
+                    proj,
+                    cc,
+                    agent_id.to_string(),
+                    json,
+                ],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO item_fields(item,key,value) VALUES(?1,'milestone','MVP')",
+            [t1_id.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO comments(id,item_id,created_at,author,author_name,data) \
+             VALUES(?1,?2,11,?3,'tester',?4)",
+            params![
+                comment_id.to_string(),
+                t1_id.to_string(),
+                agent_id.to_string(),
+                comment_json,
+            ],
+        )?;
+        let all_tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(
+            !all_tables.iter().any(|t| t == "project_milestones"),
+            "real v50 database must not have project_milestones"
+        );
+        let mut cols_map = std::collections::BTreeMap::new();
+        let mut snap = std::collections::BTreeMap::new();
+        for table in &all_tables {
+            let cols: Vec<String> = conn
+                .prepare(&format!("PRAGMA table_info(\"{table}\")"))?
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert!(
+                !(table == "items" && cols.iter().any(|c| c == "milestone_id")),
+                "real v50 items table must not have milestone_id"
+            );
+            let rows = snapshot_sqlite_table(&conn, table, &cols)?;
+            if seeded_tables.contains(&table.as_str()) {
+                assert!(!rows.is_empty(), "{table} must be populated before upgrade");
+            }
+            snap.insert(table.clone(), rows);
+            cols_map.insert(table.clone(), cols);
+        }
+        (all_tables, cols_map, snap)
+    };
+
+    let step = runbook_51_to_50()?;
+    let pre_count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(pre_count.schema_version, 50);
+    refused_44_to_43(&path, &step, "this step needs user_version 51", 50)?;
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), store_id);
+    let loaded = upgraded.get_item(t1_id).await?.value.card;
+    assert!(loaded.milestone.is_none());
+    assert_eq!(
+        loaded
+            .fields
+            .get(&board_core::FieldKey::parse("milestone")?)
+            .map(board_core::FieldValue::as_str),
+        Some("MVP")
+    );
+    assert_eq!(upgraded.get_item(t2_id).await?.value.card.id, t2_id);
+    let comments = upgraded.list_comments(t1_id, PageRequest::first()).await?;
+    assert_eq!(comments.items.len(), 1);
+    assert_eq!(comments.items[0].id, comment_id);
+    upgraded.close().await?;
+    assert!(dir.path().join("milestones-upgrade.db.pre-51.bak").exists());
+
+    let post_copy = dir.path().join("milestones-post.db");
+    Connection::open(&path)?.execute("VACUUM INTO ?", [post_copy.to_str().ok_or("copy path")?])?;
+    let post_count =
+        board_store_sqlite::token_pass::count(&post_copy, &std::fs::metadata(&post_copy)?)?;
+    assert_eq!(post_count.schema_version, SCHEMA_VERSION);
+
+    let conn = Connection::open(&path)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    for table in &v50_tables {
+        let after = snapshot_sqlite_table(&conn, table, &v50_cols[table])?;
+        assert_eq!(after, before_rows[table], "{table} rows changed on upgrade");
+    }
+    let milestone_rows: i64 =
+        conn.query_row("SELECT count(*) FROM project_milestones", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(milestone_rows, 0);
+    let non_null_milestones: i64 = conn.query_row(
+        "SELECT count(*) FROM items WHERE milestone_id IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(non_null_milestones, 0);
+
+    let m1 = board_core::MilestoneId::new().to_string();
+    let m2 = board_core::MilestoneId::new().to_string();
+    assert!(
+        conn.execute(
+            "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'Bad','bad',0)",
+            params![&m1, t1_id.to_string()],
+        )
+        .is_err()
+    );
+    conn.execute(
+        "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'MVP','mvp',0)",
+        params![&m1, p1_id.to_string()],
+    )?;
+    // Guard: a project that owns milestones cannot change kind away from 'project'.
+    assert!(
+        conn.execute(
+            "UPDATE items SET kind = 'task' WHERE id = ?1",
+            [p1_id.to_string()],
+        )
+        .is_err()
+    );
+    // Refuses downgrade when any milestone row exists.
+    refused_44_to_43(&path, &step, "project milestone data must be absent", 51)?;
+    conn.execute(
+        "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'MVP','mvp',0)",
+        params![&m2, p2_id.to_string()],
+    )?;
+    assert!(
+        conn.execute(
+            "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'mvp','mvp',1)",
+            params![board_core::MilestoneId::new().to_string(), p1_id.to_string()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO project_milestones(id,project_id,name,name_fold,position) VALUES(?1,?2,'Two','two',0)",
+            params![board_core::MilestoneId::new().to_string(), p1_id.to_string()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE project_milestones SET project_id=?1 WHERE id=?2",
+            params![p2_id.to_string(), &m1],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE items SET milestone_id=?1 WHERE id=?2",
+            params![&m1, p1_id.to_string()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE items SET milestone_id=?1 WHERE id=?2",
+            params![&m1, t2_id.to_string()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE items SET milestone_id=?1 WHERE id=?2",
+            params![&m2, t1_id.to_string()],
+        )
+        .is_err()
+    );
+    conn.execute(
+        "UPDATE items SET milestone_id=?1 WHERE id=?2",
+        params![&m1, t1_id.to_string()],
+    )?;
+    // Refuses downgrade when a task carries a milestone.
+    refused_44_to_43(&path, &step, "project milestone data must be absent", 51)?;
+    assert!(
+        conn.execute("DELETE FROM project_milestones WHERE id=?1", [&m1])
+            .is_err()
+    );
+    // Refuses downgrade when a task has milestone_id even if project_milestones is empty.
+    conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM project_milestones;")?;
+    refused_44_to_43(&path, &step, "project milestone data must be absent", 51)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute(
+        "UPDATE items SET milestone_id=NULL WHERE id=?1",
+        [t1_id.to_string()],
+    )?;
+    drop(conn);
+    run_in_sqlite3_shell(&path, &step)?;
+    let reopened = SqliteStore::open(&path)?;
+    assert_eq!(reopened.store_id(), store_id);
+    reopened.close().await?;
+    Connection::open(&path)?.pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
+    assert!(matches!(
+        SqliteStore::open(&path),
+        Err(StoreError::Unavailable(_))
+    ));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -16367,6 +16817,7 @@ async fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
     let store_id = store.store_id();
     store.close().await?;
 
+    step_down_51_to_50(&path)?;
     let step = runbook_50_to_49()?;
     run_in_sqlite3_shell(&path, &step)?;
     refused_44_to_43(&path, &step, "this step needs user_version 50", 49)?;
@@ -16386,6 +16837,7 @@ async fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
         1
     );
     reopened.close().await?;
+    step_down_51_to_50(&path)?;
 
     for (table, column, path_in_json, value, row) in [
         ("boards", "data", "$.icon", r#""folder""#, "1=1"),
@@ -16494,6 +16946,7 @@ async fn event_scope_index_matches_each_event_and_upgrade_rebuilds_it() -> TestR
     assert!(events.iter().any(|event| event.board_scope().len() > 2));
     assert_eq!(scope_rows(&path)?, expected);
 
+    step_down_51_to_50(&path)?;
     run_in_sqlite3_shell(&path, &runbook_50_to_49()?)?;
     let step = runbook_49_to_48()?;
     run_in_sqlite3_shell(&path, &step)?;
