@@ -13,7 +13,7 @@
 import { createEffect, createSignal, onCleanup, Show, useContext, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { uid } from "./ids";
-import { FOCUSABLE, HiddenDialog, LayerContext, parents, within, wrapTab } from "./layers";
+import { FOCUSABLE, HiddenDialog, isComposing, LayerContext, parents, within, wrapTab } from "./layers";
 import { place, type Placement, type Rect } from "./place";
 import "./popover.css";
 
@@ -161,7 +161,7 @@ function Layer(props: PopoverProps): JSX.Element {
   onCleanup(() => document.removeEventListener("pointerdown", onPointerDown, true));
 
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (e.defaultPrevented) return;
+    if (e.defaultPrevented || isComposing(e)) return;
     if (e.key === "Escape") {
       // The innermost layer only: never a panel or dialog behind it.
       e.preventDefault();

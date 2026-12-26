@@ -3086,11 +3086,89 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (167,892 B cap)").toBeLessThanOrEqual(167_892);
+  expect(content, "task content, gzipped (167,901 B cap)").toBeLessThanOrEqual(167_901);
   expect(itemPanelChunk, "ItemPanel chunk must be measured").toBeGreaterThan(0);
   expect(itemPanelChunk, "ItemPanel chunk, gzipped").toBeLessThanOrEqual(41_984);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
   expect(drawingRequests, "drawing chunk requests").toBe(icon ? 1 : 0);
   if (icon) expect(drawing, "drawing chunk must be measured").toBeGreaterThan(0);
   expect(drawing, "entityDrawings.js, gzipped").toBeLessThanOrEqual(drawingCap);
+});
+
+test("Escape during text composition keeps editors open", async ({ page }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const board = await createBoard(state, "composition");
+  const { item } = await createTask(state, board, "First task");
+  await createTask(state, board, "Second task");
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+
+  const checkComposingEscape = async (surface: Locator, input: Locator, draft: string) => {
+    await expect(surface).toBeVisible();
+    await input.fill(draft);
+    for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+      const allowed = await input.evaluate(
+        (el, init) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", ...init, bubbles: true, cancelable: true })),
+        ime,
+      );
+      expect(allowed).toBe(true);
+      await expect(surface).toBeVisible();
+      await expect(input).toHaveValue(draft);
+    }
+    await expect(panel).toBeVisible();
+  };
+
+  await pickItemAction(page, "action-links");
+  const linkForm = panel.getByTestId("link-form");
+  await checkComposingEscape(linkForm, linkForm.getByTestId("link-target"), "https://example.com");
+  await linkForm.getByTestId("link-target").press("Escape");
+  await expect(linkForm).toHaveCount(0);
+
+  await pickItemAction(page, "action-fields");
+  const fieldForm = panel.getByTestId("field-form");
+  await checkComposingEscape(fieldForm, fieldForm.getByTestId("field-key-input"), "note");
+  await fieldForm.getByTestId("field-key-input").press("Escape");
+  await expect(fieldForm).toHaveCount(0);
+
+  await pickItemAction(page, "action-deps");
+  const depForm = panel.getByTestId("dep-form");
+  const depInput = depForm.getByTestId("dep-input");
+  await checkComposingEscape(depForm, depInput, "Second");
+  await depInput.press("Escape");
+  await depInput.press("Escape");
+  await expect(depForm).toHaveCount(0);
+
+  await pickItemAction(page, "action-relate");
+  const relateForm = panel.getByTestId("relate-form");
+  const relateInput = relateForm.getByTestId("relate-input");
+  await checkComposingEscape(relateForm, relateInput, "Second");
+  await relateInput.press("Escape");
+  await relateInput.press("Escape");
+  await expect(relateForm).toHaveCount(0);
+
+  await pickItemAction(page, "action-duplicate");
+  const markForm = panel.getByTestId("mark-form");
+  const markInput = markForm.getByTestId("mark-input");
+  await checkComposingEscape(markForm, markInput, "Second");
+  await markInput.press("Escape");
+  await markInput.press("Escape");
+  await expect(markForm).toHaveCount(0);
+
+  await panel.getByTestId("status-edit").click();
+  const statusMenu = page.getByTestId("status-menu");
+  const statusSearch = statusMenu.locator("input");
+  await checkComposingEscape(statusMenu, statusSearch, "Done");
+  await statusSearch.press("Escape");
+  await statusSearch.press("Escape");
+  await expect(statusMenu).toHaveCount(0);
+
+  await panel.getByTestId("item-due").click();
+  const duePopover = page.getByTestId("due-popover");
+  const dueInput = duePopover.getByTestId("due-input");
+  await checkComposingEscape(duePopover, dueInput, "in 2w");
+  await dueInput.press("Escape");
+  await expect(duePopover).toHaveCount(0);
+
+  expect(errors).toEqual([]);
 });
