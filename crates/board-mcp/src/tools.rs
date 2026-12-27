@@ -828,7 +828,7 @@ pub const NEVER_EXPOSED: [&str; 11] = [
 /// tools `board_item_query` and `board_filter_parse`. `resolve_items` serves
 /// the web UI's task-reference chips; a later change can expose it as a read
 /// tool. Favorites use the query filter, not dedicated tools.
-pub const NOT_YET_EXPOSED: [&str; 8] = [
+pub const NOT_YET_EXPOSED: [&str; 14] = [
     "release_board_alias",
     "facet_counts",
     "stats",
@@ -837,6 +837,12 @@ pub const NOT_YET_EXPOSED: [&str; 8] = [
     "favorite",
     "unfavorite",
     "list_favorites",
+    "list_project_milestones",
+    "create_project_milestone",
+    "rename_project_milestone",
+    "reorder_project_milestones",
+    "delete_project_milestone",
+    "set_task_milestone",
 ];
 
 /// The tool names a server lists for `toolsets` against `manifest`.

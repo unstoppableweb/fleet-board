@@ -14,10 +14,11 @@ use board_core::{
     BoardWatch, BoardWatchLevel, Color, Comment, CommentBody, CommentId, CommentKind,
     CommentRevision, Cursor, Description, DescriptionRevision, Fingerprint, Harness,
     IdempotencyKey, Instructions, ItemCard, ItemDetail, ItemKey, ItemKind, ItemRef, ItemSort,
-    Label, LabelAppliesTo, LabelName, LabelRef, Link, MentionListItem, MentionOutcome, MovePolicy,
-    Page, PageToken, Presence, PresenceRev, PresenceState, Priority, ReactionName, ReactionSummary,
-    Status, StatusCategory, StatusName, StatusRef, StoreId, SubscriptionLevel, Timestamp,
-    WaitAnswer, WaitId, WaitQuestion, WaitingQuestion,
+    Label, LabelAppliesTo, LabelName, LabelRef, Link, MentionListItem, MentionOutcome,
+    MilestoneCounts, MilestoneId, MilestoneName, MilestoneRow, MovePolicy, Page, PageToken,
+    Presence, PresenceRev, PresenceState, Priority, ProjectMilestone, ReactionName,
+    ReactionSummary, Status, StatusCategory, StatusName, StatusRef, StoreId, SubscriptionLevel,
+    Timestamp, WaitAnswer, WaitId, WaitQuestion, WaitingQuestion,
 };
 
 pub use crate::delivery::{
@@ -73,7 +74,7 @@ pub trait Method {
 }
 
 /// RPC method names supported by this crate, in manifest order.
-pub const METHOD_NAMES: [&str; 105] = [
+pub const METHOD_NAMES: [&str; 111] = [
     "daemon_status",
     "shutdown",
     "register_agent",
@@ -179,6 +180,12 @@ pub const METHOD_NAMES: [&str; 105] = [
     "unreact",
     "list_reactions",
     "get_comment",
+    "list_project_milestones",
+    "create_project_milestone",
+    "rename_project_milestone",
+    "reorder_project_milestones",
+    "delete_project_milestone",
+    "set_task_milestone",
 ];
 
 macro_rules! method {
@@ -747,6 +754,71 @@ pub struct DeleteLabelParams {
     pub board: BoardRef,
     /// Label id or name.
     pub label: LabelRef,
+}
+
+/// Parameters for `list_project_milestones`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListProjectMilestonesParams {
+    pub project: ItemRef,
+}
+
+/// Parameters for `create_project_milestone`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateProjectMilestoneParams {
+    pub project: ItemRef,
+    pub name: MilestoneName,
+}
+
+/// Parameters for `rename_project_milestone`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameProjectMilestoneParams {
+    pub project: ItemRef,
+    pub milestone: MilestoneId,
+    pub name: MilestoneName,
+}
+
+/// Parameters for `reorder_project_milestones`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReorderProjectMilestonesParams {
+    pub project: ItemRef,
+    pub order: Vec<MilestoneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_order: Option<Vec<MilestoneId>>,
+}
+
+/// Parameters for `delete_project_milestone`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteProjectMilestoneParams {
+    pub project: ItemRef,
+    pub milestone: MilestoneId,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detach: bool,
+}
+
+/// Parameters for `set_task_milestone`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetTaskMilestoneParams {
+    pub task: ItemRef,
+    pub project: ItemRef,
+    #[serde(default)]
+    pub milestone: Option<MilestoneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_status: Option<StatusRef>,
+    #[serde(
+        default,
+        with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<AgentRef>"))]
+    pub if_owner: Option<Option<AgentRef>>,
 }
 
 /// A position relative to items in the target column.
@@ -2700,6 +2772,47 @@ pub struct ListFavoritesResult {
     pub inbox_cursor: Cursor,
 }
 
+/// Ordered milestone catalog and unassigned counts for one project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMilestonesResult {
+    pub milestones: Vec<MilestoneRow>,
+    pub unassigned: MilestoneCounts,
+    pub cursor: Cursor,
+}
+
+/// Mutation result returning one project milestone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMilestoneWritten {
+    pub milestone: ProjectMilestone,
+    pub cursor: Cursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_cursor: Option<Cursor>,
+    #[serde(default)]
+    pub replayed: bool,
+}
+
+/// Mutation result returning a project's milestones in their new order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMilestonesWritten {
+    pub milestones: Vec<ProjectMilestone>,
+    pub cursor: Cursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_cursor: Option<Cursor>,
+    #[serde(default)]
+    pub replayed: bool,
+}
+
+/// Mutation result for `delete_project_milestone`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMilestoneDeleted {
+    pub milestone_id: MilestoneId,
+    pub cursor: Cursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_cursor: Option<Cursor>,
+    #[serde(default)]
+    pub replayed: bool,
+}
+
 /// The items that a `resolve_items` batch names, read from one snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveItemsResult {
@@ -3170,6 +3283,18 @@ method!(
     DeleteLabelParams,
     MutationAck
 );
+#[rustfmt::skip]
+method!(ListProjectMilestonesMethod, "list_project_milestones", false, ListProjectMilestonesParams, ProjectMilestonesResult);
+#[rustfmt::skip]
+method!(CreateProjectMilestoneMethod, "create_project_milestone", true, CreateProjectMilestoneParams, ProjectMilestoneWritten);
+#[rustfmt::skip]
+method!(RenameProjectMilestoneMethod, "rename_project_milestone", true, RenameProjectMilestoneParams, ProjectMilestoneWritten);
+#[rustfmt::skip]
+method!(ReorderProjectMilestonesMethod, "reorder_project_milestones", true, ReorderProjectMilestonesParams, ProjectMilestonesWritten);
+#[rustfmt::skip]
+method!(DeleteProjectMilestoneMethod, "delete_project_milestone", true, DeleteProjectMilestoneParams, ProjectMilestoneDeleted);
+#[rustfmt::skip]
+method!(SetTaskMilestoneMethod, "set_task_milestone", true, SetTaskMilestoneParams, ItemWritten);
 method!(
     CreateItemMethod,
     "create_item",
@@ -3706,6 +3831,18 @@ pub enum RequestBody {
     UpdateLabel(UpdateLabelParams),
     /// Delete a board label.
     DeleteLabel(DeleteLabelParams),
+    /// List a project's milestones with exact task counts.
+    ListProjectMilestones(ListProjectMilestonesParams),
+    /// Create a project milestone.
+    CreateProjectMilestone(CreateProjectMilestoneParams),
+    /// Rename a project milestone.
+    RenameProjectMilestone(RenameProjectMilestoneParams),
+    /// Reorder a project's milestones.
+    ReorderProjectMilestones(ReorderProjectMilestonesParams),
+    /// Delete a project milestone.
+    DeleteProjectMilestone(DeleteProjectMilestoneParams),
+    /// Assign or clear a task's milestone within its project.
+    SetTaskMilestone(SetTaskMilestoneParams),
     /// Create a task or project item.
     CreateItem(CreateItemParams),
     /// Read one item in full.
@@ -3887,6 +4024,12 @@ impl RequestBody {
             Self::ListLabels(_) => "list_labels",
             Self::UpdateLabel(_) => "update_label",
             Self::DeleteLabel(_) => "delete_label",
+            Self::ListProjectMilestones(_) => "list_project_milestones",
+            Self::CreateProjectMilestone(_) => "create_project_milestone",
+            Self::RenameProjectMilestone(_) => "rename_project_milestone",
+            Self::ReorderProjectMilestones(_) => "reorder_project_milestones",
+            Self::DeleteProjectMilestone(_) => "delete_project_milestone",
+            Self::SetTaskMilestone(_) => "set_task_milestone",
             Self::CreateItem(_) => "create_item",
             Self::GetItem(_) => "get_item",
             Self::ResolveItems(_) => "resolve_items",
@@ -3987,6 +4130,11 @@ impl RequestBody {
                 | Self::CreateLabel(_)
                 | Self::UpdateLabel(_)
                 | Self::DeleteLabel(_)
+                | Self::CreateProjectMilestone(_)
+                | Self::RenameProjectMilestone(_)
+                | Self::ReorderProjectMilestones(_)
+                | Self::DeleteProjectMilestone(_)
+                | Self::SetTaskMilestone(_)
                 | Self::CreateItem(_)
                 | Self::Favorite(_)
                 | Self::Unfavorite(_)

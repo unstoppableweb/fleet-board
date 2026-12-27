@@ -1496,7 +1496,7 @@ pub enum EventKind {
 
 impl EventKind {
     /// Every event kind understood by this build.
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 47] = [
         Self::BoardCreated,
         Self::BoardUpdated,
         Self::BoardDeleted,
@@ -1528,6 +1528,10 @@ impl EventKind {
         Self::LabelCreated,
         Self::LabelUpdated,
         Self::LabelDeleted,
+        Self::ProjectMilestoneCreated,
+        Self::ProjectMilestoneRenamed,
+        Self::ProjectMilestonesReordered,
+        Self::ProjectMilestoneDeleted,
         Self::SettingsChanged,
         Self::AgentRegistered,
         Self::AgentUpdated,
@@ -1598,16 +1602,10 @@ impl EventKind {
 
     /// Looks up a known kind, returning Unknown for future values.
     pub fn from_name(name: &str) -> Self {
-        match name {
-            "project_milestone_created" => Self::ProjectMilestoneCreated,
-            "project_milestone_renamed" => Self::ProjectMilestoneRenamed,
-            "project_milestones_reordered" => Self::ProjectMilestonesReordered,
-            "project_milestone_deleted" => Self::ProjectMilestoneDeleted,
-            _ => Self::ALL
-                .into_iter()
-                .find(|kind| kind.as_str() == name)
-                .unwrap_or(Self::Unknown),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == name)
+            .unwrap_or(Self::Unknown)
     }
 }
 

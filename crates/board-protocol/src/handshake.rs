@@ -43,6 +43,10 @@ pub const CONFLICT_REASONS: &[&str] = &[
     "has_children",
     "no_status_in_category",
     "has_tasks",
+    "milestone_in_use",
+    "milestone_limit",
+    "milestone_order_changed",
+    "task_project_changed",
     "slug_taken",
     "slug_reserved",
     "too_many_aliases",
@@ -236,6 +240,8 @@ pub mod feature {
     pub const ITEM_RESOLVE_REFS: &str = "item.resolve_refs";
     /// Private task and project favorites, invalidations and `favorite:me`.
     pub const FAVORITES: &str = "favorites.v1";
+    /// Ordered project milestones and per-task milestone assignment.
+    pub const PROJECT_MILESTONES: &str = "project.milestones";
     /// Structured questions and one-submit answers for item waits.
     pub const WAIT_QUESTIONS: &str = "wait.questions";
     /// Every wait has a `wait_id`, plain waits too, and a replacement wait
@@ -507,6 +513,7 @@ impl Manifest {
                 feature::WAIT_TARGET_EXPIRED,
                 feature::ITEM_RESOLVE_REFS,
                 feature::FAVORITES,
+                feature::PROJECT_MILESTONES,
             ]
             .into_iter()
             .map(str::to_owned)
