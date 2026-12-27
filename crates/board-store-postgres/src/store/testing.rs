@@ -1935,6 +1935,7 @@ pub fn capture_logs() -> Result<&'static LogCapture, String> {
 /// The driver logs statements and bind values at debug level. The bind
 /// values show as hidden, so no name, digest or text reaches the log.
 pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult {
+    const BIND_MARKER: &str = "5c1e848d7b584cecaff851fd";
     let capture = capture_logs()?;
     let workspace = new()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -1942,24 +1943,27 @@ pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult 
     let mut config = proxy.config(&workspace, "127.0.0.1", std::time::Duration::from_secs(2));
     config.ssl_mode(postgres::config::SslMode::Disable);
     let store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
+    let agent_name = format!("logged-agent-{BIND_MARKER}");
+    let digest_byte = u8::try_from(agent_name.len())?;
     run(async {
-        let ctx = agent(&store, "logged-agent-5c1e").await?;
-        let mut new = board("logged-board-5c1e")?;
-        new.name = "logged-name-5c1e".into();
+        let ctx = agent(&store, &agent_name).await?;
+        let mut new = board(&format!("logged-board-{BIND_MARKER}"))?;
+        new.name = format!("logged-name-{BIND_MARKER}");
         store.create_board(&ctx, new).await?;
         Ok(())
     })?;
     let text = capture.text();
     assert!(text.contains("executing statement"), "no statement");
     assert!(text.contains("<hidden>"), "no hidden value");
-    assert!(!text.contains("5c1e"), "a bind value reached the log");
+    let matching_line = text.lines().find(|line| line.contains(BIND_MARKER));
+    assert_eq!(matching_line, None, "a bind value reached the log");
     assert!(
         !text.contains("startup-notice-9d3f"),
         "startup notice reached the log"
     );
-    // `agent` derives the digest from the name length (17): no byte list either.
+    // The `agent` helper fills the digest with the length of the name.
     assert!(
-        !text.contains(&format!("{:?}", [17_u8; 32].as_slice())),
+        !text.contains(&format!("{:?}", [digest_byte; 32].as_slice())),
         "a digest reached the log"
     );
     Ok(())

@@ -2220,7 +2220,7 @@ pub mod test_support {
             .map_err(crate::db::error)
     }
 
-    pub use crate::budget::{Probe, Step};
+    pub use crate::budget::{Probe, QueryDeadline, Step};
     pub use crate::queries::activity_sql_without_extra_filters as activity_sql;
     /// The wait lookup statement used by the plan test.
     pub const WAIT_BOUND_SQL: &str = crate::queries::WAIT_BOUND_SQL;
@@ -2855,6 +2855,11 @@ pub mod test_support {
     /// the deadline passes at a step that the test chooses.
     pub fn set_query_probe(store: &crate::SqliteStore, probe: Option<Probe>) {
         store.query_probe.set(probe);
+    }
+
+    /// Sets the deadline mode that each new budgeted read uses.
+    pub fn set_query_deadline(store: &crate::SqliteStore, deadline: QueryDeadline) {
+        store.query_probe.set_deadline(deadline);
     }
 
     /// Makes each unread-count read wait `delay` before it reads, or

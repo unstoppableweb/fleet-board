@@ -3849,9 +3849,8 @@ async fn hosted_event_page_survives_eviction_of_its_continuation() -> TestResult
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
     use board_store_sqlite::test_support::{
-        Step, scan_continuations, set_query_budget, set_query_probe,
+        QueryDeadline, Step, scan_continuations, set_query_deadline,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;
@@ -3898,38 +3897,17 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
     .await?;
     assert_eq!(status, StatusCode::OK);
 
-    // The probe stops the next read at its chosen scan check.
-    let checks = Arc::new(AtomicUsize::new(0));
-    let stop_at = Arc::new(AtomicUsize::new(usize::MAX));
-    set_query_budget(&h.sqlite, Duration::from_millis(200));
-    set_query_probe(
-        &h.sqlite,
-        Some(Arc::new({
-            let (checks, stop_at) = (Arc::clone(&checks), Arc::clone(&stop_at));
-            move |step, _| {
-                let stop = stop_at.load(Ordering::SeqCst);
-                let scan =
-                    step == Step::EventScan && checks.fetch_add(1, Ordering::SeqCst) + 1 == stop;
-                if scan || (step == Step::End && stop == 0) {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            }
-        })),
-    );
-    let poll = |after: Value, stop: usize| {
-        checks.store(0, Ordering::SeqCst);
-        stop_at.store(stop, Ordering::SeqCst);
-        h.rpc_as(
-            true,
-            Some(&token),
-            json!({"method":"events_after","params":{
-                "item":"granted#1","after":after,"limit":1
-            }}),
-        )
+    let stop_in_range = QueryDeadline::AtCheck(Step::EventScan, 3);
+    let rpc = |request| within(h.rpc_as(true, Some(&token), request));
+    let poll = |after: Value, deadline| {
+        set_query_deadline(&h.sqlite, deadline);
+        rpc(json!({"method":"events_after","params":{
+            "item":"granted#1","after":after,"limit":1
+        }}))
     };
     let drain = |mut cursor: Value| async move {
         for _ in 0..16 {
-            let (status, page) = poll(cursor, usize::MAX).await?;
+            let (status, page) = poll(cursor, QueryDeadline::Disabled).await?;
             assert_eq!(status, StatusCode::OK);
             if let Some(event) = page["result"]["events"].get(0) {
                 return TestResult::<Value>::Ok(event["cursor"].clone());
@@ -3941,7 +3919,7 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
     };
 
     // A deadline before the lookahead row keeps the page open.
-    let (status, page) = poll(json!(start), 3).await?;
+    let (status, page) = poll(json!(start), stop_in_range).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         page["result"]["events"][0]["cursor"],
@@ -3954,7 +3932,7 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
     );
 
     // A deadline inside a withheld range returns a private position.
-    let (status, page) = poll(first["result"]["cursor"].clone(), 3).await?;
+    let (status, page) = poll(first["result"]["cursor"].clone(), stop_in_range).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["result"]["events"], json!([]));
     assert_eq!(page["result"]["has_more"], true);
@@ -3966,8 +3944,7 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
 
     // SSE replay resets when its scan stops inside a withheld range, and
     // takes no continuation slot.
-    checks.store(0, Ordering::SeqCst);
-    stop_at.store(3, Ordering::SeqCst);
+    set_query_deadline(&h.sqlite, stop_in_range);
     let issued = scan_continuations(&h.sqlite);
     let bearer = format!("Bearer {token}");
     let after = first["result"]["cursor"].as_str().ok_or("missing cursor")?;
@@ -3978,21 +3955,23 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
 
     // A scan that examined no row keeps its deadline: at the first check,
     // and at the check before a withheld window's edge.
-    for (after, stop) in [(&last, 0), (&first, 2)] {
+    for (after, stop) in [
+        (&last, QueryDeadline::AtCheck(Step::End, 1)),
+        (&first, QueryDeadline::AtCheck(Step::EventScan, 2)),
+    ] {
         let (status, reply) = poll(after["result"]["cursor"].clone(), stop).await?;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "stop {stop}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "stop {stop:?}");
         assert_eq!(
             reply["error"]["details"]["reason"], "query_budget",
-            "stop {stop}"
+            "stop {stop:?}"
         );
     }
 
     // Activity and item history keep a continuation when the deadline stops
     // the scan inside the withheld range, and the continuation resumes.
-    let page = |method: &str, params: &Value, stop: usize| {
-        checks.store(0, Ordering::SeqCst);
-        stop_at.store(stop, Ordering::SeqCst);
-        h.rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+    let page = |method: &str, params: &Value, deadline| {
+        set_query_deadline(&h.sqlite, deadline);
+        rpc(json!({"method":method,"params":params}))
     };
     for (method, since, expected) in [
         ("item_history", first["result"]["cursor"].clone(), &last),
@@ -4001,7 +3980,7 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
         let mut params = json!({"item":"granted#1","since":since,"limit":1});
         if method == "activity" {
             // Newest first: the token of the newest event is next to the range.
-            let (status, newest) = page(method, &params, usize::MAX).await?;
+            let (status, newest) = page(method, &params, QueryDeadline::Disabled).await?;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(
                 newest["result"]["items"][0]["cursor"],
@@ -4009,7 +3988,7 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
             );
             params["after"] = newest["result"]["next"].clone();
         }
-        let (status, stopped) = page(method, &params, 3).await?;
+        let (status, stopped) = page(method, &params, stop_in_range).await?;
         assert_eq!(status, StatusCode::OK, "{method}");
         let mut found = stopped["result"]["items"]
             .get(0)
@@ -4023,7 +4002,7 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
                 break;
             }
             params["after"] = next;
-            let (status, more) = page(method, &params, usize::MAX).await?;
+            let (status, more) = page(method, &params, QueryDeadline::Disabled).await?;
             assert_eq!(status, StatusCode::OK, "{method} continuation");
             found = more["result"]["items"]
                 .get(0)
@@ -4039,14 +4018,14 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
     // AllBoards scope: a deadline inside the withheld range yields a continuation.
     {
         let mut ab_params = json!({"all_boards": true, "since": json!(start), "limit": 1});
-        let (status, newest_ab) = page("activity", &ab_params, usize::MAX).await?;
+        let (status, newest_ab) = page("activity", &ab_params, QueryDeadline::Disabled).await?;
         assert_eq!(status, StatusCode::OK, "activity all_boards newest");
         assert_eq!(
             newest_ab["result"]["items"][0]["cursor"], last["result"]["cursor"],
             "activity all_boards newest must be last visible event"
         );
         ab_params["after"] = newest_ab["result"]["next"].clone();
-        let (status, stopped_ab) = page("activity", &ab_params, 3).await?;
+        let (status, stopped_ab) = page("activity", &ab_params, stop_in_range).await?;
         assert_eq!(status, StatusCode::OK, "activity all_boards stopped");
         assert_eq!(
             stopped_ab["result"]["items"],
@@ -4061,7 +4040,7 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
         let mut found_ab = None::<Value>;
         for _ in 0..16 {
             ab_params["after"] = ab_next.clone();
-            let (status, more) = page("activity", &ab_params, usize::MAX).await?;
+            let (status, more) = page("activity", &ab_params, QueryDeadline::Disabled).await?;
             assert_eq!(status, StatusCode::OK, "activity all_boards continuation");
             if let Some(ev) = more["result"]["items"].get(0) {
                 found_ab = Some(ev["cursor"].clone());
@@ -4078,7 +4057,7 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
             "activity all_boards resume must find first visible event"
         );
     }
-    set_query_probe(&h.sqlite, None);
+    set_query_deadline(&h.sqlite, QueryDeadline::RealTime);
     h.finish().await
 }
 
@@ -5118,6 +5097,17 @@ async fn hosted_stream_decision_keeps_authorized_frames_after_a_refused_rotation
             board_daemon::test_support::hold_next_credential_change(&harness.board);
         board_daemon::test_support::refuse_next_credential_change(&harness.board);
         let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+        // A blocking wait prevents Tokio from advancing the paused clock during I/O.
+        let (resume, paused) = std::sync::mpsc::channel::<()>();
+        let clock = tokio::task::spawn_blocking(move || {
+            let _ = paused.recv_timeout(Duration::from_secs(12));
+        });
+        let (replied, decision) = tokio::sync::oneshot::channel();
+        let rotate = async {
+            let response = harness.rpc_as(false, None, rotate).await;
+            let _ = replied.send(());
+            response
+        };
         let frames = async {
             pending.await?;
             let mut event = board.frame();
@@ -5133,6 +5123,7 @@ async fn hosted_stream_decision_keeps_authorized_frames_after_a_refused_rotation
                 "board, inbox and download wait for the decision"
             );
             release.send(()).map_err(|()| "rotation stopped")?;
+            decision.await?;
             event_test_write(&harness, "granted").await?;
             harness
                 .fixture_rpc(
@@ -5148,7 +5139,11 @@ async fn hosted_stream_decision_keeps_authorized_frames_after_a_refused_rotation
             );
             TestResult::Ok(())
         };
-        let (status, frames) = tokio::join!(harness.rpc_as(false, None, rotate), frames);
+        tokio::time::pause();
+        let (status, frames) = tokio::join!(rotate, frames);
+        tokio::time::resume();
+        drop(resume);
+        clock.await?;
         frames?;
         assert_ne!(status?.0, StatusCode::OK);
         drop((board, inbox, download));
