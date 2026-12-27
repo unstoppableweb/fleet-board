@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{Query, cards, relations};
 use crate::store::{
     Conn, Result,
-    db::{col, encode, enum_text, head, integer, invalid},
+    db::{col, encode, enum_text, head, integer, invalid, item_json},
     ops::token,
 };
 
@@ -117,7 +117,7 @@ fn source(
     recipient: AgentId,
     by_wait: bool,
 ) -> Result<Query> {
-    let mut sql = Query::new("SELECT i.card,s.category");
+    let mut sql = Query::new(&format!("SELECT {},s.category", item_json("i", "card")));
     if by_wait {
         if query.sort == ItemSort::Waiting {
             sql.push(",w.since");
@@ -189,7 +189,7 @@ fn ordered(
 /// With `defer`, a third column says whether a row passes the `kind` and
 /// `owner_state` criteria, which are then not in `WHERE`.
 fn general_source(query: &FindItemsQuery, member: Option<AgentId>, defer: bool) -> Result<Query> {
-    let mut sql = Query::new("SELECT i.card,s.category");
+    let mut sql = Query::new(&format!("SELECT {},s.category", item_json("i", "card")));
     if defer {
         sql.push(",(TRUE");
         if let Some(state) = query.owner_state {
@@ -383,7 +383,6 @@ pub(in crate::store) fn find_items(
     if let Some(agent) = member {
         relations::redact(c, &mut items, agent)?;
     }
-    super::milestones::project_milestones(c, &mut items)?;
     Ok(Page {
         items,
         next,

@@ -16,8 +16,8 @@ use board_store::{MarkDuplicateResult, StoreError};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    cards, changed, comments::subscriber_changes, deps, emit, emit_all, is_open, load, member,
-    move_policy, precondition, relocate, status_change, subscribers,
+    cards, changed, comments::subscriber_changes, deps, emit, is_open, load, member, move_policy,
+    precondition, relocate, status_change, subscribers,
 };
 use crate::store::{
     Conn, Mutation, Result,
@@ -61,7 +61,6 @@ pub(super) fn cleanup_for_delete(
         })
         .collect::<Result<Vec<_>>>()?;
     edges.sort_unstable();
-    let mut events = Vec::new();
     for (kind, left, right) in edges {
         let survivor = if left == deleting { right } else { left };
         if deleted.contains(&survivor) {
@@ -80,15 +79,15 @@ pub(super) fn cleanup_for_delete(
             _ => return Err(invalid("unknown stored relation kind")),
         };
         let removed = relation(related_item(&mut mutation.c, deleting)?, relation_kind);
-        events.push(relation_event(
-            &mut mutation.c,
+        changed_relations(
+            mutation,
             survivor,
             (Vec::new(), vec![removed]),
             Why::Deleted,
             (true, relation_kind == RelationKind::Duplicates),
-        )?);
+        )?;
     }
-    emit_all(mutation, events)
+    Ok(())
 }
 
 fn id(row: &postgres::Row) -> Result<ItemId> {
@@ -303,30 +302,19 @@ const fn pointer(item: &RelatedItem) -> DuplicateOf {
     }
 }
 
-fn relation_event(
-    c: &mut Conn<'_, '_>,
+fn changed_relations(
+    m: &mut Mutation<'_, '_>,
     item: ItemId,
     (added, removed): (Vec<Relation>, Vec<Relation>),
     reason: Why,
     (derived, card): (bool, bool),
-) -> Result<(BoardId, ItemId, EventBody)> {
-    let detail = load(c, item, "item")?;
+) -> Result<()> {
+    let detail = load(&mut m.c, item, "item")?;
     #[rustfmt::skip]
     let body = EventBody::RelationsChanged {
         item_id: item, item: card.then(|| detail.card.clone()), added, removed, reason, derived,
     };
-    Ok((detail.card.board_id, item, body))
-}
-
-fn changed_relations(
-    m: &mut Mutation<'_, '_>,
-    item: ItemId,
-    changes: (Vec<Relation>, Vec<Relation>),
-    reason: Why,
-    flags: (bool, bool),
-) -> Result<()> {
-    let (board, id, body) = relation_event(&mut m.c, item, changes, reason, flags)?;
-    emit(m, board, id, body)
+    emit(m, detail.card.board_id, item, body)
 }
 
 /// Clears the duplicate relation of a task that leaves the done category.
@@ -648,7 +636,6 @@ pub(in crate::store) fn mark_duplicate(
         (a.repointed.clone(), a.transfers.clone())
     });
     let mut child_refs = Vec::new();
-    let mut child_events = Vec::new();
     for child in &children {
         let previous = related_item(&mut m.c, id)?;
         let mut t = load(&mut m.c, *child, "duplicate task")?;
@@ -663,31 +650,12 @@ pub(in crate::store) fn mark_duplicate(
         child_refs.push(child_ref.clone());
         let to = vec![relation(new_ref.clone(), RelationKind::Duplicates)];
         let moved = (to, vec![relation(previous, RelationKind::Duplicates)]);
-        child_events.push(relation_event(
-            &mut m.c,
-            *child,
-            moved,
-            Why::Repointed,
-            (true, true),
-        )?);
+        changed_relations(m, *child, moved, Why::Repointed, (true, true))?;
         let by = relation(child_ref, RelationKind::DuplicatedBy);
         let left = (Vec::new(), vec![by.clone()]);
-        child_events.push(relation_event(
-            &mut m.c,
-            id,
-            left,
-            Why::Repointed,
-            (true, false),
-        )?);
-        child_events.push(relation_event(
-            &mut m.c,
-            of,
-            (vec![by], Vec::new()),
-            Why::Repointed,
-            (true, false),
-        )?);
+        changed_relations(m, id, left, Why::Repointed, (true, false))?;
+        changed_relations(m, of, (vec![by], Vec::new()), Why::Repointed, (true, false))?;
     }
-    emit_all(m, child_events)?;
     if old_id != Some(of) {
         m.c.exec(
             "DELETE FROM @.item_relations WHERE kind='duplicates' AND a=$1",

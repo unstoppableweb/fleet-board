@@ -1,16 +1,16 @@
 use std::collections::HashMap;
 
 use board_core::{
-    AgentId, BoardId, ConflictReason, EventBody, ItemCard, ItemChange, ItemId, ItemKind,
-    MilestoneCatalog, MilestoneCounts, MilestoneId, MilestoneName, MilestoneRef, MilestoneRow,
-    ProjectId, ProjectMilestone, StoreId, TaskId, input::Precondition, limits,
+    AgentId, BoardId, ConflictReason, EventBody, ItemCard, ItemChange, ItemId, MilestoneCatalog,
+    MilestoneCounts, MilestoneId, MilestoneName, MilestoneRef, MilestoneRow, ProjectId,
+    ProjectMilestone, StoreId, TaskId, input::Precondition, limits,
 };
 use board_store::{Snapshot, StoreError};
 
 use super::{changed, emit, emit_in, load, member, precondition, read::hidden};
 use crate::store::{
     Conn, Mutation, Result,
-    db::{col, head, integer, invalid, json_error, unsigned},
+    db::{col, head, integer, invalid, unsigned},
     ops::require_member,
 };
 
@@ -209,26 +209,26 @@ pub(in crate::store) fn set_task_milestone(
     if detail.card.project_id != Some(project) {
         return Err(StoreError::Conflict(ConflictReason::TaskProjectChanged));
     }
-    if let Some(mid) = milestone {
-        let sql = "SELECT EXISTS(SELECT 1 FROM @.project_milestones WHERE id=$1 AND project_id=$2)";
-        if !m.c.flag(sql, &[&mid.to_string(), &project.to_string()])? {
-            return Err(StoreError::NotFound { what: "milestone" });
+    let next = match milestone {
+        Some(mid) => {
+            let sql = "SELECT name FROM @.project_milestones WHERE id=$1 AND project_id=$2";
+            let row =
+                m.c.opt(sql, &[&mid.to_string(), &project.to_string()])?
+                    .ok_or(StoreError::NotFound { what: "milestone" })?;
+            let name = MilestoneName::parse(col::<&str>(&row, 0)?).map_err(invalid)?;
+            Some(Box::new(MilestoneRef { id: mid, name }))
         }
-    }
-    let id_str = tid.to_string();
-    let cur =
-        m.c.opt("SELECT milestone_id FROM @.items WHERE id=$1", &[&id_str])?
-            .and_then(|r| col::<Option<String>>(&r, 0).transpose())
-            .transpose()?
-            .map(|raw| raw.parse::<MilestoneId>().map_err(invalid))
-            .transpose()?;
+        None => None,
+    };
+    let cur = detail.card.milestone.as_deref().map(|ms| ms.id);
     if cur == milestone {
         return Ok(detail.card);
     }
     let before = detail.clone();
+    detail.card.milestone = next;
     m.c.exec(
         "UPDATE @.items SET milestone_id=$1 WHERE id=$2",
-        &[&milestone.map(|id| id.to_string()), &id_str],
+        &[&milestone.map(|id| id.to_string()), &tid.to_string()],
     )?;
     changed(m, &before, &mut detail, true)?;
     #[rustfmt::skip]
@@ -239,95 +239,4 @@ pub(in crate::store) fn set_task_milestone(
     };
     emit(m, detail.card.board_id, tid, body)?;
     Ok(detail.card)
-}
-
-fn lookup_milestones(
-    c: &mut Conn<'_, '_>,
-    ids: &[String],
-) -> Result<HashMap<String, MilestoneRef>> {
-    let sql = "SELECT i.id,m.id,m.name FROM @.items i \
-        JOIN @.project_milestones m ON m.id=i.milestone_id WHERE i.id=ANY($1)";
-    let mut by_item = HashMap::new();
-    for r in &c.rows(sql, &[&ids])? {
-        let id = col::<&str>(r, 1)?.parse().map_err(invalid)?;
-        let name = MilestoneName::parse(col::<&str>(r, 2)?).map_err(invalid)?;
-        by_item.insert(col::<String>(r, 0)?, MilestoneRef { id, name });
-    }
-    Ok(by_item)
-}
-
-pub(super) fn project_milestones<'a>(
-    c: &mut Conn<'_, '_>,
-    cards: impl IntoIterator<Item = &'a mut ItemCard>,
-) -> Result<()> {
-    let mut targets = Vec::new();
-    for card in cards {
-        card.milestone = None;
-        if card.kind == ItemKind::Task && card.project_id.is_some() {
-            targets.push(card);
-        }
-    }
-    if targets.is_empty() {
-        return Ok(());
-    }
-    let ids: Vec<String> = targets.iter().map(|c| c.id.to_string()).collect();
-    let by_item = lookup_milestones(c, &ids)?;
-    for card in &mut targets {
-        card.milestone = by_item.get(&card.id.to_string()).cloned().map(Box::new);
-    }
-    Ok(())
-}
-
-pub(in crate::store) fn hydrate_written_milestones(
-    c: &mut Conn<'_, '_>,
-    value: &mut serde_json::Value,
-) -> Result<()> {
-    let serde_json::Value::Object(root) = value else {
-        return Ok(());
-    };
-    let mut ids = Vec::new();
-    let mut collect = |map: &mut serde_json::Map<String, serde_json::Value>| {
-        if !map.contains_key("status_id") {
-            return;
-        }
-        map.remove("milestone");
-        if map.get("kind").and_then(serde_json::Value::as_str) == Some("task")
-            && map
-                .get("project_id")
-                .and_then(serde_json::Value::as_str)
-                .is_some()
-            && let Some(id) = map.get("id").and_then(serde_json::Value::as_str)
-        {
-            ids.push(id.to_owned());
-        }
-    };
-    collect(root);
-    for key in ["item", "canonical"] {
-        if let Some(serde_json::Value::Object(inner)) = root.get_mut(key) {
-            collect(inner);
-        }
-    }
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let by_item = lookup_milestones(c, &ids)?;
-    let apply = |map: &mut serde_json::Map<String, serde_json::Value>| -> Result<()> {
-        if map.contains_key("status_id")
-            && let Some(id) = map.get("id").and_then(serde_json::Value::as_str)
-            && let Some(ms) = by_item.get(id)
-        {
-            map.insert(
-                "milestone".into(),
-                serde_json::to_value(ms).map_err(json_error)?,
-            );
-        }
-        Ok(())
-    };
-    apply(root)?;
-    for key in ["item", "canonical"] {
-        if let Some(serde_json::Value::Object(inner)) = root.get_mut(key) {
-            apply(inner)?;
-        }
-    }
-    Ok(())
 }

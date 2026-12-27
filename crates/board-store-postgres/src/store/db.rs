@@ -377,12 +377,28 @@ impl<'a, 'c> Conn<'a, 'c> {
         id: impl ToString + Copy,
         what: &'static str,
     ) -> Result<T> {
-        let row = self.opt(
-            &format!("SELECT data FROM @.{table} WHERE id=$1"),
-            &[&id.to_string()],
-        )?;
+        let sql = if table == "items" {
+            format!(
+                "SELECT {} FROM @.items i WHERE i.id=$1",
+                item_json("i", "data")
+            )
+        } else {
+            format!("SELECT data FROM @.{table} WHERE id=$1")
+        };
+        let row = self.opt(&sql, &[&id.to_string()])?;
         decode(col(&row.ok_or(StoreError::NotFound { what })?, 0)?)
     }
+}
+
+/// SQL expression for an `items` JSON column (`card` or `data`) with
+/// `{"id","name"}` added as top-level `milestone` when `milestone_id` is set.
+pub(crate) fn item_json(alias: &str, column: &str) -> String {
+    format!(
+        "CASE WHEN {alias}.milestone_id IS NULL THEN {alias}.{column} \
+         ELSE ({alias}.{column}::jsonb || COALESCE(\
+         (SELECT jsonb_build_object('milestone',jsonb_build_object('id',pm.id,'name',pm.name)) \
+         FROM @.project_milestones pm WHERE pm.id={alias}.milestone_id),'{{}}'::jsonb))::text END"
+    )
 }
 
 pub(crate) fn head(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<Cursor> {
@@ -625,7 +641,6 @@ pub(super) fn write_once<T: Serialize>(
         });
         let mut value = serde_json::to_value(value?).map_err(json_error)?;
         board_core::strip_agent_presence(&mut value);
-        super::ops::items::hydrate_written_milestones(&mut m.c, &mut value)?;
         let ts = ctx.now.0;
         let lp = last_pruned.load(Ordering::Relaxed);
         if ts < lp || ts.saturating_sub(lp) >= 3_600_000 {

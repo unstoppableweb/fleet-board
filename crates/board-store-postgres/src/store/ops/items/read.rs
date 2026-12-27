@@ -8,7 +8,7 @@ use board_store::{BoardColumn, BoardView, Snapshot, StoreError};
 use super::{Query, cards, deps, load, relations, subscribers};
 use crate::store::{
     Conn, Result,
-    db::{col, enum_text, head, integer, invalid, json_error, unsigned},
+    db::{col, enum_text, head, integer, invalid, item_json, json_error, unsigned},
     ops::{labels, page, statuses, token},
 };
 
@@ -259,7 +259,6 @@ pub(in crate::store) fn item_snapshot(
     detail.subscribers = subscribers(c, id)?;
     relations::relations(c, &mut detail, member)?;
     deps::read(c, &mut detail, member)?;
-    super::milestones::project_milestones(c, [&mut detail.card])?;
     Ok(Snapshot {
         value: detail,
         cursor: head(c, store)?,
@@ -382,10 +381,11 @@ pub(in crate::store) fn list_items(
         if q.status.is_some_and(|id| status.id != id) {
             continue;
         }
-        let mut query = Query::new(
-            "SELECT items.card,s.category FROM @.items items JOIN @.statuses s \
+        let mut query = Query::new(&format!(
+            "SELECT {},s.category FROM @.items items JOIN @.statuses s \
              ON s.id=items.status_id WHERE items.board_id=$1 AND items.status_id=$2",
-        );
+            item_json("items", "card")
+        ));
         query.params.push(Box::new(q.board.to_string()));
         query.params.push(Box::new(status.id.to_string()));
         filters(c, (q, member), &mut query)?;
@@ -397,17 +397,14 @@ pub(in crate::store) fn list_items(
         }
         let left = i64::try_from(wanted - found.len()).map_err(invalid)?;
         query.bind(" ORDER BY items.rank,items.id LIMIT ?", left);
-        let rows = query.rows(c)?;
-        found.extend(cards(&rows)?);
+        found.extend(cards(&query.rows(c)?)?);
         if found.len() >= wanted {
             break;
         }
     }
-    let mut out = page(found, request, head(c, store)?, |card: &ItemCard| {
+    page(found, request, head(c, store)?, |card: &ItemCard| {
         (card.status_id, card.rank.to_string(), card.id.to_string())
-    })?;
-    super::milestones::project_milestones(c, &mut out.items)?;
-    Ok(out)
+    })
 }
 
 /// An item list in owner activity order (the owned items active longest
@@ -424,10 +421,11 @@ fn ordered(
     // The order of the `items_board_kind_activity` index.
     const ACTIVITY_ORDER: &str = "(items.owner_active_at IS NULL) NULLS FIRST,\
         COALESCE(items.owner_active_at,9223372036854775807) NULLS FIRST,items.id";
-    let mut query = Query::new(
-        "SELECT items.card,s.category FROM @.items items JOIN @.statuses s ON s.id=items.status_id \
+    let mut query = Query::new(&format!(
+        "SELECT {},s.category FROM @.items items JOIN @.statuses s ON s.id=items.status_id \
          WHERE items.board_id=$1 AND items.kind=$2",
-    );
+        item_json("items", "card")
+    ));
     query.params.push(Box::new(q.board.to_string()));
     query.params.push(Box::new(enum_text(&q.kind)?));
     if let Some(status) = q.status {
@@ -459,21 +457,18 @@ fn ordered(
     };
     query.push(&format!(" ORDER BY {order}"));
     query.bind(" LIMIT ?", i64::from(request.limit) + 1);
-    let rows = query.rows(c)?;
-    let found = cards(&rows)?;
+    let found = cards(&query.rows(c)?)?;
     let cursor = head(c, store)?;
-    let mut out = if activity {
+    if activity {
         page(found, request, cursor, |card: &ItemCard| {
             let at = card.owner_active_at.map_or(i64::MAX, |at| at.0);
             (card.owner_active_at.is_none(), at, card.id.to_string())
-        })?
+        })
     } else {
         page(found, request, cursor, |card: &ItemCard| {
             (card.status_id, card.rank.to_string(), card.id.to_string())
-        })?
-    };
-    super::milestones::project_milestones(c, &mut out.items)?;
-    Ok(out)
+        })
+    }
 }
 
 /// The first page of each status column, with totals and the labels.
@@ -505,13 +500,14 @@ pub(in crate::store) fn board_view(
         limit: per_status,
         after: None,
     };
+    let card_sql = format!(
+        "SELECT {},s.category FROM @.items i JOIN @.statuses s ON s.id=i.status_id \
+         WHERE i.status_id=$1 ORDER BY i.rank,i.id LIMIT $2",
+        item_json("i", "card")
+    );
     for status in statuses(c, board, kind)? {
         let id = status.id.to_string();
-        let rows = c.rows(
-            "SELECT i.card,s.category FROM @.items i JOIN @.statuses s ON s.id=i.status_id \
-             WHERE i.status_id=$1 ORDER BY i.rank,i.id LIMIT $2",
-            &[&id, &i64::from(per_status + 1)],
-        )?;
+        let rows = c.rows(&card_sql, &[&id, &i64::from(per_status + 1)])?;
         let total: i64 = col(
             &c.row("SELECT count(*) FROM @.items WHERE status_id=$1", &[&id])?,
             0,
@@ -529,7 +525,6 @@ pub(in crate::store) fn board_view(
             next: first.next,
         });
     }
-    super::milestones::project_milestones(c, columns.iter_mut().flat_map(|col| &mut col.items))?;
     Ok(BoardView {
         board: record,
         columns,

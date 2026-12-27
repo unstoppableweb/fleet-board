@@ -776,7 +776,6 @@ pub(in crate::store) fn query_groups(
                 condition.as_ref().map(std::slice::from_ref),
             )?);
         }
-        hydrate_groups(c, &mut groups)?;
         return Ok(GroupedPage {
             groups,
             truncated,
@@ -930,23 +929,11 @@ pub(in crate::store) fn query_groups(
         }
     }
 
-    hydrate_groups(c, &mut groups)?;
     Ok(GroupedPage {
         groups,
         truncated,
         cursor: head(c, store)?,
     })
-}
-
-fn hydrate_groups(c: &mut Conn<'_, '_>, groups: &mut [ItemGroup]) -> Result<()> {
-    super::milestones::project_milestones(
-        c,
-        groups.iter_mut().flat_map(|g| {
-            g.items
-                .iter_mut()
-                .chain(g.sub_groups.iter_mut().flat_map(|s| &mut s.items))
-        }),
-    )
 }
 
 /// Counts items per value of `property` under the other filters,
