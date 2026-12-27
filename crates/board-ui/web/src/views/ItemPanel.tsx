@@ -43,7 +43,7 @@ import { LazyRichInput } from "./richInputLazy";
 import type { Identity } from "../session";
 import { lazyPanel } from "./lazy";
 import { estimateLabel, estimatesOn, scalePoints } from "../estimate";
-import { dismissPending, onItemAction, restoreItemFocus, type ItemAction, type ItemActionCommand, type ItemActionRequest } from "./itemActions";
+import { dismissPending, onItemAction, passRemovalEscape, restoreItemFocus, type ItemAction, type ItemActionCommand, type ItemActionRequest } from "./itemActions";
 import { SectionHeading, SectionRemove } from "./addForm";
 import { capped } from "./capped";
 import { panelItemRefs } from "../relations";
@@ -1440,7 +1440,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               {b.children}
             </button>
           );
-          return b.kind === "subscriber" ? <Tooltip label={b.label} dismissFromPage={(event, anchor) => b.unset || event.target !== anchor}>{button}</Tooltip> : button;
+          return b.kind === "subscriber" ? <Tooltip label={b.label} passEscape={passRemovalEscape}>{button}</Tooltip> : button;
         })()}
       </Show>
       <Show when={b.kind === "status" || b.kind === "owner" || b.kind === "priority" || b.kind === "estimate"}>

@@ -8,6 +8,7 @@ import { createRenderEffect, createSignal, Show, type Accessor, type JSX } from 
 import { IconButton } from "../ui/Button";
 import { CloseIcon, PlusIcon } from "../ui/icons";
 import { isComposing } from "../ui/layers";
+import { passRemovalEscape } from "./itemActions";
 
 export interface AddForm {
   open: Accessor<boolean>;
@@ -76,7 +77,7 @@ export function SectionAdd(p: {
 }): JSX.Element {
   return <IconButton size="sm" label={p.adder.open() ? "Close form" : p.label} icon={p.adder.open() ? CloseIcon : PlusIcon}
     ref={(el) => { p.adder.button(el); p.button?.(el); }} testid={p.testid} aria-expanded={p.adder.open()}
-    dismissFromPage={(event, anchor) => p.adder.open() || event.target !== anchor}
+    passEscape={passRemovalEscape}
     onClick={() => (p.click ?? p.adder.toggle)()} />;
 }
 
