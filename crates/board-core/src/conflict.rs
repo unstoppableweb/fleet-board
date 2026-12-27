@@ -186,8 +186,8 @@ pub enum ConflictReason {
     /// An optimistic milestone order check did not match the current order.
     #[error("milestone order changed since it was read")]
     MilestoneOrderChanged,
-    /// The task is no longer in the expected project.
-    #[error("the task is no longer in the requested project")]
+    /// The task is not in the expected project.
+    #[error("the task is not in the requested project")]
     TaskProjectChanged,
     /// The board slug is already in use.
     #[error("the board slug is taken")]

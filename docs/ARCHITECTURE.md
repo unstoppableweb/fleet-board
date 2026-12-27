@@ -2086,6 +2086,8 @@ PostgreSQL both serve all six methods.
 - `list_project_milestones {project: ItemRef}` returns
   `{milestones: MilestoneRow[], unassigned: MilestoneCounts, cursor}` in
   `(position, id)` order with exact `{scope, started, completed}` task counts.
+  Each read shares the `query_items` permit pool and page budget, including
+  the `query_busy` and `query_budget` errors.
 - `create_project_milestone {project: ItemRef, name}` and
   `rename_project_milestone {project: ItemRef, milestone: MilestoneId, name}`
   check `name` with `visit_stored_text` (1 to 80 trimmed chars, unique per
@@ -2104,12 +2106,12 @@ PostgreSQL both serve all six methods.
   uses hosted `Target::Relation(task, project)`, refuses with
   `conflict/task_project_changed` when the task is not in `project`, and
   returns `ItemWritten`.
-- **Milestone names at delete and at move.** Deleting one milestone alone keeps
-  its name in older events (like labels). Deleting a project or board redacts
-  all of that project's milestone names (including milestones deleted earlier)
-  to `"(deleted milestone)"` in stored events and stored keyed results. Leaving
-  a project (`update_item`, project delete with `detach`, or `move_item_board`)
-  clears `milestone_id` atomically; `ItemChange::MilestoneId` carries only IDs
+- **Milestone names at delete and at move.** Deleting a milestone retains its
+  name in stored events, like labels. Deleting a project or board redacts every
+  milestone name associated with that project, whether or not its milestone row
+  exists, from stored events and stored keyed results. Leaving a project
+  (`update_item`, project delete with `detach`, or `move_item_board`) clears
+  `milestone_id` atomically; `ItemChange::MilestoneId` carries only IDs
   (`from`, `to`), so a cross-board move event never discloses a source
   milestone name on the destination board.
 

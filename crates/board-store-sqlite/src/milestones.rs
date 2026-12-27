@@ -79,6 +79,7 @@ pub(crate) fn list(
     store: StoreId,
     p: ProjectId,
     member: Option<AgentId>,
+    deadline: &crate::budget::Deadline,
 ) -> Result<Snapshot<MilestoneCatalog>> {
     let board = project_board(conn, p, member.is_some())?;
     if let Some(a) = member {
@@ -86,6 +87,7 @@ pub(crate) fn list(
             .map_err(|e| queries::hosted_target_error(e, "item"))?;
     }
     let defs = load_all(conn, p)?;
+    deadline.check(crate::budget::Step::Keyed, conn)?;
     let q = "SELECT i.milestone_id,COUNT(*),\
         COALESCE(SUM(CASE WHEN s.category IN ('active','review') THEN 1 ELSE 0 END),0),\
         COALESCE(SUM(CASE WHEN s.category='done' THEN 1 ELSE 0 END),0) FROM items i \

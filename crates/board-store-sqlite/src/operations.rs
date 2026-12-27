@@ -3692,7 +3692,8 @@ impl Store for SqliteStore {
         p: ProjectId,
         m: Option<AgentId>,
     ) -> Result<Snapshot<MilestoneCatalog>> {
-        self.read(move |c, s| milestones::list(c, s, p, m)).await
+        self.read_budgeted(move |c, s, d| milestones::list(c, s, p, m, d))
+            .await
     }
     async fn create_project_milestone(
         &self,

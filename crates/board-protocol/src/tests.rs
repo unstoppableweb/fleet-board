@@ -5483,7 +5483,7 @@ fn board_appearance_patch_preserves_null_and_normalizes_color() {
 #[test]
 fn milestone_wire_forward_compatibility_and_stored_text() {
     #[derive(serde::Deserialize)]
-    struct OlderCard {
+    struct CardWithoutMilestone {
         id: ItemId,
         project_id: Option<ProjectId>,
     }
@@ -5499,9 +5499,10 @@ fn milestone_wire_forward_compatibility_and_stored_text() {
         wire["milestone"],
         json!({"id": milestone_id(), "name": "MVP"})
     );
-    let older: OlderCard = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(older.id, with_milestone.id);
-    assert_eq!(older.project_id, Some(project_id()));
+    let card_without_milestone: CardWithoutMilestone =
+        serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(card_without_milestone.id, with_milestone.id);
+    assert_eq!(card_without_milestone.project_id, Some(project_id()));
     let mut without_milestone = wire;
     without_milestone
         .as_object_mut()
@@ -5619,5 +5620,41 @@ fn milestone_wire_forward_compatibility_and_stored_text() {
     assert_eq!(
         serde_json::to_value(&delete_detach).unwrap()["params"]["detach"],
         true
+    );
+
+    let max = board_core::limits::MAX_PROJECT_MILESTONES;
+    let exact: Vec<MilestoneId> = (0..max).map(|_| milestone_id()).collect();
+    let over: Vec<MilestoneId> = (0..=max).map(|_| milestone_id()).collect();
+    let ok_order: Request = serde_json::from_value(json!({
+        "method": "reorder_project_milestones",
+        "params": {"project": "web#42", "order": exact, "if_order": exact}
+    }))
+    .unwrap();
+    assert_eq!(ok_order.body.name(), "reorder_project_milestones");
+    let null_if_order: Request = serde_json::from_value(json!({
+        "method": "reorder_project_milestones",
+        "params": {"project": "web#42", "order": [milestone_id()], "if_order": null}
+    }))
+    .unwrap();
+    assert!(matches!(
+        null_if_order.body,
+        RequestBody::ReorderProjectMilestones(ReorderProjectMilestonesParams {
+            if_order: None,
+            ..
+        })
+    ));
+    assert!(
+        serde_json::from_value::<Request>(json!({
+            "method": "reorder_project_milestones",
+            "params": {"project": "web#42", "order": over}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<Request>(json!({
+            "method": "reorder_project_milestones",
+            "params": {"project": "web#42", "order": [milestone_id()], "if_order": over}
+        }))
+        .is_err()
     );
 }

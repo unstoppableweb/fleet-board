@@ -57,7 +57,7 @@ async fn register(board: &Board, name: &str) -> TestResult<(ActorRef, String)> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn milestone_rpc_round_trip_and_hosted_scope() -> TestResult {
+async fn milestone_catalog_operations_and_hosted_scope() -> TestResult {
     let (_dir, _store, board) = open_board().await?;
     let (owner, _) = register(&board, "ms-owner").await?;
     let (outsider, _) = register(&board, "ms-outsider").await?;
@@ -671,6 +671,64 @@ async fn milestone_manifest_and_dispatch_when_store_lacks_support() -> TestResul
             .await
             .expect_err("unsupported store must fail");
         assert_eq!(err.code, ErrorCode::Unsupported, "{call}: {}", err.message);
+        assert_eq!(
+            err.details,
+            Some(json!({"reason": "store_unsupported"})),
+            "{call}: {:?}",
+            err.details
+        );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_project_milestones_uses_query_budget_and_permits() -> TestResult {
+    use board_store_sqlite::test_support::{
+        QueryDeadline, Step, hold_query_permits, set_query_budget, set_query_deadline,
+    };
+    let (_dir, concrete, board) = open_board().await?;
+    let (owner, _) = register(&board, "ms-budget-owner").await?;
+    board
+        .dispatch(
+            req(json!({"method": "create_board", "params": {"slug": "bgt"}}))?,
+            &owner,
+        )
+        .await?;
+    let project_id = board
+        .dispatch(
+            req(json!({
+                "method": "create_item",
+                "params": {"board": "bgt", "kind": "project", "title": "Project B"}
+            }))?,
+            &owner,
+        )
+        .await?["item"]["id"]
+        .as_str()
+        .ok_or("project id")?
+        .to_owned();
+    let board = board.with_hosted_read_scope(true);
+    let call = req(json!({
+        "method": "list_project_milestones",
+        "params": {"project": project_id}
+    }))?;
+    board.dispatch(call.clone(), &owner).await?;
+
+    set_query_deadline(&concrete, QueryDeadline::AtCheck(Step::Keyed, 1));
+    let spent = board
+        .dispatch(call.clone(), &owner)
+        .await
+        .expect_err("budget stop");
+    set_query_deadline(&concrete, QueryDeadline::RealTime);
+    assert_eq!(spent.code, ErrorCode::Unavailable);
+    assert!(spent.retryable);
+    assert_eq!(spent.details, Some(json!({"reason": "query_budget"})));
+
+    set_query_budget(&concrete, std::time::Duration::from_millis(50));
+    let held = hold_query_permits(&concrete).await?;
+    let busy = board.dispatch(call, &owner).await.expect_err("permit stop");
+    drop(held);
+    assert_eq!(busy.code, ErrorCode::Unavailable);
+    assert!(busy.retryable);
+    assert_eq!(busy.details, Some(json!({"reason": "query_busy"})));
     Ok(())
 }

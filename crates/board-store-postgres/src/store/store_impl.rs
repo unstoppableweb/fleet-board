@@ -1383,7 +1383,7 @@ impl Store for PgStore {
         })
         .await
     }
-    #[rustfmt::skip]    async fn list_project_milestones(&self, p: ProjectId, m: Option<AgentId>) -> Result<Snapshot<MilestoneCatalog>> { self.read(move |c, store| items::list_project_milestones(c, store, p, m)).await }
+    #[rustfmt::skip]    async fn list_project_milestones(&self, p: ProjectId, m: Option<AgentId>) -> Result<Snapshot<MilestoneCatalog>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::list_project_milestones(c, store, p, m)).await }
     #[rustfmt::skip]    async fn create_project_milestone(&self, ctx: &WriteCtx, p: ProjectId, n: MilestoneName) -> Result<Written<ProjectMilestone>> { self.write(ctx, (p, n), items::create_project_milestone).await }
     #[rustfmt::skip]    async fn rename_project_milestone(&self, ctx: &WriteCtx, p: ProjectId, id: MilestoneId, n: MilestoneName) -> Result<Written<ProjectMilestone>> { self.write(ctx, (p, id, n), items::rename_project_milestone).await }
     #[rustfmt::skip]    async fn reorder_project_milestones(&self, ctx: &WriteCtx, p: ProjectId, o: Vec<MilestoneId>, if_o: Option<Vec<MilestoneId>>) -> Result<Written<Vec<ProjectMilestone>>> { self.write(ctx, (p, o, if_o), items::reorder_project_milestones).await }

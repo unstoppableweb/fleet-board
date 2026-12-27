@@ -780,13 +780,54 @@ pub struct RenameProjectMilestoneParams {
     pub name: MilestoneName,
 }
 
+fn de_milestone_order<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<MilestoneId>, D::Error> {
+    struct Seq;
+    impl<'de> serde::de::Visitor<'de> for Seq {
+        type Value = Vec<MilestoneId>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let max = board_core::limits::MAX_PROJECT_MILESTONES;
+            write!(f, "at most {max} milestone ids")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let max = board_core::limits::MAX_PROJECT_MILESTONES;
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(max));
+            while let Some(id) = seq.next_element()? {
+                if out.len() == max {
+                    return Err(serde::de::Error::invalid_length(max + 1, &self));
+                }
+                out.push(id);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Seq)
+}
+
+fn de_opt_milestone_order<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<MilestoneId>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Bounded(#[serde(deserialize_with = "de_milestone_order")] Vec<MilestoneId>);
+    Ok(Option::<Bounded>::deserialize(d)?.map(|v| v.0))
+}
+
 /// Parameters for `reorder_project_milestones`.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReorderProjectMilestonesParams {
     pub project: ItemRef,
+    #[serde(deserialize_with = "de_milestone_order")]
     pub order: Vec<MilestoneId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_opt_milestone_order",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub if_order: Option<Vec<MilestoneId>>,
 }
 

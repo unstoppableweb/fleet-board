@@ -371,7 +371,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "details": {
         "reason": "task_project_changed"
       },
-      "message": "the task is no longer in the requested project",
+      "message": "the task is not in the requested project",
       "retryable": false
     },
     "too_many_attachments": {

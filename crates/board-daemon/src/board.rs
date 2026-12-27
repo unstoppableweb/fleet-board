@@ -1231,13 +1231,13 @@ impl Board {
         if !self.store.supports_milestones() {
             manifest
                 .features
-                .retain(|name| name != feature::PROJECT_MILESTONES);
+                .retain(|n| n != feature::PROJECT_MILESTONES);
             manifest
                 .methods
-                .retain(|name| !MILESTONE_METHODS.contains(&name.as_str()));
+                .retain(|n| !MILESTONE_METHODS.contains(&n.as_str()));
             manifest
                 .conflict_reasons
-                .retain(|reason| !MILESTONE_CONFLICTS.contains(&reason.as_str()));
+                .retain(|r| !MILESTONE_CONFLICTS.contains(&r.as_str()));
         }
         manifest
             .methods
@@ -1251,7 +1251,7 @@ impl Board {
         if !manifest.has_feature(feature::PROJECT_MILESTONES) {
             manifest
                 .events
-                .retain(|kind| !MILESTONE_EVENTS.contains(&kind.as_str()));
+                .retain(|k| !MILESTONE_EVENTS.contains(&k.as_str()));
         }
         if !manifest.has_feature(feature::ATTACHMENTS) {
             manifest
@@ -2826,9 +2826,7 @@ impl Board {
         self.store
             .supports_milestones()
             .then_some(())
-            .ok_or_else(|| {
-                ApiError::unsupported("project milestones are not supported by this store")
-            })
+            .ok_or_else(|| ApiError::store_unsupported("project milestones"))
     }
 
     async fn dispatch_body(
