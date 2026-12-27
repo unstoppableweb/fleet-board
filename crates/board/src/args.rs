@@ -59,7 +59,17 @@ pub(crate) struct Cli {
 
 impl Cli {
     pub(crate) fn parse_with_board_source() -> Result<(Self, bool), clap::Error> {
-        let matches = Self::command().try_get_matches()?;
+        let matches = Self::command()
+            .mut_subcommand("project", |project| {
+                project
+                    .mut_subcommand("create", show_appearance)
+                    .mut_subcommand("update", |update| {
+                        show_appearance(update)
+                            .mut_arg("clear_icon", |arg| arg.hide(false))
+                            .mut_arg("clear_color", |arg| arg.hide(false))
+                    })
+            })
+            .try_get_matches()?;
         let explicit = matches.value_source("board") == Some(ValueSource::CommandLine);
         if matches.subcommand_name() != Some("activity") || !explicit {
             return Self::from_arg_matches(&matches).map(|cli| (cli, explicit));
@@ -923,11 +933,29 @@ pub(crate) enum Dep {
     List { task: String },
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct AppearanceArgs {
+    /// Lucide icon name for a project.
+    #[arg(long, hide = true)]
+    pub icon: Option<String>,
+    /// Color for a project (#rgb or #rrggbb).
+    #[arg(long, hide = true, value_parser = Color::parse)]
+    pub color: Option<Color>,
+}
+
+fn show_appearance(command: clap::Command) -> clap::Command {
+    command
+        .mut_arg("icon", |arg| arg.hide(false))
+        .mut_arg("color", |arg| arg.hide(false))
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Item {
     /// Create an item; --key makes identical retries safe.
     Create {
         title: ItemTitle,
+        #[command(flatten)]
+        appearance: AppearanceArgs,
         #[arg(long)]
         key: Option<ItemKey>,
         #[arg(long)]
@@ -1119,6 +1147,14 @@ pub(crate) enum Item {
     /// Change fields, labels, pull requests or task associations.
     Update {
         item: String,
+        #[command(flatten)]
+        appearance: AppearanceArgs,
+        /// Use the project's default icon.
+        #[arg(long, hide = true, conflicts_with = "icon")]
+        clear_icon: bool,
+        /// Use the project's default color.
+        #[arg(long, hide = true, conflicts_with = "color")]
+        clear_color: bool,
         #[arg(long)]
         title: Option<ItemTitle>,
         #[arg(long)]

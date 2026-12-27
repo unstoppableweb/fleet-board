@@ -2928,6 +2928,29 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
     "seq": 15
   },
   "presence_sse": "event: presence\ndata: {\"agent\":{\"id\":\"agt_00000000000000000000000000\",\"name\":\"protocol-agent\"},\"presence\":{\"state\":\"active\",\"last_seen_at\":1800000000000},\"presence_rev\":{\"incarnation\":\"daemon-test\",\"counter\":9}}\n\n",
+  "project_appearance_requests": [
+    {
+      "meta": {},
+      "method": "create_item",
+      "params": {
+        "board": "web",
+        "color": "#aabbcc",
+        "icon": "folder",
+        "kind": "project",
+        "title": "Appearance"
+      }
+    },
+    {
+      "meta": {},
+      "method": "update_item",
+      "params": {
+        "color": "#112233",
+        "icon": null,
+        "if_version": 2,
+        "item": "web#3"
+      }
+    }
+  ],
   "requests": {
     "ack_inbox_hook": {
       "meta": {
@@ -8115,6 +8138,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "item": {
               "board_id": "brd_00000000000000000000000000",
               "board_slug": "web",
+              "color": "#aabbcc",
+              "icon": "folder",
               "id": "prj_00000000000000000000000000",
               "kind": "project",
               "number": 3,
@@ -9007,6 +9032,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "board.instructions_edit",
         "board.appearance",
         "board.appearance_guard",
+        "project.appearance",
         "board.unified_column",
         "item.title_search",
         "wait.questions",

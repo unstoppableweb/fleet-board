@@ -914,6 +914,9 @@ pub enum OwnerFilter {
 /// The list and event projection of an item; it omits description and links.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemCard {
+    /// Display values for a project.
+    #[serde(flatten)]
+    pub appearance: crate::appearance::ProjectAppearance,
     /// Stable task or project id.
     pub id: ItemId,
     /// The board containing the item.
@@ -1117,6 +1120,9 @@ pub struct RelatedItem {
 /// the item's kind and its board's current slug.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefItem {
+    /// Display values for a project.
+    #[serde(flatten)]
+    pub appearance: crate::appearance::ProjectAppearance,
     /// Item id.
     pub id: ItemId,
     /// Board that holds the item now.

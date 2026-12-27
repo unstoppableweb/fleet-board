@@ -2583,7 +2583,7 @@ impl Backend for HttpBackend {
         // The watch from before the wait opened guards a matched message. A
         // timeout, a cancel or an error holds no board data: the wait drops
         // the watches of its reads and keeps no watch.
-        let (visibility, matched, item_watch) = self.while_valid(matching).await?;
+        let (visibility, matched, item_watch) = Box::pin(self.while_valid(matching)).await?;
         let Some(watch) = visibility else {
             return Ok(matched);
         };

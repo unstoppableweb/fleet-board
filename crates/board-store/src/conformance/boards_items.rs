@@ -4898,6 +4898,8 @@ pub async fn hosted_keyed_create_retry_contract(store: Arc<dyn Store>) -> CaseRe
             let reference = ItemRef::Key(BoardRef::Id(board), key.clone());
             let existing = store.resolve_item(&reference).await.ok();
             let mut new = item_input(board, None, "Keyed", Position::Bottom, None, None)?;
+            new.kind = ItemKind::Project;
+            new.appearance.icon = Some("folder".into());
             new.key = Some(key);
             if let Some(item) = existing {
                 new.position = Position::Before(item);
@@ -4911,6 +4913,10 @@ pub async fn hosted_keyed_create_retry_contract(store: Arc<dyn Store>) -> CaseRe
     let retried = create(first.clone()).await?;
     assert!(!retried.value.created && retried.replayed && retried.events.is_empty());
     assert_eq!(retried.value.item.id, item);
+    assert_eq!(
+        retried.value.item.appearance.icon.as_deref(),
+        Some("folder")
+    );
     let other = create(Fingerprint::from_bytes([42; 32])).await;
     assert!(
         matches!(other, Err(StoreError::Conflict(ConflictReason::KeyExists { item: found })) if found == item),
@@ -4925,6 +4931,8 @@ pub async fn hosted_keyed_create_retry_contract(store: Arc<dyn Store>) -> CaseRe
         let lookup = AgentLookup::Id(member_id);
         store.remove_member(&admin, board, lookup, false).await?;
         let mut new = item_input(board, None, "Keyed", Position::Before(item), None, None)?;
+        new.kind = ItemKind::Project;
+        new.appearance.icon = Some("folder".into());
         new.key = Some(key.clone());
         store.create_item(&member, new, Some(first.clone())).await
     })

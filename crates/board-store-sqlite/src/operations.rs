@@ -6693,6 +6693,7 @@ impl Store for SqliteStore {
             if let Some(v) = patch.due {
                 t.card.due = v;
             }
+            patch.appearance.apply(&mut t.card).map_err(db::invalid)?;
             for (key, value) in patch.set_fields {
                 t.card.fields.insert(key, value);
             }
@@ -6833,7 +6834,12 @@ impl Store for SqliteStore {
                     set_dependency_counts(&mut t.card, dep_count, open_deps);
                 }
             }
-            let mut fields = vec![];
+            let appearance = t.card.appearance.changes(&old.card.appearance);
+            let mut fields: Vec<_> = appearance
+                .iter()
+                .flatten()
+                .map(|(name, _)| (*name).to_owned())
+                .collect();
             if t.card.title != old.card.title {
                 fields.push("title".into());
             }
@@ -6965,6 +6971,7 @@ impl Store for SqliteStore {
                 };
                 // `item_changes` already records the subscriber changes.
                 let mut changes = item_changes(m.conn, &old, &t, description_revision)?;
+                changes.extend(appearance.into_iter().flatten().map(|(_, change)| change));
                 if let Some(from) = cleared_milestone {
                     changes.push(ItemChange::MilestoneId {
                         from: Some(from),
@@ -10416,6 +10423,7 @@ fn create_item(
         db::check_estimate(m.conn, new.board, estimate)?;
     }
     let mut card = ItemCard {
+        appearance: new.appearance,
         estimate: new.estimate,
         due: new.due,
         id,
@@ -10559,7 +10567,13 @@ fn create_item(
     card = detail.card.clone();
     db::save_item(m.conn, &detail, key_fingerprint)?;
 
-    let mut created_fields = Vec::new();
+    let (mut created_fields, mut changes): (Vec<String>, Vec<_>) = card
+        .appearance
+        .changes(&board_core::appearance::ProjectAppearance::default())
+        .into_iter()
+        .flatten()
+        .map(|(name, change)| (name.to_owned(), change))
+        .unzip();
     if !card.fields.is_empty() {
         created_fields.push("fields".into());
     }
@@ -10572,7 +10586,6 @@ fn create_item(
     if !mention_changes.is_empty() {
         created_fields.push("mentions".into());
     }
-    let mut changes = Vec::new();
     if !dependency_snapshots.is_empty() {
         changes.push(ItemChange::Dependencies {
             added: dependency_snapshots,

@@ -6,9 +6,10 @@ use super::{
 };
 use crate::BoardWithStatuses;
 use board_core::{
-    AgentLookup, BoardPatch, BoardSlug, Fingerprint, ItemCard, ItemKind, RefItem, ResolvedRef,
-    StatusCategory, StatusId,
-    input::{Position, Precondition},
+    AgentLookup, BoardPatch, BoardSlug, Color, ConflictReason, EventBody, Fingerprint, ItemCard,
+    ItemChange, ItemKind, ItemRef, PageRequest, RefItem, ResolvedRef, StatusCategory, StatusId,
+    appearance::ProjectAppearancePatch,
+    input::{ItemPatch, Position, Precondition},
     limits,
 };
 
@@ -37,6 +38,7 @@ fn expected(
     ResolvedRef {
         reference: reference.to_owned(),
         item: RefItem {
+            appearance: card.appearance.clone(),
             id: card.id,
             board_id: card.board_id,
             board_slug: slug.clone(),
@@ -103,11 +105,19 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
         None,
     )?;
     project_input.kind = ItemKind::Project;
-    let project = store
-        .create_item(&actor, project_input, None)
-        .await?
-        .value
-        .item;
+    project_input.appearance.icon = Some("folder".into());
+    project_input.appearance.color = Some(Color::parse("#ABC")?);
+    let project_write = store.create_item(&actor, project_input, None).await?;
+    assert!(
+        matches!(&project_write.events[..], [event] if matches!(&event.body,
+            EventBody::ItemCreated { fields, changes: Some(changes), .. }
+                if fields == &["icon", "color"]
+                    && matches!(&changes[..], [ItemChange::Icon { .. }, ItemChange::Color { .. }])
+        ))
+    );
+    let project = project_write.value.item;
+    assert_eq!(project.appearance.icon.as_deref(), Some("folder"));
+    assert_eq!(project.appearance.color, Some(Color::parse("#aabbcc")?));
     let deleted = if include_delete {
         Some(
             make_item(&store, home.board.id, None, "Deleted task", 5)
@@ -339,11 +349,26 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
         ]
     );
 
+    let history =
+        || store.item_history_for_member(project.id, None, PageRequest::first(), false, reader);
+    assert!(history().await?.items.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCreated { item, .. }
+            if item.id == project.id && item.title == project.title && item.appearance == project.appearance
+    )));
+
     // Removing `home` leaves `target` granted: `moved` resolves by `target`
     // number and id, and its former alias on ungranted `home` is omitted.
     store
         .remove_member(&actor, home.board.id, AgentLookup::Id(reader), false)
         .await?;
+    assert!(matches!(
+        store
+            .get_item_for_member(&ItemRef::Id(project.id), reader)
+            .await,
+        Err(StoreError::NotFound { .. })
+    ));
+    assert!(matches!(history().await, Err(StoreError::NotFound { .. })));
     let target_only = store.resolve_items(&scoped_refs, Some(reader)).await?;
     assert_eq!(
         target_only.value,
@@ -373,5 +398,43 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
     );
     let at_limit = vec![project_id; limits::MAX_RESOLVE_REFS];
     assert_eq!(store.resolve_items(&at_limit, None).await?.value.len(), 1);
+    let update = |icon: &str| {
+        store.update_item(
+            &actor,
+            project.id,
+            ItemPatch {
+                appearance: ProjectAppearancePatch {
+                    icon: Some(Some(icon.into())),
+                    color: Some(None),
+                },
+                ..Default::default()
+            },
+            Precondition {
+                if_version: Some(project.version),
+                ..Default::default()
+            },
+        )
+    };
+    let (a, b) = tokio::join!(update("gem"), update("rocket"));
+    let (winner, other) = if a.is_ok() { (a?, b) } else { (b?, a) };
+    assert!(matches!(
+        other,
+        Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. }))
+    ));
+    assert_eq!(winner.value.item.version, project.version + 1);
+    assert_eq!(winner.value.item.appearance.color, None);
+    assert!(
+        matches!(&winner.events[..], [event] if matches!(&event.body,
+            EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
+                if item.appearance == winner.value.item.appearance
+                    && fields == &["icon", "color"]
+                    && matches!(&changes[..], [ItemChange::Icon { .. }, ItemChange::Color { to: None, .. }])
+        ))
+    );
+    let resolved = store.resolve_items(&at_limit[..1], None).await?;
+    assert_eq!(
+        resolved.value[0].item.appearance,
+        winner.value.item.appearance
+    );
     Ok(())
 }

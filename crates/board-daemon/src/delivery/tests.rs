@@ -2154,6 +2154,7 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
         .create_item(
             &author_ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -4011,6 +4012,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         .create_item(
             &author,
             board_core::input::NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: Some(board_core::CreatorLevel::None),

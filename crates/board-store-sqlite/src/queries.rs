@@ -304,7 +304,8 @@ pub(crate) fn resolve_items(
 fn ref_item(conn: &Connection, id: ItemId, member: Option<AgentId>) -> Result<Option<RefItem>> {
     let row = conn
         .query_row(
-            "SELECT i.board_id,b.slug,i.number,i.kind,i.title,s.category \
+            "SELECT i.board_id,b.slug,i.number,i.kind,i.title,s.category,
+                    json_object('icon',json_extract(i.card,'$.icon'),'color',json_extract(i.card,'$.color')) \
              FROM items i \
              JOIN statuses s ON s.id=i.status_id \
              JOIN boards b ON b.id=i.board_id \
@@ -320,15 +321,17 @@ fn ref_item(conn: &Connection, id: ItemId, member: Option<AgentId>) -> Result<Op
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             },
         )
         .optional()
         .map_err(db::error)?;
-    let Some((board_id, slug, number, kind, title, category)) = row else {
+    let Some((board_id, slug, number, kind, title, category, appearance)) = row else {
         return Ok(None);
     };
     Ok(Some(RefItem {
+        appearance: db::decode(&appearance)?,
         id,
         board_id: board_id.parse().map_err(db::invalid)?,
         board_slug: slug.parse::<BoardSlug>().map_err(db::invalid)?,

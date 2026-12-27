@@ -316,6 +316,7 @@ async fn build(store: &Arc<dyn Store>, settings: Settings) -> BenchResult<Fixtur
                 (n % (OWNERS + 1) < OWNERS).then(|| agents[n % (OWNERS + 1)].0.id)
             };
             let input = NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: bench_due(n)?,
                 creator_level: Some(board_core::CreatorLevel::None),
@@ -805,6 +806,7 @@ async fn write_latency(
             now += 1;
             let board = &fixture.boards[n % fixture.boards.len()];
             let input = NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: Some(board_core::CreatorLevel::None),

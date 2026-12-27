@@ -794,7 +794,7 @@ impl Client {
             .await?;
             validate_handshake(&self.daemon, &welcome)?;
             let encoded = encode(&welcome.manifest)?;
-            if let Some(feature) = wait_features(method, &encoded)?
+            if let Some(feature) = request_features(method, &encoded)?
                 .iter()
                 .find(|feature| !welcome.manifest.has_feature(feature))
             {
@@ -887,7 +887,7 @@ impl Client {
         method: &'static str,
         body: Vec<u8>,
     ) -> Result<serde_json::Value, ClientError> {
-        if !wait_features(method, &body)?.is_empty() {
+        if !request_features(method, &body)?.is_empty() {
             return self.rpc_checked(method, |_| Ok(body)).await;
         }
         let body = Bytes::from(body);
@@ -2088,18 +2088,30 @@ fn encode_body(
         .map_err(|error| ClientError::Protocol(format!("could not encode RPC request: {error}")))
 }
 
-fn wait_features(method: &str, encoded: &[u8]) -> Result<&'static [&'static str], ClientError> {
-    use board_protocol::feature::{WAIT_GUARD, WAIT_IDENTITY, WAIT_MULTI};
+fn request_features(method: &str, encoded: &[u8]) -> Result<&'static [&'static str], ClientError> {
+    use board_protocol::feature::{PROJECT_APPEARANCE, WAIT_GUARD, WAIT_IDENTITY, WAIT_MULTI};
     if !matches!(
         method,
-        "set_waiting" | "clear_waiting" | "add_comment" | "get_wait" | "find_items"
+        "create_item"
+            | "update_item"
+            | "set_waiting"
+            | "clear_waiting"
+            | "add_comment"
+            | "get_wait"
+            | "find_items"
     ) {
         return Ok(&[]);
     }
     let body = serde_json::from_slice::<RequestBody>(encoded)
-        .map_err(|_| ClientError::Protocol("invalid wait request".to_owned()))?;
+        .map_err(|_| ClientError::Protocol("invalid RPC request".to_owned()))?;
     let reserved = || ClientError::Unsupported("unsupported wait selector or reason".into());
     Ok(match body {
+        RequestBody::CreateItem(params)
+            if params.appearance.icon.is_some() || params.appearance.color.is_some() =>
+        {
+            &[PROJECT_APPEARANCE]
+        }
+        RequestBody::UpdateItem(params) if !params.appearance.is_empty() => &[PROJECT_APPEARANCE],
         RequestBody::SetWaiting(params) if params.replace_wait.is_some() => return Err(reserved()),
         RequestBody::SetWaiting(_) => &[WAIT_GUARD],
         RequestBody::ClearWaiting(params)
@@ -2990,7 +3002,7 @@ mod tests {
                     || (method == "clear_waiting" && params.get("wait").is_none())
                 {
                     assert!(matches!(
-                        super::wait_features(method, &serde_json::to_vec(&request).unwrap()),
+                        super::request_features(method, &serde_json::to_vec(&request).unwrap()),
                         Err(ClientError::Unsupported(_))
                     ));
                     continue;

@@ -517,6 +517,16 @@ pub struct ItemBoardPosition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "field", rename_all = "snake_case")]
 pub enum ItemChange {
+    /// A project's icon changed.
+    Icon {
+        from: Option<String>,
+        to: Option<String>,
+    },
+    /// A project's color changed.
+    Color {
+        from: Option<Color>,
+        to: Option<Color>,
+    },
     /// Priority changed.
     Priority { from: Priority, to: Priority },
     /// Estimate changed; `None` is "not estimated". A board move
@@ -1692,6 +1702,7 @@ mod tests {
             presence: None,
         };
         ItemCard {
+            appearance: crate::appearance::ProjectAppearance::default(),
             estimate: None,
             due: None,
             id: TaskId::new().into(),

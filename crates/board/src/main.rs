@@ -656,6 +656,29 @@ fn notice_enabled(value: Option<&str>, terminal: bool) -> bool {
 
 async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCount) -> Result<u8> {
     attach::validate_command(&cli.command)?;
+    if let Command::Task {
+        command: Task::Item(item),
+    } = &cli.command
+    {
+        let uses_appearance = match item {
+            Item::Create { appearance, .. } | Item::Update { appearance, .. } => {
+                appearance.icon.is_some() || appearance.color.is_some()
+            }
+            _ => false,
+        } || matches!(
+            item,
+            Item::Update {
+                clear_icon: true,
+                ..
+            } | Item::Update {
+                clear_color: true,
+                ..
+            }
+        );
+        if uses_appearance {
+            return Err(ApiError::invalid_request("icon and color are project-only").into());
+        }
+    }
     if let Command::Activity {
         all_boards: false,
         projects,
@@ -2720,6 +2743,7 @@ async fn update_task_dependencies(
     value::<UpdateItemMethod>(
         client,
         UpdateItemParams {
+            appearance: board_core::appearance::ProjectAppearancePatch::default(),
             estimate: None,
             due: None,
             item,
@@ -2809,6 +2833,33 @@ async fn checked_item(app: &App, client: &Client, raw: &str, kind: ItemKind) -> 
     } else {
         Err(wrong_kind(kind))
     }
+}
+
+async fn project_write<M: Method>(
+    client: &Client,
+    params: M::Params,
+    appearance: bool,
+) -> Result<Value> {
+    if !appearance {
+        return value::<M>(client, params).await;
+    }
+    let result = client
+        .call_checked::<M>(params, |manifest| {
+            if manifest.has_feature(board_protocol::feature::PROJECT_APPEARANCE) {
+                Ok(())
+            } else {
+                Err(ClientError::Unsupported(
+                    "daemon does not support project.appearance".into(),
+                ))
+            }
+        })
+        .await?;
+    Ok(serde_json::to_value(result)?)
+}
+
+async fn project_update(client: &Client, params: UpdateItemParams) -> Result<Value> {
+    let use_appearance = !params.appearance.is_empty();
+    project_write::<UpdateItemMethod>(client, params, use_appearance).await
 }
 
 async fn item_command(
@@ -2901,6 +2952,7 @@ async fn item_command(
     Ok(match command {
         Item::Create {
             title,
+            appearance,
             key,
             status,
             description: raw,
@@ -2938,9 +2990,14 @@ async fn item_command(
                     require_cross_board_dependencies(client, board_info.board.id, &dependencies)
                         .await?;
                 }
-                value::<CreateItemMethod>(
+                let use_appearance = appearance.icon.is_some() || appearance.color.is_some();
+                project_write::<CreateItemMethod>(
                     client,
                     CreateItemParams {
+                        appearance: board_core::appearance::ProjectAppearance {
+                            icon: appearance.icon,
+                            color: appearance.color,
+                        },
                         estimate,
                         due,
                         board,
@@ -2972,6 +3029,7 @@ async fn item_command(
                             None => None,
                         },
                     },
+                    use_appearance,
                 )
                 .await?
             },
@@ -3237,6 +3295,9 @@ async fn item_command(
         }
         Item::Update {
             item,
+            appearance,
+            clear_icon,
+            clear_color,
             title,
             description: raw,
             priority,
@@ -3257,9 +3318,21 @@ async fn item_command(
             if_version,
             owner_guard,
         } => (
-            value::<UpdateItemMethod>(
+            project_update(
                 client,
                 UpdateItemParams {
+                    appearance: board_core::appearance::ProjectAppearancePatch {
+                        icon: if clear_icon {
+                            Some(None)
+                        } else {
+                            appearance.icon.map(Some)
+                        },
+                        color: if clear_color {
+                            Some(None)
+                        } else {
+                            appearance.color.map(Some)
+                        },
+                    },
                     estimate: estimate.map(|patch| patch.0),
                     due: due.map(|patch| patch.0),
                     item: kind_item(app, &item, kind)?,
