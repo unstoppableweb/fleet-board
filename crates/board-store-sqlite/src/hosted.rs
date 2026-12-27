@@ -123,6 +123,11 @@ impl<'a> HostedGate<'a> {
                 )?;
             }
         }
+        self.bind_references(scope, &mut proof)?;
+        Ok(proof)
+    }
+
+    fn bind_references(&self, scope: &Scope, proof: &mut Proof) -> Result<()> {
         let refs = scope.references();
         for (reference, board) in refs.boards {
             if queries::hosted_board(self.conn, &reference, self.member)? != board {
@@ -134,8 +139,44 @@ impl<'a> HostedGate<'a> {
             if self.item(&reference)? != item {
                 return Err(item_missing());
             }
-            self.bind_item(&reference, None, &mut proof)?;
+            self.bind_item(&reference, None, proof)?;
         }
+        Ok(())
+    }
+
+    fn authorize_milestone_replay(&self, scope: &Scope, saved: &Proof) -> Result<Proof> {
+        let Target::Relation(task, project) = &scope.target else {
+            return self.authorize(scope);
+        };
+        let mut proof = Proof::default();
+        self.bind_item(task, None, &mut proof)?;
+        match self.bind_item(project, None, &mut proof) {
+            Ok(()) => {}
+            Err(StoreError::NotFound { .. }) => {
+                let deleted = match project {
+                    ItemRef::Id(id @ ItemId::Project(_)) => {
+                        saved.items.contains(id) && !self.exists("items", &id.to_string())?
+                    }
+                    ItemRef::Number(board, _) | ItemRef::Key(board, _) => {
+                        self.bind_board(board, false, &mut proof)?;
+                        let proj = saved
+                            .items
+                            .iter()
+                            .find(|id| matches!(id, ItemId::Project(_)));
+                        match proj {
+                            Some(id) => !self.exists("items", &id.to_string())?,
+                            None => false,
+                        }
+                    }
+                    ItemRef::Id(ItemId::Task(_)) => false,
+                };
+                if !deleted {
+                    return Err(item_missing());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        self.bind_references(scope, &mut proof)?;
         Ok(proof)
     }
 
@@ -222,14 +263,23 @@ impl<'a> HostedGate<'a> {
                 | "delete_item"
                 | "delete_attachment"
                 | "delete_board"
+                | "delete_project_milestone"
                 | "release_board_alias"
         );
-        let current = if !matched || !removed_target {
-            Some(self.authorize(scope)?)
+        let deleted_project_ok = matched && method == "set_task_milestone";
+        let (saved, current) = if deleted_project_ok {
+            let saved: Ledger = serde_json::from_str(&raw).map_err(|_| item_missing())?;
+            let current = self.authorize_milestone_replay(scope, &saved.hosted_scope)?;
+            (saved, Some(current))
         } else {
-            None
+            let current = if !matched || !removed_target {
+                Some(self.authorize(scope)?)
+            } else {
+                None
+            };
+            let saved: Ledger = serde_json::from_str(&raw).map_err(|_| item_missing())?;
+            (saved, current)
         };
-        let saved: Ledger = serde_json::from_str(&raw).map_err(|_| item_missing())?;
         let created_item_id = keyed_create_id(&method, &saved.payload);
         if matched
             && let Some(current) = current
@@ -261,6 +311,12 @@ impl<'a> HostedGate<'a> {
         for item in &saved.hosted_scope.items {
             if data_free && !self.exists("items", &item.to_string())? {
                 passed_over = true;
+                continue;
+            }
+            if deleted_project_ok
+                && matches!(item, ItemId::Project(_))
+                && !self.exists("items", &item.to_string())?
+            {
                 continue;
             }
             self.item(&ItemRef::Id(*item))?;
@@ -343,6 +399,7 @@ impl<'a> HostedGate<'a> {
             | "add_subscribers"
             | "remove_subscribers"
             | "set_subscription_level"
+            | "set_task_milestone"
             | "heartbeat_item" => project(value, |card: &mut ItemCard| self.card(card)),
             "answer_wait" => project(value, |reply: &mut board_store::WaitAnswered| {
                 self.comment(&mut reply.comment)?;
@@ -428,6 +485,7 @@ impl<'a> HostedGate<'a> {
                         .try_for_each(|m| self.item(&ItemRef::Id(m.project_id.into())).map(drop))
                 })
             }
+            "delete_project_milestone" => checked::<board_core::MilestoneId>(value),
             "watch_board" => project(value, |reply: &mut board_core::BoardWatch| {
                 self.board(reply.board_id)
             }),
@@ -487,11 +545,33 @@ impl<'a> HostedGate<'a> {
             .map_err(|error| queries::hosted_target_error(error, "item"))?;
         self.item(&ItemRef::Id(card.id))?;
         let live = queries::item_detail(self.conn, card.id, Some(self.member))?.card;
-        card.project_id = match card.project_id {
-            Some(project) if !self.visible(project.into())? => None,
-            project => project,
+        let saved_project = card.project_id;
+        let project_visible = match saved_project {
+            Some(project) => self.visible(project.into())?,
+            None => false,
         };
-        card.milestone = card.project_id.and(live.milestone);
+        card.project_id = if project_visible { saved_project } else { None };
+        card.milestone = match (saved_project, card.milestone.take()) {
+            (Some(project), Some(mut saved)) if project_visible => {
+                let name: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT name FROM project_milestones WHERE id=?1 AND project_id=?2",
+                        [saved.id.to_string(), project.to_string()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db::error)?;
+                if let Some(name) = name {
+                    saved.name = board_core::MilestoneName::parse(&name).map_err(db::invalid)?;
+                }
+                Some(saved)
+            }
+            (Some(project), Some(saved)) if !self.exists("items", &project.to_string())? => {
+                Some(saved)
+            }
+            _ => None,
+        };
         card.duplicate_of = live.duplicate_of;
         card.dep_count = live.dep_count;
         card.open_deps = live.open_deps;
@@ -719,7 +799,7 @@ fn checked<T: Serialize + DeserializeOwned>(value: Value) -> Result<Value> {
 /// with the placeholder metadata.
 fn data_free_result(method: &str, payload: &Value) -> bool {
     match method {
-        "delete_item" | "delete_board" => true,
+        "delete_item" | "delete_board" | "delete_project_milestone" => true,
         "delete_comment" => serde_json::from_value::<board_store::CommentDeleted>(payload.clone())
             .is_ok_and(|reply| {
                 let comment = &reply.comment;
