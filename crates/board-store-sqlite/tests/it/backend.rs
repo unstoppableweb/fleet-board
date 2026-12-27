@@ -16996,6 +16996,57 @@ async fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn project_appearance_downgrade_guards() -> TestResult {
+    use board_store::conformance::{clear_fixture_project_appearance, fixture_project_appearance};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("appearance.db");
+    let store = SqliteStore::open(&path)?;
+    let (ctx, styled) = fixture_project_appearance(&store).await?;
+    let step = runbook_step("  -- 52 → 51: remove the project appearance format marker.")?;
+    let refuse = |p: &std::path::Path| {
+        refused_44_to_43(p, &step, "project appearance data must be absent", 52)
+    };
+    refuse(&path)?;
+    clear_fixture_project_appearance(&store, &ctx, styled).await?;
+    refuse(&path)?;
+    store
+        .delete_item(&ctx, styled, false, false, Precondition::default())
+        .await?;
+    store.close().await?;
+
+    let card = r#"{"id":"prj_fixture","kind":"project","icon":"folder"}"#;
+    let event = |data: &str| {
+        format!(
+            "INSERT INTO events(tag,at,actor_name,kind,data) VALUES(7,11,'tester','item_updated','{data}')"
+        )
+    };
+    let replay = |data: &str| format!("UPDATE idempotency SET result='{data}'");
+    #[rustfmt::skip]
+    let cases = [
+        ("current item", "UPDATE items SET card=json_set(card,'$.icon','folder')".into()),
+        ("event card", event(&format!(r#"{{"item":{card}}}"#))),
+        ("set change", event(r#"{"changes":[{"field":"icon","to":"folder"}]}"#)),
+        ("cleared change", event(r#"{"changes":[{"field":"icon","from":"folder","to":null}]}"#)),
+        ("null change", event(r#"{"changes":[{"field":"color","from":null}]}"#)),
+        ("plain replay", replay(card)),
+        ("hosted replay", replay(&format!(r#"{{"hosted_scope":{{}},"payload":{{"item":{card}}}}}"#))),
+    ];
+    for (name, sql) in cases {
+        let case = dir.path().join(format!("{name}.db"));
+        Connection::open(&path)?
+            .execute("VACUUM INTO ?", [case.to_str().ok_or("fixture path")?])?;
+        Connection::open(&case)?.execute_batch(&sql)?;
+        refuse(&case).map_err(|error| format!("{name}: {error}"))?;
+    }
+    step_down_52_to_51(&path)?;
+    let version: u32 =
+        Connection::open(&path)?.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(version, 51);
+    Ok(())
+}
+
 /// The board rows of the index, for each event with a scope.
 fn scope_rows(path: &std::path::Path) -> TestResult<std::collections::BTreeMap<i64, Vec<String>>> {
     let connection = Connection::open(path)?;

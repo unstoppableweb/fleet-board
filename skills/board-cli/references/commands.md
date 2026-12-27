@@ -274,7 +274,7 @@ Reopening a duplicate by moving it out of the `done` category, `task claim --reo
 ## Projects
 
 ```bash
-board project create <title> [--key K] [--status S] [--description D|-] [--owner A] [--subscriber A]... [--creator-level all|status|none] [--priority P] [--estimate N] [--due DATE] [--label L]... [--create-labels] [--link KIND=TARGET]... [--field KEY=VALUE]...
+board project create <title> [--key K] [--status S] [--description D|-] [--owner A] [--subscriber A]... [--creator-level all|status|none] [--priority P] [--estimate N] [--due DATE] [--icon NAME] [--color HEX] [--label L]... [--create-labels] [--link KIND=TARGET]... [--field KEY=VALUE]...
 board project list [--status S] [--owner A|--unowned|--mine] [--subscribed] [--label L] [--stale DUR] [--owner-state active|disabled] [--sort rank|activity] [--filter FILTER|-] [--limit N] [--after TOKEN]
 board project query [FILTER|-] [-b B]... [--all-boards] [--order O] [--limit N] [--after TOKEN] [--explain]
 board project show <p>
@@ -284,7 +284,7 @@ board project ask <p> --reactivate [--wait WAIT_ID]
 board project heartbeat <p>
 board project history <p> [--since CURSOR|TIME] [--limit N] [--after TOKEN] [--compact]
 board project history <p> --revision N
-board project update <p> [--title T] [--description D|-] [--priority P] [--estimate N|none] [--due DATE|none] [--label L]... [--unlabel L]... [--create-labels] [--link KIND=TARGET]... [--set-field KEY=VALUE]... [--unset-field KEY]... [--if-version V] [--if-owner A|--if-unowned]
+board project update <p> [--title T] [--description D|-] [--priority P] [--estimate N|none] [--due DATE|none] [--icon NAME|--clear-icon] [--color HEX|--clear-color] [--label L]... [--unlabel L]... [--create-labels] [--link KIND=TARGET]... [--set-field KEY=VALUE]... [--unset-field KEY]... [--if-version V] [--if-owner A|--if-unowned]
 board project delete <p> [--detach] --yes [--if-owner A|--if-unowned]
 board project move <p> <status> [--message M|-] [--top|--bottom|--before P|--after P] [--if-version V] [--if-status S] [--if-owner A|--if-unowned]
 board project claim <p> [--owner A] [--to S] [--message M|-] [--steal] [--reopen] [--if-version V] [--if-status S] [--if-owner A|--if-unowned]

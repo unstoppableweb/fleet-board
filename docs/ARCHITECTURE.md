@@ -4929,7 +4929,8 @@ One database file `$BOARD_HOME/board.db`.
     cursors are kept. `token_pass.rs` registers `items.milestone_id` and
     `project_milestones`. PostgreSQL migration `0014` adds the same table,
     column, indexes, and triggers.
-    `CURRENT_SCHEMA_VERSION = 51` (exported as
+  - `0052` (project appearance) reserves `icon` and `color` in the item card
+    and detail JSON without rewriting rows. `CURRENT_SCHEMA_VERSION = 52` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -5023,7 +5024,8 @@ One database file `$BOARD_HOME/board.db`.
   **52 → 51 downgrade (project appearance).** Migration 0052 reserves
   `icon` and `color` in the two item JSON columns without rewriting rows.
   Use the stopped-daemon, file-based procedure above. Keep the schema 51
-  backup. The downgrade refuses appearance in items, events or saved results.
+  backup. The downgrade refuses appearance in items, event cards, saved results,
+  or appearance changes with a `from` or `to` key, even when its value is null.
 
   ```sql
   -- 52 → 51: remove the project appearance format marker.
@@ -5051,7 +5053,8 @@ One database file `$BOARD_HOME/board.db`.
         AND (json_type(card,'$.icon') IS NOT NULL OR json_type(card,'$.color') IS NOT NULL))
     AND NOT EXISTS (
       SELECT 1 FROM events, json_each(data,'$.changes') AS change
-      WHERE kind IN ('item_created','item_updated') AND json_extract(change.value,'$.field') IN ('icon','color'));
+      WHERE kind IN ('item_created','item_updated') AND json_extract(change.value,'$.field') IN ('icon','color')
+        AND (json_type(change.value,'$.from') IS NOT NULL OR json_type(change.value,'$.to') IS NOT NULL));
   PRAGMA user_version=51;
   DROP TABLE downgrade_appearance_guard;
   DROP TABLE downgrade_version_guard;
@@ -6473,6 +6476,10 @@ the three milestone indexes (`NULLS FIRST` on nullable columns for SQLite
 order parity), installs `guard_milestone()` (`SET search_path TO ''`, execute
 revoked from `PUBLIC`) with the four matching triggers, and updates
 `meta.sqlite_schema` to `51`.
+
+Migration `0015` upgrades workspace schema 14 to 15. It takes the workspace
+write lock, reserves the item JSON keys for project appearance, and sets
+`meta.sqlite_schema` to `52` without rewriting item rows.
 
 ## 7. Agent coordination semantics
 

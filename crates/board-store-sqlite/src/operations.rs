@@ -6834,11 +6834,7 @@ impl Store for SqliteStore {
                 }
             }
             let appearance = t.card.appearance.changes(&old.card.appearance);
-            let mut fields: Vec<_> = appearance
-                .iter()
-                .flatten()
-                .map(|(name, _)| (*name).to_owned())
-                .collect();
+            let mut fields = Vec::new();
             if t.card.title != old.card.title {
                 fields.push("title".into());
             }
@@ -6869,6 +6865,12 @@ impl Store for SqliteStore {
             if t.card.parent_id != old.card.parent_id {
                 fields.push("parent".into());
             }
+            fields.extend(
+                appearance
+                    .iter()
+                    .flatten()
+                    .map(|(name, _)| (*name).to_owned()),
+            );
             if changed_dependencies {
                 fields.push("dependencies".into());
             }

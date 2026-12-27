@@ -1662,6 +1662,96 @@ fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
 }
 
 #[test]
+fn project_appearance_downgrade_guards() -> TestResult {
+    use board_store::conformance::{clear_fixture_project_appearance, fixture_project_appearance};
+
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    workspace.grant_store_access()?;
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (ctx, styled) = rt.block_on(fixture_project_appearance(store.as_ref()))?;
+    let doc = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/postgres.md"
+    ))?;
+    let step = doc
+        .split_once("### Downgrade from version 15 to version 14")
+        .and_then(|(_, after)| after.split_once("```sql\n"))
+        .and_then(|(_, after)| after.split_once("```"))
+        .ok_or("documented downgrade SQL")?
+        .0
+        .replace("__workspace__", schema);
+    let checks = step.trim_start().strip_prefix("BEGIN;").ok_or("BEGIN")?;
+    let mut migrator = workspace.migrator()?;
+    let before = meta(&mut migrator, schema)?;
+    let mut refuse = |name: &str, seed: &str| -> TestResult {
+        migrator
+            .batch_execute(&format!("BEGIN; {seed}"))
+            .map_err(safe("seed appearance"))?;
+        let error = migrator
+            .batch_execute(checks)
+            .err()
+            .ok_or_else(|| format!("downgrade accepted {name}"))?;
+        assert_eq!(
+            error.as_db_error().map(postgres::error::DbError::message),
+            Some("project appearance data must be absent"),
+            "{name}"
+        );
+        migrator
+            .batch_execute("ROLLBACK")
+            .map_err(safe("roll back refusal"))?;
+        assert_eq!(meta(&mut migrator, schema)?, before);
+        Ok(())
+    };
+    refuse("configured project", "")?;
+    rt.block_on(clear_fixture_project_appearance(
+        store.as_ref(),
+        &ctx,
+        styled,
+    ))?;
+    refuse("cleared project", "")?;
+    rt.block_on(store.delete_item(
+        &ctx,
+        styled,
+        false,
+        false,
+        board_core::Precondition::default(),
+    ))?;
+    drop(store);
+
+    let card = r#"{"id":"prj_fixture","kind":"project","icon":"folder"}"#;
+    let event = |data: &str| {
+        format!(
+            "INSERT INTO {schema}.events(seq,tag,at,actor_name,kind,data) VALUES(100,7,11,'tester','item_updated','{data}')"
+        )
+    };
+    let replay = |data: &str| format!("UPDATE {schema}.idempotency SET result='{data}'");
+    #[rustfmt::skip]
+    let cases = [
+        ("current item", format!("UPDATE {schema}.items SET card='{card}'")),
+        ("event card", event(&format!(r#"{{"item":{card}}}"#))),
+        ("set change", event(r#"{"changes":[{"field":"icon","to":"folder"}]}"#)),
+        ("cleared change", event(r#"{"changes":[{"field":"icon","from":"folder","to":null}]}"#)),
+        ("null change", event(r#"{"changes":[{"field":"color","from":null}]}"#)),
+        ("plain replay", replay(card)),
+        ("hosted replay", replay(&format!(r#"hosted:{{"hosted_scope":{{}},"payload":{{"item":{card}}}}}"#))),
+    ];
+    for (name, sql) in cases {
+        refuse(name, &sql)?;
+    }
+    migrator
+        .batch_execute(&step)
+        .map_err(safe("downgrade after deletion"))?;
+    let after = meta(&mut migrator, schema)?;
+    assert_eq!(after["postgres_schema"], "14");
+    assert_eq!(after["sqlite_schema"], "51");
+    Ok(())
+}
+
+#[test]
 fn trgm_verify_schema_rejects_missing_trgm_index() -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;
