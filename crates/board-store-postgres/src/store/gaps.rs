@@ -33,7 +33,6 @@ mod tests {
         Group { // project milestones
             store_fns: &[
                 "delete_project_milestone",
-                "set_task_milestone",
             ],
             methods: &[],
             features: &[],

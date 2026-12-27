@@ -12,7 +12,7 @@ use board_core::{
 };
 use board_store::StoreError;
 
-use super::{emit, load, relations::related_item, snapshot};
+use super::{emit_all, load, relations::related_item, snapshot};
 use crate::store::{
     Conn, Mutation, Result,
     db::{col, decode, invalid, unsigned},
@@ -254,6 +254,7 @@ impl Removed {
     }
 
     pub(super) fn emit(self, mutation: &mut Mutation<'_, '_>) -> Result<()> {
+        let mut batch = super::Batch::default();
         for (task, mut removed) in self.dependents {
             removed.sort_by_key(|item| (item.number, item.id));
             let item: ItemDetail = mutation.c.data("items", task, "task")?;
@@ -261,8 +262,15 @@ impl Removed {
                 item.card.dep_count.unwrap_or(0),
                 item.card.open_deps.unwrap_or(0),
             );
-            recounted(mutation, (task, before), (Vec::new(), removed), Vec::new())?;
+            recount_into(
+                mutation,
+                &mut batch,
+                (task, before),
+                (Vec::new(), removed),
+                Vec::new(),
+            )?;
         }
+        batch.flush(mutation)?;
         emit_dependents(mutation, self.dependencies)
     }
 }
@@ -289,6 +297,7 @@ pub(super) fn dependents_changed(
 }
 
 fn emit_dependents(m: &mut Mutation<'_, '_>, changes: Changes) -> Result<()> {
+    let mut events = Vec::new();
     for (dependency, (mut added, mut removed)) in changes {
         if added.is_empty() && removed.is_empty() {
             continue;
@@ -311,9 +320,9 @@ fn emit_dependents(m: &mut Mutation<'_, '_>, changes: Changes) -> Result<()> {
             item: item.card.clone(), fields: vec!["dependents".to_owned()],
             changes: Some(vec![ItemChange::Dependents { added, removed }]), dependency_recount_boards: Vec::new(),
         };
-        emit(m, item.card.board_id, dependency, body)?;
+        events.push((item.card.board_id, dependency, body));
     }
-    Ok(())
+    emit_all(m, events)
 }
 
 /// A dependent with its new counts and edges, and its event: `None` when
@@ -360,10 +369,11 @@ fn recount(
     Some((item, body))
 }
 
-/// Saves the new counts and edges of a dependent with its event (`before`:
-/// the counts before the write).
-fn recounted(
+/// Queues the new counts and edges of a dependent with its event (`before`:
+/// the counts before the write), flushing every `CHUNK` rows.
+fn recount_into(
     m: &mut Mutation<'_, '_>,
+    batch: &mut super::Batch,
     (task, before): (ItemId, (u64, u64)),
     edges: (Vec<ItemSnapshot>, Vec<ItemSnapshot>),
     scope: Vec<BoardId>,
@@ -371,8 +381,11 @@ fn recounted(
     let item = load(&mut m.c, task, "item")?;
     let counts = counts(&mut m.c, task, None)?;
     if let Some((item, body)) = recount(m, item, (before, counts), edges, scope) {
-        super::write_rows(&mut m.c, std::slice::from_ref(&item))?;
-        emit(m, item.card.board_id, task, body)?;
+        batch.events.push((item.card.board_id, task, body));
+        batch.rows.push(item);
+        if batch.rows.len() >= super::CHUNK {
+            batch.flush(m)?;
+        }
     }
     Ok(())
 }
@@ -623,9 +636,11 @@ pub(super) fn emit_repoint(
     mut applied: Applied,
     scope: &[BoardId],
 ) -> Result<()> {
+    let mut batch = super::Batch::default();
     for (task, before) in applied.before {
         let edges = applied.edges.remove(&task).unwrap_or_default();
-        recounted(m, (task, before), edges, scope.to_vec())?;
+        recount_into(m, &mut batch, (task, before), edges, scope.to_vec())?;
     }
+    batch.flush(m)?;
     emit_dependents(m, applied.dependents)
 }

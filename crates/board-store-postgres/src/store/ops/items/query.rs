@@ -985,7 +985,8 @@ pub(in crate::store) fn query_items(
 ) -> Result<Page<ItemCard>> {
     query.validate(page)?;
     let boards = scope(c, query, member)?;
-    let (items, next) = query_cards(c, query, &boards, page, member)?;
+    let (mut items, next) = query_cards(c, query, &boards, page, member)?;
+    super::milestones::project_milestones(c, &mut items)?;
     Ok(Page {
         items,
         next,

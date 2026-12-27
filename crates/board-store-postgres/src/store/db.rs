@@ -625,6 +625,7 @@ pub(super) fn write_once<T: Serialize>(
         });
         let mut value = serde_json::to_value(value?).map_err(json_error)?;
         board_core::strip_agent_presence(&mut value);
+        super::ops::items::hydrate_written_milestones(&mut m.c, &mut value)?;
         let ts = ctx.now.0;
         let lp = last_pruned.load(Ordering::Relaxed);
         if ts < lp || ts.saturating_sub(lp) >= 3_600_000 {

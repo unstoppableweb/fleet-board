@@ -59,8 +59,8 @@ pub(in crate::store) use history::{
     Progress, Scan, Scans, activity, activity_hosted, history, mentions_of,
 };
 pub(in crate::store) use milestones::{
-    create_project_milestone, list_project_milestones, rename_project_milestone,
-    reorder_project_milestones,
+    create_project_milestone, hydrate_written_milestones, list_project_milestones,
+    rename_project_milestone, reorder_project_milestones, set_task_milestone,
 };
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
@@ -210,6 +210,7 @@ fn replace<T: Default + PartialEq>(
 fn stored(t: &ItemDetail) -> Result<(String, String)> {
     let mut stored = t.clone();
     stored.card.status_category = None;
+    stored.card.milestone = None;
     stored.mentions.clear();
     stored.dependencies.clear();
     stored.dependents.clear();
@@ -582,9 +583,27 @@ fn emit_chunk(
 
 fn insert_events(
     m: &mut Mutation<'_, '_>,
-    events: Vec<(BoardId, impl Into<Option<ItemId>>, EventBody)>,
+    mut events: Vec<(BoardId, impl Into<Option<ItemId>>, EventBody)>,
     project: (bool, Option<&str>),
 ) -> Result<Vec<board_core::Event>> {
+    milestones::project_milestones(
+        &mut m.c,
+        events.iter_mut().filter_map(|(_, _, body)| match body {
+            EventBody::ItemBoardChanged { item, .. }
+            | EventBody::ItemCreated { item, .. }
+            | EventBody::ItemUpdated { item, .. }
+            | EventBody::ItemMoved { item, .. }
+            | EventBody::ItemClaimed { item, .. }
+            | EventBody::ItemReleased { item, .. }
+            | EventBody::OwnerChanged { item, .. }
+            | EventBody::SubscribersChanged { item, .. }
+            | EventBody::DescriptionRevisionsPurged { item }
+            | EventBody::AttachmentAdded { item, .. }
+            | EventBody::AttachmentRemoved { item, .. } => Some(item),
+            EventBody::RelationsChanged { item, .. } => item.as_mut(),
+            _ => None,
+        }),
+    )?;
     let (actor, surface, client_session) = (
         m.ctx.actor.id(),
         m.ctx.stored_surface(),

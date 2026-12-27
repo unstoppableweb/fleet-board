@@ -383,6 +383,7 @@ pub(in crate::store) fn find_items(
     if let Some(agent) = member {
         relations::redact(c, &mut items, agent)?;
     }
+    super::milestones::project_milestones(c, &mut items)?;
     Ok(Page {
         items,
         next,

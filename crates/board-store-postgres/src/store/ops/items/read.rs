@@ -259,6 +259,7 @@ pub(in crate::store) fn item_snapshot(
     detail.subscribers = subscribers(c, id)?;
     relations::relations(c, &mut detail, member)?;
     deps::read(c, &mut detail, member)?;
+    super::milestones::project_milestones(c, [&mut detail.card])?;
     Ok(Snapshot {
         value: detail,
         cursor: head(c, store)?,
@@ -396,14 +397,17 @@ pub(in crate::store) fn list_items(
         }
         let left = i64::try_from(wanted - found.len()).map_err(invalid)?;
         query.bind(" ORDER BY items.rank,items.id LIMIT ?", left);
-        found.extend(cards(&query.rows(c)?)?);
+        let rows = query.rows(c)?;
+        found.extend(cards(&rows)?);
         if found.len() >= wanted {
             break;
         }
     }
-    page(found, request, head(c, store)?, |card: &ItemCard| {
+    let mut out = page(found, request, head(c, store)?, |card: &ItemCard| {
         (card.status_id, card.rank.to_string(), card.id.to_string())
-    })
+    })?;
+    super::milestones::project_milestones(c, &mut out.items)?;
+    Ok(out)
 }
 
 /// An item list in owner activity order (the owned items active longest
@@ -455,18 +459,21 @@ fn ordered(
     };
     query.push(&format!(" ORDER BY {order}"));
     query.bind(" LIMIT ?", i64::from(request.limit) + 1);
-    let found = cards(&query.rows(c)?)?;
+    let rows = query.rows(c)?;
+    let found = cards(&rows)?;
     let cursor = head(c, store)?;
-    if activity {
+    let mut out = if activity {
         page(found, request, cursor, |card: &ItemCard| {
             let at = card.owner_active_at.map_or(i64::MAX, |at| at.0);
             (card.owner_active_at.is_none(), at, card.id.to_string())
-        })
+        })?
     } else {
         page(found, request, cursor, |card: &ItemCard| {
             (card.status_id, card.rank.to_string(), card.id.to_string())
-        })
-    }
+        })?
+    };
+    super::milestones::project_milestones(c, &mut out.items)?;
+    Ok(out)
 }
 
 /// The first page of each status column, with totals and the labels.
@@ -522,6 +529,7 @@ pub(in crate::store) fn board_view(
             next: first.next,
         });
     }
+    super::milestones::project_milestones(c, columns.iter_mut().flat_map(|col| &mut col.items))?;
     Ok(BoardView {
         board: record,
         columns,

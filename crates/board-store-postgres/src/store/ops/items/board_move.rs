@@ -15,9 +15,9 @@ use board_core::{
 use board_store::{ForbiddenReason, StoreError};
 
 use super::{
-    changed, counter, deps, emit, emit_in, guard_duplicate, is_open, label_snapshot, load, member,
-    precondition, rank, relations::transition_changes, snapshot, status, status_change,
-    uses_board_admin, write::project_check,
+    changed, counter, deps, emit, emit_all, emit_in, guard_duplicate, is_open, label_snapshot,
+    load, member, precondition, rank, relations::transition_changes, snapshot, status,
+    status_change, uses_board_admin, write::project_check,
 };
 use crate::store::{
     Conn, Mutation, Result,
@@ -414,6 +414,7 @@ pub(in crate::store) fn move_item_board(
         "SELECT a FROM @.item_relations WHERE kind='duplicates' AND b=$1 ORDER BY a",
         &[&item_text],
     )?;
+    let mut dup_events = Vec::new();
     for row in rows {
         let duplicate: ItemId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
         let mut t = load(&mut m.c, duplicate, "duplicate task")?;
@@ -430,8 +431,9 @@ pub(in crate::store) fn move_item_board(
             item: t.card.clone(), fields: vec!["duplicate_of".to_owned()], changes: Some(Vec::new()),
             dependency_recount_boards: Vec::new(),
         };
-        emit(m, t.card.board_id, duplicate, body)?;
+        dup_events.push((t.card.board_id, duplicate, body));
     }
+    emit_all(m, dup_events)?;
     Ok(ItemBoardMoved {
         item: detail.card,
         from: ItemBoardSource {
