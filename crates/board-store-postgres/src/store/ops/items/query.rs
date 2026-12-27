@@ -1057,7 +1057,7 @@ pub(super) fn query_cards(
     let mut rows = sql.rows(c)?;
     let more = rows.len() > limit;
     rows.truncate(limit);
-    let mut items = cards(c, &rows)?;
+    let mut items = cards(&rows)?;
     let next = match rows.last() {
         Some(row) if more => Some(next_token(row, &keys, tag.as_deref())?),
         _ => None,

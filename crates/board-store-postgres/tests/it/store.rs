@@ -4853,138 +4853,6 @@ mod statements {
         Ok(())
     }
 
-    #[test]
-    fn batched_event_milestone_projection_is_one_query_per_chunk() -> TestResult {
-        let workspace = workspace()?;
-        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
-        let (owner, project, ms, label, extra_status, fallback_status, task_ids) = runtime()?
-            .block_on(within(async {
-                let owner = agent(&store, "ms-batch-ev", 84).await?;
-                let b = board(&store, &owner, "ms-batch-ev").await?;
-                let fallback_status = store.list_statuses(b, ItemKind::Task).await?.value[0].id;
-                let project = match store
-                    .create_item(
-                        &owner,
-                        input(json!({ "board": b, "kind": "project", "title": "P" }))?,
-                        None,
-                    )
-                    .await?
-                    .value
-                    .item
-                    .id
-                {
-                    ItemId::Project(id) => id,
-                    ItemId::Task(_) => return Err("expected project".into()),
-                };
-                let ms = store
-                    .create_project_milestone(
-                        &owner,
-                        project,
-                        board_core::MilestoneName::parse("Alpha")?,
-                    )
-                    .await?
-                    .value;
-                let label = store
-                    .create_label(&owner, b, input(json!({ "name": "bulk-ms" }))?)
-                    .await?
-                    .value
-                    .id;
-                let extra_status = store
-                    .create_status(
-                        &owner,
-                        b,
-                        ItemKind::Task,
-                        input(json!({ "name": "Temp", "category": "active" }))?,
-                        None,
-                    )
-                    .await?
-                    .value
-                    .id;
-                let mut task_ids = Vec::new();
-                for n in 0..8 {
-                    let id = store
-                        .create_item(
-                            &owner,
-                            input(json!({
-                                "board": b,
-                                "kind": "task",
-                                "title": format!("T{n}"),
-                                "status": extra_status,
-                                "project": project,
-                                "labels": ["bulk-ms"],
-                                "creator_level": "none",
-                            }))?,
-                            None,
-                        )
-                        .await?
-                        .value
-                        .item
-                        .id;
-                    task_ids.push(id);
-                }
-                Ok((
-                    owner,
-                    project,
-                    ms,
-                    label,
-                    extra_status,
-                    fallback_status,
-                    task_ids,
-                ))
-            }))?;
-        let mut admin = workspace.admin()?;
-        let ids: Vec<String> = task_ids.iter().map(ToString::to_string).collect();
-        admin.execute(
-            &format!(
-                "UPDATE {}.items SET milestone_id=$1 WHERE id=ANY($2)",
-                workspace.schema
-            ),
-            &[&ms.id.to_string(), &ids],
-        )?;
-        let (deleted, label_queries, moved, status_queries) =
-            runtime()?.block_on(within(async {
-                let rec = capture.start("project_milestones");
-                let deleted = store.delete_label(&owner, label).await?;
-                let label_queries = rec.take()?;
-
-                let rec = capture.start("project_milestones");
-                let moved = store
-                    .delete_status(&owner, extra_status, Some(fallback_status))
-                    .await?;
-                let status_queries = rec.take()?;
-                Ok((deleted, label_queries, moved, status_queries))
-            }))?;
-        assert_eq!(label_queries.len(), 1, "{label_queries:?}");
-        let upd_cards: Vec<_> = deleted
-            .events
-            .iter()
-            .filter_map(|ev| match &ev.body {
-                board_core::EventBody::ItemUpdated { item, .. } => Some(item),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(upd_cards.len(), 8);
-        assert!(upd_cards.iter().all(|c| {
-            c.project_id == Some(project)
-                && c.milestone.as_deref().map(|m| (m.id, m.name.as_str())) == Some((ms.id, "Alpha"))
-        }));
-        assert_eq!(status_queries.len(), 1, "{status_queries:?}");
-        let moved_cards: Vec<_> = moved
-            .events
-            .iter()
-            .filter_map(|ev| match &ev.body {
-                board_core::EventBody::ItemMoved { item, .. } => Some(item),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(moved_cards.len(), 8);
-        assert!(moved_cards.iter().all(|c| {
-            c.project_id == Some(project)
-                && c.milestone.as_deref().map(|m| (m.id, m.name.as_str())) == Some((ms.id, "Alpha"))
-        }));
-        Ok(())
-    }
-
     /// One `head` call runs the same statements each time.
     async fn head_statements(
         (store, capture): (&Arc<dyn Store>, &Arc<Capture>),
@@ -6876,15 +6744,12 @@ mod delivery_r2 {
     }
 
     #[test]
-    fn postgres_milestone_catalog_and_live_projections() -> TestResult {
+    fn postgres_milestone_catalog_and_counts() -> TestResult {
         use board_core::{
-            BoardSlug, CreatorLevel, Description, EventBody, ItemFields, ItemKind, ItemSort,
-            ItemTitle, MilestoneName, OwnerFilter, PageRequest, Priority, StatusCategory,
-            TitleQuery,
-            filter::{QueryOrder, ResolvedFilter},
-            input::{ItemPatch, ItemQuery, NewBoard, NewItem, Position, Precondition},
+            BoardSlug, CreatorLevel, Description, ItemFields, ItemKind, ItemTitle, MilestoneName,
+            Priority, StatusCategory,
+            input::{NewBoard, NewItem, Position},
         };
-        use board_store::{FilterQuery, FindItemsQuery, ItemSearch};
         use std::sync::Arc;
 
         let workspace = Workspace::new()?;
@@ -6903,7 +6768,7 @@ mod delivery_r2 {
         ))?;
 
         let new_agent: board_core::NewAgent =
-            serde_json::from_value(serde_json::json!({"name": "pg-ms-proj", "kind": "agent"}))?;
+            serde_json::from_value(serde_json::json!({"name": "pg-ms-cat", "kind": "agent"}))?;
         let agent = rt
             .block_on(store.register_agent(&admin_ctx(100), new_agent, TokenDigest::new([88; 32])))?
             .value;
@@ -6919,8 +6784,8 @@ mod delivery_r2 {
             .block_on(store.create_board(
                 &ctx,
                 NewBoard {
-                    slug: BoardSlug::parse("pg-ms-live")?,
-                    name: "PG MS Live".into(),
+                    slug: BoardSlug::parse("pg-ms-counts")?,
+                    name: "PG MS Counts".into(),
                     description: String::new(),
                     instructions: board_core::Instructions::empty(),
                     task_statuses: None,
@@ -6949,18 +6814,19 @@ mod delivery_r2 {
             .find(|s| s.category == StatusCategory::Queued)
             .ok_or("queued status")?
             .id;
-        let make_item_in =
-            |title: &str, kind: ItemKind| -> Result<NewItem, Box<dyn std::error::Error>> {
-                Ok(NewItem {
+        let project = match rt
+            .block_on(store.create_item(
+                &ctx,
+                NewItem {
                     estimate: None,
                     due: None,
                     creator_level: Some(CreatorLevel::None),
                     board,
-                    kind,
+                    kind: ItemKind::Project,
                     project: None,
                     subscribers: Vec::new(),
                     create_missing: false,
-                    title: ItemTitle::parse(title)?,
+                    title: ItemTitle::parse("Proj Counts")?,
                     description: Description::empty(),
                     status: None,
                     position: Position::Bottom,
@@ -6973,10 +6839,9 @@ mod delivery_r2 {
                     parent: None,
                     dependencies: Vec::new(),
                     key: None,
-                })
-            };
-        let project = match rt
-            .block_on(store.create_item(&ctx, make_item_in("Proj Live", ItemKind::Project)?, None))?
+                },
+                None,
+            ))?
             .value
             .item
             .id
@@ -6991,159 +6856,8 @@ mod delivery_r2 {
                 MilestoneName::parse("Alpha")?,
             ))?
             .value;
-        let mut tin = make_item_in("Mentioned milestone task", ItemKind::Task)?;
-        tin.status = Some(active_st);
-        tin.project = Some(project);
-        tin.description = Description::parse("Ping @pg-ms-proj for milestone")?;
-        let task_id = rt
-            .block_on(store.create_item(&ctx, tin, None))?
-            .value
-            .item
-            .id;
 
         let mut admin = workspace.admin()?;
-        admin.execute(
-            &format!(
-                "UPDATE {}.items SET milestone_id=$1 WHERE id=$2",
-                workspace.schema
-            ),
-            &[&ms.id.to_string(), &task_id.to_string()],
-        )?;
-
-        let check_name = |card: &board_core::ItemCard, want: &str| -> TestResult {
-            let m = card.milestone.as_deref().ok_or("projected milestone")?;
-            assert_eq!(m.id, ms.id);
-            assert_eq!(m.name.as_str(), want);
-            Ok(())
-        };
-        let got = rt.block_on(store.get_item(task_id))?.value.card;
-        check_name(&got, "Alpha")?;
-        let listed = rt
-            .block_on(store.list_items(
-                ItemQuery {
-                    board,
-                    kind: ItemKind::Task,
-                    status: None,
-                    owner: OwnerFilter::Any,
-                    subscriber: None,
-                    project: Some(project),
-                    label: None,
-                    parent: None,
-                    blocked: None,
-                    pull_request: None,
-                    repo: None,
-                    active_before: None,
-                    owner_state: None,
-                    sort: ItemSort::Rank,
-                    fields: Vec::new(),
-                },
-                PageRequest {
-                    limit: 20,
-                    after: None,
-                },
-            ))?
-            .items;
-        check_name(
-            listed
-                .iter()
-                .find(|c| c.id == task_id)
-                .ok_or("list_items task")?,
-            "Alpha",
-        )?;
-        let view = rt.block_on(store.get_board_view(board, ItemKind::Task, 50, Some(aid)))?;
-        let view_card = view
-            .columns
-            .iter()
-            .flat_map(|col| &col.items)
-            .find(|c| c.id == task_id)
-            .ok_or("board_view task")?;
-        check_name(view_card, "Alpha")?;
-        let queried = rt
-            .block_on(store.query_items(
-                FilterQuery {
-                    boards: vec![board],
-                    kind: ItemKind::Task,
-                    filter: ResolvedFilter::default(),
-                    order: QueryOrder::Rank,
-                    now: Timestamp(100),
-                },
-                PageRequest {
-                    limit: 20,
-                    after: None,
-                },
-            ))?
-            .items;
-        check_name(
-            queried
-                .iter()
-                .find(|c| c.id == task_id)
-                .ok_or("query_items task")?,
-            "Alpha",
-        )?;
-        let found = rt
-            .block_on(store.find_items(
-                FindItemsQuery::from_search(ItemSearch {
-                    title: Some(TitleQuery::parse("Mentioned milestone")?),
-                    ..Default::default()
-                }),
-                PageRequest::first(),
-            ))?
-            .items;
-        check_name(
-            found
-                .iter()
-                .find(|c| c.id == task_id)
-                .ok_or("find_items task")?,
-            "Alpha",
-        )?;
-        let mentions = rt
-            .block_on(store.mentions_of(aid, PageRequest::first()))?
-            .items;
-        check_name(
-            &mentions
-                .iter()
-                .find(|m| m.item.id == task_id)
-                .ok_or("mentions task")?
-                .item,
-            "Alpha",
-        )?;
-
-        rt.block_on(store.rename_project_milestone(
-            &ctx,
-            project,
-            ms.id,
-            MilestoneName::parse("Beta")?,
-        ))?;
-        let got_after = rt.block_on(store.get_item(task_id))?.value.card;
-        check_name(&got_after, "Beta")?;
-        let updated = rt.block_on(store.update_item(
-            &ctx,
-            task_id,
-            ItemPatch {
-                title: Some(ItemTitle::parse("Task Live Renamed")?),
-                ..ItemPatch::default()
-            },
-            Precondition::default(),
-        ))?;
-        check_name(&updated.value.item, "Beta")?;
-        assert!(updated.events.iter().any(|ev| matches!(
-            &ev.body,
-            EventBody::ItemUpdated { item, .. }
-                if item.id == task_id
-                    && item.milestone.as_deref().map(|m| m.name.as_str()) == Some("Beta")
-        )));
-
-        let row = admin.query_one(
-            &format!(
-                "SELECT card, data FROM {}.items WHERE id=$1",
-                workspace.schema
-            ),
-            &[&task_id.to_string()],
-        )?;
-        let (raw_card, raw_data): (String, String) = (row.get(0), row.get(1));
-        assert!(!raw_card.contains("\"milestone\""));
-        assert!(!raw_data.contains("\"milestone\""));
-
         let base_num: i32 = 10;
         let bulk_sql = format!(
             "INSERT INTO {s}.items \
@@ -7154,7 +6868,7 @@ mod delivery_r2 {
                CASE WHEN g <= 700 THEN $2 WHEN g <= 1300 THEN $3 ELSE $4 END, \
                $5 + g, 'Bulk', 'bulk', '', 0, 'z' || lpad(g::text, 6, '0'), $6, \
                CASE WHEN g <= 1900 THEN $7 ELSE NULL END, \
-               1, 0, 0, 0, 0, $8, 'pg-ms-proj', 100, 100, 100, '{{}}', '{{}}' \
+               1, 0, 0, 0, 0, $8, 'pg-ms-cat', 100, 100, 100, '{{}}', '{{}}' \
              FROM generate_series(1, 2050) AS g",
             s = workspace.schema
         );
@@ -7175,8 +6889,8 @@ mod delivery_r2 {
             .block_on(store.list_project_milestones(project, Some(aid)))?
             .value;
         assert_eq!(catalog.milestones.len(), 1);
-        assert_eq!(catalog.milestones[0].counts.scope, 1901);
-        assert_eq!(catalog.milestones[0].counts.started, 701);
+        assert_eq!(catalog.milestones[0].counts.scope, 1900);
+        assert_eq!(catalog.milestones[0].counts.started, 700);
         assert_eq!(catalog.milestones[0].counts.completed, 600);
         assert_eq!(catalog.unassigned.scope, 150);
         assert_eq!(catalog.unassigned.started, 0);

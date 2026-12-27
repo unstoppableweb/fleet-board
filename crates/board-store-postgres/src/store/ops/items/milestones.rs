@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 
 use board_core::{
-    AgentId, BoardId, ConflictReason, EventBody, ItemCard, ItemId, ItemKind, MilestoneCatalog,
-    MilestoneCounts, MilestoneId, MilestoneName, MilestoneRef, MilestoneRow, ProjectId,
-    ProjectMilestone, StoreId, limits,
+    AgentId, BoardId, ConflictReason, EventBody, ItemId, MilestoneCatalog, MilestoneCounts,
+    MilestoneId, MilestoneName, MilestoneRow, ProjectId, ProjectMilestone, StoreId, limits,
 };
 use board_store::{Snapshot, StoreError};
 
@@ -196,36 +195,4 @@ pub(in crate::store) fn reorder_project_milestones(
     let ev = EventBody::ProjectMilestonesReordered { project_id: p, order };
     emit_in(m, (board, ItemId::Project(p)), ev, Some(p))?;
     Ok(out)
-}
-
-pub(super) fn project_milestones<'a>(
-    c: &mut Conn<'_, '_>,
-    cards: impl IntoIterator<Item = &'a mut ItemCard>,
-) -> Result<()> {
-    let mut targets = Vec::new();
-    for card in cards {
-        card.milestone = None;
-        if card.kind == ItemKind::Task && card.project_id.is_some() {
-            targets.push(card);
-        }
-    }
-    if targets.is_empty() {
-        return Ok(());
-    }
-    let ids: Vec<String> = targets.iter().map(|c| c.id.to_string()).collect();
-    let sql = "SELECT i.id,m.id,m.name FROM @.items i \
-        JOIN @.project_milestones m ON m.id=i.milestone_id WHERE i.id=ANY($1)";
-    let mut by_item = HashMap::new();
-    for r in &c.rows(sql, &[&ids])? {
-        let id = col::<&str>(r, 1)?.parse().map_err(invalid)?;
-        let name = MilestoneName::parse(col::<&str>(r, 2)?).map_err(invalid)?;
-        by_item.insert(
-            col::<&str>(r, 0)?.parse::<ItemId>().map_err(invalid)?,
-            MilestoneRef { id, name },
-        );
-    }
-    for card in &mut targets {
-        card.milestone = by_item.get(&card.id).cloned().map(Box::new);
-    }
-    Ok(())
 }

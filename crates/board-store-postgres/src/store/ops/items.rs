@@ -119,7 +119,8 @@ impl Query {
     }
 }
 
-fn raw_cards(rows: &[postgres::Row]) -> Result<Vec<ItemCard>> {
+/// Cards from rows of `card` and the status category.
+fn cards(rows: &[postgres::Row]) -> Result<Vec<ItemCard>> {
     rows.iter()
         .map(|row| {
             let mut card: ItemCard = decode(col(row, 0)?)?;
@@ -128,13 +129,6 @@ fn raw_cards(rows: &[postgres::Row]) -> Result<Vec<ItemCard>> {
             Ok(card)
         })
         .collect()
-}
-
-/// Cards from rows of `card` and the status category.
-fn cards(c: &mut Conn<'_, '_>, rows: &[postgres::Row]) -> Result<Vec<ItemCard>> {
-    let mut out = raw_cards(rows)?;
-    milestones::project_milestones(c, &mut out)?;
-    Ok(out)
 }
 
 fn status(c: &mut Conn<'_, '_>, id: StatusId) -> Result<Status> {
@@ -147,7 +141,7 @@ fn is_open(c: &mut Conn<'_, '_>, id: StatusId) -> Result<bool> {
 
 fn project(c: &mut Conn<'_, '_>, card: &mut ItemCard) -> Result<()> {
     card.status_category = Some(status(c, card.status_id)?.category);
-    milestones::project_milestones(c, [card])
+    Ok(())
 }
 
 /// The stored detail of `id` with its status category.
@@ -216,7 +210,6 @@ fn replace<T: Default + PartialEq>(
 fn stored(t: &ItemDetail) -> Result<(String, String)> {
     let mut stored = t.clone();
     stored.card.status_category = None;
-    stored.card.milestone = None;
     stored.mentions.clear();
     stored.dependencies.clear();
     stored.dependents.clear();
@@ -589,20 +582,9 @@ fn emit_chunk(
 
 fn insert_events(
     m: &mut Mutation<'_, '_>,
-    mut events: Vec<(BoardId, impl Into<Option<ItemId>>, EventBody)>,
+    events: Vec<(BoardId, impl Into<Option<ItemId>>, EventBody)>,
     project: (bool, Option<&str>),
 ) -> Result<Vec<board_core::Event>> {
-    milestones::project_milestones(
-        &mut m.c,
-        events.iter_mut().filter_map(|(_, _, body)| match body {
-            EventBody::ItemUpdated { item, .. }
-            | EventBody::ItemMoved { item, .. }
-            | EventBody::ItemReleased { item, .. }
-            | EventBody::AttachmentAdded { item, .. }
-            | EventBody::AttachmentRemoved { item, .. } => Some(item),
-            _ => None,
-        }),
-    )?;
     let (actor, surface, client_session) = (
         m.ctx.actor.id(),
         m.ctx.stored_surface(),
