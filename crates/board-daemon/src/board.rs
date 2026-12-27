@@ -2813,10 +2813,19 @@ impl Board {
     }
 
     async fn resolve_project(&self, reference: &ItemRef) -> Result<ProjectId, ApiError> {
-        match self
-            .item_of_kind(reference, Some(ItemKind::Project))
-            .await?
-        {
+        let item = if let Some(member) = board_store::write_scope::agent() {
+            let id = self
+                .store
+                .resolve_item_for_member(reference, member)
+                .await
+                .map_err(|error| map_hosted_read_error(error, "item"))?;
+            board_store::write_scope::record_item(reference.clone(), id);
+            check_item_kind(id, Some(ItemKind::Project))?
+        } else {
+            self.item_of_kind(reference, Some(ItemKind::Project))
+                .await?
+        };
+        match item {
             ItemId::Project(id) => Ok(id),
             ItemId::Task(_) => Err(ApiError::invalid_request("expected a project item")),
         }

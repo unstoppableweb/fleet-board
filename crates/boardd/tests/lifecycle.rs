@@ -2411,6 +2411,15 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
     let (code, _, _) = migrate()?;
     assert_eq!(code, Some(0), "migrate runs after the daemon is down");
     check_postgres_skip_log(&runtime, home.path(), &runtime_file, &mut workspace)?;
+    let pg_config = checked_destination(&workspace.runtime_url)?;
+    let pg_store = std::sync::Arc::new(board_store_postgres::PgStore::open(
+        &pg_config,
+        postgres::NoTls,
+        &workspace.schema,
+        None,
+    )?);
+    runtime.block_on(check_hosted_milestone_hidden_answers(pg_store.clone()))?;
+    drop(pg_store);
     Ok(())
 }
 
@@ -2564,6 +2573,302 @@ fn check_postgres_skip_log(
         .and_then(|row| row.try_get(0))
         .map_err(|_| "check retained delivery")?;
     assert!(retained, "the skipped delivery stays pending");
+    Ok(())
+}
+
+#[test]
+fn sqlite_hosted_milestone_hidden_answers() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board.db");
+    let store = std::sync::Arc::new(board_store_sqlite::SqliteStore::open(&path)?);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(check_hosted_milestone_hidden_answers(store))
+}
+
+async fn check_hosted_milestone_hidden_answers(
+    store: std::sync::Arc<dyn board_store::Store>,
+) -> TestResult {
+    use board_core::{ActorRef, Timestamp};
+    use board_daemon::{Board, DaemonMeta};
+    use board_protocol::{ErrorCode, Request};
+
+    let req = |v: Value| -> TestResult<Request> { Ok(serde_json::from_value(v)?) };
+    let keyed = |method: &str, params: Value, key: &str| -> TestResult<Request> {
+        req(json!({"method": method, "params": params, "meta": {"idempotency_key": key}}))
+    };
+    let meta = DaemonMeta {
+        version: "test".into(),
+        build: "test".into(),
+        pid: 1,
+        started_at: Timestamp(1),
+        http_url: None,
+        fleet_bin: None,
+    };
+    let setup = Board::new(store, meta);
+    let register = async |name: &str| -> TestResult<ActorRef> {
+        let reply = setup
+            .dispatch(
+                req(json!({"method": "register_agent", "params": {"name": name}}))?,
+                &ActorRef::LocalAdmin,
+            )
+            .await?;
+        let token = reply["token"].as_str().ok_or("missing token")?;
+        Ok(setup.authenticate(token).await?.actor())
+    };
+    let owner = register("ms-hidden-owner").await?;
+    let member = register("ms-hidden-member").await?;
+    let outsider = register("ms-hidden-outsider").await?;
+
+    for (slug, actor) in [
+        ("ms-hid-a", &owner),
+        ("ms-hid-m", &owner),
+        ("ms-hid-s", &outsider),
+    ] {
+        setup
+            .dispatch(
+                req(json!({"method": "create_board", "params": {"slug": slug}}))?,
+                actor,
+            )
+            .await?;
+    }
+    setup
+        .dispatch(
+            req(json!({
+                "method": "add_member",
+                "params": {"board": "ms-hid-a", "agent": "ms-hidden-member", "role": "member"}
+            }))?,
+            &owner,
+        )
+        .await?;
+
+    let board = setup.with_hosted_read_scope(true);
+    let proj_a = board
+        .dispatch(
+            req(json!({
+                "method": "create_item",
+                "params": {"board": "ms-hid-a", "kind": "project", "title": "Project A", "key": "proj-a"}
+            }))?,
+            &owner,
+        )
+        .await?["item"]
+        .clone();
+    let proj_a_id = proj_a["id"].as_str().ok_or("proj_a id")?.to_owned();
+    let proj_a_num = format!("ms-hid-a#{}", proj_a["number"].as_u64().ok_or("num")?);
+    let proj_a_key = "ms-hid-a/proj-a".to_owned();
+
+    let task_a = board
+        .dispatch(
+            req(json!({
+                "method": "create_item",
+                "params": {"board": "ms-hid-a", "kind": "task", "title": "Task A", "project": proj_a_id, "key": "task-a"}
+            }))?,
+            &owner,
+        )
+        .await?["item"]
+        .clone();
+    let task_a_id = task_a["id"].as_str().ok_or("task_a id")?.to_owned();
+    let task_a_num = format!("ms-hid-a#{}", task_a["number"].as_u64().ok_or("num")?);
+    let task_a_key = "ms-hid-a/task-a".to_owned();
+
+    let task_move = board
+        .dispatch(
+            req(json!({
+                "method": "create_item",
+                "params": {"board": "ms-hid-a", "kind": "task", "title": "Task Move", "project": proj_a_id, "key": "task-m"}
+            }))?,
+            &owner,
+        )
+        .await?["item"]
+        .clone();
+    let task_m_id = task_move["id"].as_str().ok_or("task_m id")?.to_owned();
+    let task_m_num = format!("ms-hid-a#{}", task_move["number"].as_u64().ok_or("num")?);
+    let task_m_key = "ms-hid-a/task-m".to_owned();
+
+    let proj_s = board
+        .dispatch(
+            req(json!({
+                "method": "create_item",
+                "params": {"board": "ms-hid-s", "kind": "project", "title": "Project S"}
+            }))?,
+            &outsider,
+        )
+        .await?["item"]["id"]
+        .as_str()
+        .ok_or("proj_s id")?
+        .to_owned();
+    let task_s = board
+        .dispatch(
+            req(json!({
+                "method": "create_item",
+                "params": {"board": "ms-hid-s", "kind": "task", "title": "Task S", "project": proj_s}
+            }))?,
+            &outsider,
+        )
+        .await?["item"]["id"]
+        .as_str()
+        .ok_or("task_s id")?
+        .to_owned();
+
+    let mut ms_ids = Vec::new();
+    for name in ["M1", "M2", "M3", "M4"] {
+        let id = board
+            .dispatch(
+                req(json!({
+                    "method": "create_project_milestone",
+                    "params": {"project": proj_a_id, "name": name}
+                }))?,
+                &owner,
+            )
+            .await?["milestone"]["id"]
+            .as_str()
+            .ok_or("milestone id")?
+            .to_owned();
+        ms_ids.push(id);
+    }
+
+    let proj_refs = [proj_a_id.as_str(), proj_a_num.as_str(), proj_a_key.as_str()];
+    for target in proj_refs {
+        for call in [
+            json!({"method": "list_project_milestones", "params": {"project": target}}),
+            json!({"method": "create_project_milestone", "params": {"project": target, "name": "Probe"}}),
+            json!({"method": "rename_project_milestone", "params": {"project": target, "milestone": ms_ids[0], "name": "Probe"}}),
+            json!({"method": "reorder_project_milestones", "params": {"project": target, "order": ms_ids}}),
+            json!({"method": "delete_project_milestone", "params": {"project": target, "milestone": ms_ids[0]}}),
+            json!({"method": "set_task_milestone", "params": {"task": task_s, "project": target, "milestone": null}}),
+        ] {
+            let Err(err) = board.dispatch(req(call.clone())?, &outsider).await else {
+                return Err(format!("expected refusal for {call}").into());
+            };
+            assert_eq!(err.code, ErrorCode::NotFound, "{call}: {}", err.message);
+            assert_eq!(err.message, "item not found", "{call}: {}", err.message);
+        }
+    }
+
+    for hidden_task in [task_a_id.as_str(), task_a_num.as_str(), task_a_key.as_str()] {
+        let call = json!({
+            "method": "set_task_milestone",
+            "params": {"task": hidden_task, "project": proj_s, "milestone": null}
+        });
+        let Err(err) = board.dispatch(req(call.clone())?, &outsider).await else {
+            return Err(format!("expected refusal for {call}").into());
+        };
+        assert_eq!(err.code, ErrorCode::NotFound, "{call}: {}", err.message);
+        assert_eq!(err.message, "item not found", "{call}: {}", err.message);
+    }
+
+    let mut moved_task_replays = Vec::new();
+    for (idx, task_ref) in [task_m_id.as_str(), task_m_num.as_str(), task_m_key.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let r = keyed(
+            "set_task_milestone",
+            json!({"task": task_ref, "project": proj_a_id, "milestone": ms_ids[0]}),
+            &format!("k-mv-{idx}"),
+        )?;
+        board.dispatch(r.clone(), &member).await?;
+        moved_task_replays.push(r);
+    }
+    board
+        .dispatch(
+            req(json!({
+                "method": "move_item_board",
+                "params": {"item": task_m_id, "to_board": "ms-hid-m"}
+            }))?,
+            &owner,
+        )
+        .await?;
+    for r in moved_task_replays {
+        let Err(err) = board.dispatch(r, &member).await else {
+            return Err("expected refusal for replay on moved task".into());
+        };
+        assert_eq!(err.code, ErrorCode::NotFound, "{}", err.message);
+        assert_eq!(err.message, "item not found", "{}", err.message);
+    }
+
+    let mut replays = Vec::new();
+    for (idx, target) in proj_refs.into_iter().enumerate() {
+        let c = keyed(
+            "create_project_milestone",
+            json!({"project": target, "name": format!("Created {idx}")}),
+            &format!("k-cr-{idx}"),
+        )?;
+        let created_id = board.dispatch(c.clone(), &member).await?["milestone"]["id"]
+            .as_str()
+            .ok_or("created milestone id")?
+            .to_owned();
+        replays.push(c);
+
+        let rn = keyed(
+            "rename_project_milestone",
+            json!({"project": target, "milestone": created_id, "name": format!("Renamed {idx}")}),
+            &format!("k-rn-{idx}"),
+        )?;
+        board.dispatch(rn.clone(), &member).await?;
+        replays.push(rn);
+
+        let current: Vec<String> = board
+            .dispatch(
+                req(
+                    json!({"method": "list_project_milestones", "params": {"project": proj_a_id}}),
+                )?,
+                &member,
+            )
+            .await?["milestones"]
+            .as_array()
+            .ok_or("milestones array")?
+            .iter()
+            .map(|row| {
+                row["milestone"]["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        let ro = keyed(
+            "reorder_project_milestones",
+            json!({"project": target, "order": current}),
+            &format!("k-ro-{idx}"),
+        )?;
+        board.dispatch(ro.clone(), &member).await?;
+        replays.push(ro);
+
+        let st = keyed(
+            "set_task_milestone",
+            json!({"task": task_a_id, "project": target, "milestone": ms_ids[0]}),
+            &format!("k-st-{idx}"),
+        )?;
+        board.dispatch(st.clone(), &member).await?;
+        replays.push(st);
+
+        let del = keyed(
+            "delete_project_milestone",
+            json!({"project": target, "milestone": ms_ids[idx + 1]}),
+            &format!("k-dl-{idx}"),
+        )?;
+        board.dispatch(del.clone(), &member).await?;
+        replays.push(del);
+    }
+
+    board
+        .dispatch(
+            req(json!({
+                "method": "remove_member",
+                "params": {"board": "ms-hid-a", "agent": "ms-hidden-member"}
+            }))?,
+            &owner,
+        )
+        .await?;
+    for r in replays {
+        let Err(err) = board.dispatch(r, &member).await else {
+            return Err("expected refusal for keyed replay after removal".into());
+        };
+        assert_eq!(err.code, ErrorCode::NotFound, "{}", err.message);
+        assert_eq!(err.message, "item not found", "{}", err.message);
+    }
+
     Ok(())
 }
 
