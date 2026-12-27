@@ -169,7 +169,7 @@ export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: Abor
           detail: name === board.slug ? "Board" : `Board · ${board.slug}`,
           score: found.score,
           ...(exact ? { pinFirst: true } : {}),
-          run: () => setHash(boardHash(typeof location !== "undefined" && parseRoute(location.hash)?.slug === board.slug ? board.slug : board.id, "task")),
+          run: () => setHash(boardHash(typeof location !== "undefined" && board.slug && parseRoute(location.hash)?.slug === board.slug ? board.slug : board.id, "task")),
         });
       }
     }

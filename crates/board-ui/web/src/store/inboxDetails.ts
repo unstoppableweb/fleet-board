@@ -73,7 +73,7 @@ function createDetails(controller: InboxController) {
     }
     // The item's detail panel, over its board's view of its kind.
     if (stale()) return null;
-    const addr = typeof location !== "undefined" && parseRoute(location.hash)?.slug === slug ? slug : home;
+    const addr = typeof location !== "undefined" && slug && parseRoute(location.hash)?.slug === slug ? slug : home;
     return found ? { href: itemHash(addr, kind, found.number), label: `${slug}#${found.number}`, title } : { href: boardHash(addr, kind), label: slug };
   }
 
