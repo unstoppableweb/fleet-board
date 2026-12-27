@@ -799,6 +799,7 @@ pub(in crate::store) fn update_item(
     ] {
         fields.extend(changed.then(|| name.to_owned()));
     }
+    let mut cleared_milestone = None;
     if let Some(project) = patch.project {
         if kind != ItemKind::Task {
             return Err(invalid("project is task-only"));
@@ -807,6 +808,10 @@ pub(in crate::store) fn update_item(
         t.card.project_id = project;
         if t.card.project_id != old.card.project_id {
             fields.push("project".into());
+            if let Some(ms) = t.card.milestone.take() {
+                cleared_milestone = Some(ms.id);
+                fields.push("milestone".into());
+            }
         }
     }
     let mut outcome = MentionOutcome::default();
@@ -866,6 +871,16 @@ pub(in crate::store) fn update_item(
             changes.push(ItemChange::Dependencies { added: added.clone(), removed: removed.clone() });
             ids
         });
+        if let Some(from) = cleared_milestone {
+            m.c.exec(
+                "UPDATE @.items SET milestone_id=NULL WHERE id=$1",
+                &[&id.to_string()],
+            )?;
+            changes.push(ItemChange::MilestoneId {
+                from: Some(from),
+                to: None,
+            });
+        }
         changed(m, &old, &mut t, true)?;
         #[rustfmt::skip]
         let body = EventBody::ItemUpdated {
