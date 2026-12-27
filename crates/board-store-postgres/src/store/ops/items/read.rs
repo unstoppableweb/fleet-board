@@ -396,7 +396,8 @@ pub(in crate::store) fn list_items(
         }
         let left = i64::try_from(wanted - found.len()).map_err(invalid)?;
         query.bind(" ORDER BY items.rank,items.id LIMIT ?", left);
-        found.extend(cards(&query.rows(c)?)?);
+        let rows = query.rows(c)?;
+        found.extend(cards(c, &rows)?);
         if found.len() >= wanted {
             break;
         }
@@ -455,7 +456,8 @@ fn ordered(
     };
     query.push(&format!(" ORDER BY {order}"));
     query.bind(" LIMIT ?", i64::from(request.limit) + 1);
-    let found = cards(&query.rows(c)?)?;
+    let rows = query.rows(c)?;
+    let found = cards(c, &rows)?;
     let cursor = head(c, store)?;
     if activity {
         page(found, request, cursor, |card: &ItemCard| {
@@ -510,7 +512,7 @@ pub(in crate::store) fn board_view(
             0,
         )?;
         let first = page(
-            cards(&rows)?,
+            cards(c, &rows)?,
             &request,
             head(c, store)?,
             |card: &ItemCard| (card.status_id, card.rank.to_string(), card.id.to_string()),

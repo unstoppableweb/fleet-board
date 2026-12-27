@@ -1712,6 +1712,7 @@ pub(in crate::store) fn mentions_of(
             at: Timestamp(at),
         });
     }
+    super::milestones::project_milestones(c, items.iter_mut().map(|row| &mut row.item))?;
     if let Some(member) = member {
         let cards = items.iter_mut().map(|row| &mut row.item);
         super::relations::redact(c, cards, member)?;

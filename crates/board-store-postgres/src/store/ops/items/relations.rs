@@ -100,7 +100,8 @@ fn linked(c: &mut Conn<'_, '_>, ids: &str, item: ItemId) -> Result<Vec<RelatedIt
         "SELECT i.card,s.category FROM ({ids}) x JOIN @.items i ON i.id=x.o \
          JOIN @.statuses s ON s.id=i.status_id ORDER BY i.number,i.id LIMIT 65"
     );
-    let found = cards(&c.rows(&sql, &[&item.to_string()])?)?;
+    let rows = c.rows(&sql, &[&item.to_string()])?;
+    let found = cards(c, &rows)?;
     let internal = |text: &str| StoreError::Internal(text.into());
     if found.len() > LIMIT {
         return Err(internal("relation fan-out exceeds its limit"));

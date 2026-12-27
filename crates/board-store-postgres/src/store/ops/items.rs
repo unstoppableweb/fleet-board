@@ -13,6 +13,7 @@ mod find;
 mod groups;
 mod history;
 mod item_redaction;
+mod milestones;
 mod owners;
 mod query;
 mod read;
@@ -56,6 +57,10 @@ pub(in crate::store) use comments::{
 pub(in crate::store) use history::{Finish, scanned, visible};
 pub(in crate::store) use history::{
     Progress, Scan, Scans, activity, activity_hosted, history, mentions_of,
+};
+pub(in crate::store) use milestones::{
+    create_project_milestone, list_project_milestones, rename_project_milestone,
+    reorder_project_milestones,
 };
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
@@ -115,15 +120,18 @@ impl Query {
 }
 
 /// Cards from rows of `card` and the status category.
-fn cards(rows: &[postgres::Row]) -> Result<Vec<ItemCard>> {
-    rows.iter()
+fn cards(c: &mut Conn<'_, '_>, rows: &[postgres::Row]) -> Result<Vec<ItemCard>> {
+    let mut out = rows
+        .iter()
         .map(|row| {
             let mut card: ItemCard = decode(col(row, 0)?)?;
             let category = serde_json::Value::String(col(row, 1)?);
             card.status_category = Some(serde_json::from_value(category).map_err(json_error)?);
             Ok(card)
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    milestones::project_milestones(c, &mut out)?;
+    Ok(out)
 }
 
 fn status(c: &mut Conn<'_, '_>, id: StatusId) -> Result<Status> {
@@ -136,7 +144,7 @@ fn is_open(c: &mut Conn<'_, '_>, id: StatusId) -> Result<bool> {
 
 fn project(c: &mut Conn<'_, '_>, card: &mut ItemCard) -> Result<()> {
     card.status_category = Some(status(c, card.status_id)?.category);
-    Ok(())
+    milestones::project_milestones(c, [card])
 }
 
 /// The stored detail of `id` with its status category.
@@ -205,6 +213,7 @@ fn replace<T: Default + PartialEq>(
 fn stored(t: &ItemDetail) -> Result<(String, String)> {
     let mut stored = t.clone();
     stored.card.status_category = None;
+    stored.card.milestone = None;
     stored.mentions.clear();
     stored.dependencies.clear();
     stored.dependents.clear();
@@ -589,8 +598,16 @@ fn insert_events(
     let via = via.then_some(board_core::EventVia::LocalAdmin);
     let (mut tags, mut boards, mut items, mut froms, mut kinds, mut datas, mut rows) =
         (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-    for (board, item, body) in events {
+    for (board, item, mut body) in events {
         let item = item.into();
+        match &mut body {
+            EventBody::ItemUpdated { item, .. }
+            | EventBody::AttachmentAdded { item, .. }
+            | EventBody::AttachmentRemoved { item, .. } => {
+                milestones::project_milestones(&mut m.c, [item])?;
+            }
+            _ => {}
+        }
         #[rustfmt::skip]
         let from_project = match &body {
             EventBody::ItemUpdated { changes: Some(changes), .. } => changes.iter().find_map(|change| {

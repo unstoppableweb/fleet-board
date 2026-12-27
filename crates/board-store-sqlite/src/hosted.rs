@@ -123,11 +123,16 @@ impl<'a> HostedGate<'a> {
                 )?;
             }
         }
-        self.bind_references(scope, &mut proof)?;
+        self.bind_references(scope, None, &mut proof)?;
         Ok(proof)
     }
 
-    fn bind_references(&self, scope: &Scope, proof: &mut Proof) -> Result<()> {
+    fn bind_references(
+        &self,
+        scope: &Scope,
+        deleted_project_saved: Option<&Proof>,
+        proof: &mut Proof,
+    ) -> Result<()> {
         let refs = scope.references();
         for (reference, board) in refs.boards {
             if queries::hosted_board(self.conn, &reference, self.member)? != board {
@@ -136,10 +141,20 @@ impl<'a> HostedGate<'a> {
             proof.boards.push((board, false));
         }
         for (reference, item) in refs.items {
-            if self.item(&reference)? != item {
-                return Err(item_missing());
+            match self.item(&reference) {
+                Ok(found) if found == item => self.bind_item(&reference, None, proof)?,
+                Ok(_) => return Err(item_missing()),
+                Err(StoreError::NotFound { .. })
+                    if deleted_project_saved.is_some_and(|saved| {
+                        matches!(item, ItemId::Project(_)) && saved.items.contains(&item)
+                    }) && !self.exists("items", &item.to_string())? =>
+                {
+                    if let ItemRef::Number(board, _) | ItemRef::Key(board, _) = &reference {
+                        self.bind_board(board, false, proof)?;
+                    }
+                }
+                Err(error) => return Err(error),
             }
-            self.bind_item(&reference, None, proof)?;
         }
         Ok(())
     }
@@ -176,7 +191,7 @@ impl<'a> HostedGate<'a> {
             }
             Err(error) => return Err(error),
         }
-        self.bind_references(scope, &mut proof)?;
+        self.bind_references(scope, Some(saved), &mut proof)?;
         Ok(proof)
     }
 

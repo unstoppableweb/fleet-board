@@ -169,7 +169,7 @@ fn ordered(
     if more {
         rows.pop();
     }
-    let found = cards(&rows)?;
+    let found = cards(c, &rows)?;
     let next = match (more, rows.last(), found.last()) {
         (true, Some(row), Some(card)) => Some(PageToken(if waiting {
             encode(&(col::<i64>(row, 2)?, card.id.to_string()))?
@@ -270,7 +270,7 @@ fn scan(
                 i64::try_from(wanted).map_err(invalid)?,
             );
             let rows = sql.rows(c)?;
-            for (row, card) in rows.iter().zip(cards(&rows)?) {
+            for (row, card) in rows.iter().zip(cards(c, &rows)?) {
                 let position = (pass, card.board_id, card.number);
                 resume = Some(position);
                 let passes_deferred = !deferred || col::<bool>(row, 2)?;
