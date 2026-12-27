@@ -37,13 +37,13 @@ function topicName(message: MessageSummary): string {
   return message.kind === "direct" ? "Message" : TOPIC.unknown;
 }
 
-function InboxSubject(props: { message: MessageSummary; activeBoard?: string; board?: BoardSummary }): JSX.Element {
+function InboxSubject(props: { message: MessageSummary; activeBoard?: string; board?: BoardSummary | null }): JSX.Element {
   const split = createMemo(() => inboxSubject(props.message));
   return (
-    <span class="inbox-subject" title={split().ref && split().ref?.slug !== props.activeBoard && !props.board ? split().text : split().subject}>
+    <span class="inbox-subject" title={split().ref && split().ref?.slug !== props.activeBoard && props.board === null ? split().text : split().subject}>
       <Show when={split().ref}>{(ref) =>
         <span class="inbox-subject-ref">
-          <Show when={ref().slug !== props.activeBoard && props.board}>{(board) => <>{boardMark(board())}<span>{ref().slug}</span></>}</Show>
+          <Show when={ref().slug !== props.activeBoard && props.board !== null}>{props.board && boardMark(props.board)}<span>{ref().slug}</span></Show>
           {ref().number}
         </span>
       }</Show>
@@ -190,7 +190,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
                                 {ago(message.created_at, now())}
                               </time>
                             </span>
-                            <InboxSubject message={message} activeBoard={props.activeBoard} board={deniedBoards.has(message.ref?.board ?? "") ? undefined : board().get(message.ref?.board ?? "")} />
+                            <InboxSubject message={message} activeBoard={props.activeBoard} board={deniedBoards.has(message.ref?.board ?? "") ? null : board().get(message.ref?.board ?? "")} />
                           </button>
                         </li>
                       )}

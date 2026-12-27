@@ -85,10 +85,12 @@
 
 .inbox-subject-ref {
   display: flex;
+  align-items: center;
   flex: none;
   font-family: var(--font-mono);
   color: var(--fg-tertiary);
 }
+.inbox-subject-ref > .entity-icon { margin-right: var(--space-tight); }
 
 .inbox-subject-ref > span {
   max-width: 8ch;

@@ -141,11 +141,8 @@ export function boardResource(props: { client: ApiClient; inbox: InboxUi | null;
   }
   return { boards, searchScope: shared.searchScope, resetSearch: shared.resetSearch, reload: () => { if (enabled()) shared.refresh(); } };
 }
-
-export function useBoardInventory() {
-  const { client, favoritesInbox } = useContext(Navigation)!;
-  return boardRows(boardResource({ client, inbox: favoritesInbox, onUnauthorized: () => undefined }).boards).byId;
-}
+export const useBoardInventory = (nav = useContext(Navigation)!) =>
+  boardRows(boardResource({ client: nav.client, inbox: nav.favoritesInbox, onUnauthorized: () => undefined }).boards).byId;
 
 export function boardRows(boards: Resource<BoardSummary[]>) {
   const list = () => boards.error ? undefined : boards();

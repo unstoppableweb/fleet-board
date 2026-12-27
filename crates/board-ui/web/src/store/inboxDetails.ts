@@ -1,6 +1,6 @@
 import { anySignal, isApiError } from "../api/client";
 import { kindOfId, type ItemDetail, type Message, type MessageId, type MessageRef } from "../api/types";
-import { boardHash, itemHash } from "../route";
+import { boardHash, itemHash, parseRoute } from "../route";
 import type { InboxController } from "./inboxController";
 
 /** The board link of a message's `ref`. */
@@ -73,8 +73,8 @@ function createDetails(controller: InboxController) {
     }
     // The item's detail panel, over its board's view of its kind.
     if (stale()) return null;
-    if (found) return { href: itemHash(home, kind, found.number), label: `${slug}#${found.number}`, title };
-    return { href: boardHash(home, kind), label: slug };
+    const addr = typeof location !== "undefined" && parseRoute(location.hash)?.slug === slug ? slug : home;
+    return found ? { href: itemHash(addr, kind, found.number), label: `${slug}#${found.number}`, title } : { href: boardHash(addr, kind), label: slug };
   }
 
   /** The full message, once `open` has read it. */

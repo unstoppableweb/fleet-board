@@ -48,9 +48,8 @@ function ItemDetail(p: PaletteItemDetail & { appearance: () => Parameters<typeof
   const board = () => p.appearance() ? redactText(p.slug) : "";
   return (
     <span class="palette-item-detail">
-      <span class="card-ref" title={`${board()}#${p.number}`}>
-        {boardMark(p.appearance())}<span class="ref-slug">{board()}</span>
-        <span class="ref-num">#{p.number}</span>
+      <span class="card-ref entity-label" title={`${board()}#${p.number}`}>
+        {boardMark(p.appearance())}<span><span class="ref-slug">{board()}</span><span class="ref-num">#{p.number}</span></span>
       </span>
       {p.status && <span class="palette-status">{redactText(p.status)}</span>}
     </span>

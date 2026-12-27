@@ -49,3 +49,32 @@ test("an Inbox reference omits the identity of an unavailable board", async ({ p
   await expect(row.locator(".inbox-subject")).not.toHaveAttribute("title", new RegExp(other));
   await expect(row.locator(".entity-icon")).toHaveCount(0);
 });
+
+test("following a current-board link from Inbox keeps the typed search and label filter", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "delivery");
+  const { label } = await rpc(state, "create_label", { board, name: "bug" });
+  const { item } = await createTask(state, board, "Prepare release", { labels: ["bug"] });
+  const other = await newAgent(state, "sender");
+  await joinBoard(state, board, other);
+  await rpc(state, "add_comment", { item: item.id, body: "Ready for review" }, other);
+
+  await authorize(page, state);
+  await page.goto(boardUrl(state, board));
+  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible({ timeout: 15_000 });
+  const search = page.getByTestId("board-search");
+  const labelFilter = page.getByTestId("label-filter");
+  await search.fill("Prepare");
+  await expect(page).toHaveURL(/\?q=Prepare$/);
+  await labelFilter.selectOption(label.id);
+  await expect(labelFilter).toHaveValue(label.id);
+
+  await page.getByTestId("inbox-toggle").click();
+  await page.getByTestId("inbox-item").filter({ hasText: "Prepare release" }).click();
+  await page.getByTestId("inbox-ref").click();
+  await expect(page.getByTestId("item-panel")).toHaveAttribute("data-loaded", "true");
+  await expect(page.getByTestId("item-panel").getByTestId("item-title")).toHaveText("Prepare release");
+  await expect(search).toHaveValue("Prepare");
+  await expect(labelFilter).toHaveValue(label.id);
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/i/${item.number}\\?q=Prepare$`));
+});
