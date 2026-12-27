@@ -7012,7 +7012,7 @@ mod delivery_r2 {
         assert!(!raw_card.contains("\"milestone\""));
         assert!(!raw_data.contains("\"milestone\""));
 
-        let base_num: i64 = 10;
+        let base_num: i32 = 10;
         let bulk_sql = format!(
             "INSERT INTO {s}.items \
              (id,board_id,kind,status_id,number,title,description,priority,rank,project_id,\
