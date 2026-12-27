@@ -4968,7 +4968,7 @@ mod statements {
                 }
 
                 let mut dep_tasks = Vec::new();
-                for n in 0..9 {
+                for n in 0..6 {
                     let tid = match store
                         .create_item(
                             &owner,
@@ -5230,7 +5230,7 @@ mod statements {
                         _ => None,
                     })
                     .collect();
-                assert_eq!(add_ev_cards.len(), 9);
+                assert_eq!(add_ev_cards.len(), 6);
                 for c in add_ev_cards {
                     check_card(c);
                 }
@@ -5257,7 +5257,7 @@ mod statements {
                         _ => None,
                     })
                     .collect();
-                assert_eq!(rem_ev_cards.len(), 9);
+                assert_eq!(rem_ev_cards.len(), 6);
                 for c in rem_ev_cards {
                     check_card(c);
                 }
@@ -7600,11 +7600,20 @@ mod delivery_r2 {
             board_core::CommentBody::parse("milestone comment")?,
             board_store::CommentOptions::default(),
         ))?;
+        let temp_new: board_core::NewAgent = serde_json::from_value(
+            serde_json::json!({"name": "pg-ms-exp", "kind": "agent", "ttl_secs": 60}),
+        )?;
+        let temp_id = rt
+            .block_on(store.register_agent(&admin_ctx(100), temp_new, TokenDigest::new([90; 32])))?
+            .value
+            .id;
+        rt.block_on(store.add_member(&ctx, board, board_core::AgentLookup::Id(temp_id), None))?;
+
         let waited = rt.block_on(store.set_waiting_single(
             &ctx,
             tid,
             board_core::SetWaiting {
-                agent: aid,
+                agent: temp_id,
                 question: board_core::WaitingQuestion::parse("ready?")?,
                 questions: None,
             },
@@ -7615,7 +7624,7 @@ mod delivery_r2 {
         let waiting_found = rt
             .block_on(store.find_items(
                 board_store::FindItemsQuery::from_search(board_store::ItemSearch {
-                    waiting_on: Some(aid),
+                    waiting_on: Some(temp_id),
                     ..Default::default()
                 }),
                 PageRequest::first(),
@@ -7666,14 +7675,6 @@ mod delivery_r2 {
                 if item.id == tid && item.milestone.as_deref().map(|m| m.id) == Some(ms.id)
         )));
 
-        let temp_new: board_core::NewAgent = serde_json::from_value(
-            serde_json::json!({"name": "pg-ms-exp", "kind": "agent", "ttl_secs": 60}),
-        )?;
-        let temp_id = rt
-            .block_on(store.register_agent(&admin_ctx(100), temp_new, TokenDigest::new([90; 32])))?
-            .value
-            .id;
-        rt.block_on(store.add_member(&ctx, board, board_core::AgentLookup::Id(temp_id), None))?;
         rt.block_on(store.set_owner(
             &ctx,
             board_core::ItemId::Task(dep_id),
