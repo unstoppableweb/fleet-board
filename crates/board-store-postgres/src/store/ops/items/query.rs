@@ -30,7 +30,7 @@ use postgres::types::ToSql;
 use super::{Query, cards, relations};
 use crate::store::{
     Conn, Result,
-    db::{col, encode, enum_text, head, invalid},
+    db::{col, encode, enum_text, head, invalid, item_json},
 };
 
 /// The key of a card that has no wait on a selected agent. A card of a
@@ -1009,7 +1009,7 @@ pub(super) fn query_cards(
     let after = after_values(page, &keys, tag.as_deref())?;
     let limit = usize::try_from(page.limit).map_err(invalid)?;
 
-    let mut sql = Query::new("SELECT i.card,s.category");
+    let mut sql = Query::new(&format!("SELECT {},s.category", item_json("i", "card")));
     for key in &keys {
         sql.push(",");
         sql.push(key.expr);

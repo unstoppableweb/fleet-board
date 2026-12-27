@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
 use board_core::{
-    AgentId, BoardId, ConflictReason, EventBody, ItemId, MilestoneCatalog, MilestoneCounts,
-    MilestoneId, MilestoneName, MilestoneRow, ProjectId, ProjectMilestone, StoreId, limits,
+    AgentId, BoardId, ConflictReason, EventBody, ItemCard, ItemChange, ItemId, MilestoneCatalog,
+    MilestoneCounts, MilestoneId, MilestoneName, MilestoneRef, MilestoneRow, ProjectId,
+    ProjectMilestone, StoreId, TaskId, input::Precondition, limits,
 };
 use board_store::{Snapshot, StoreError};
 
-use super::{emit_in, member, read::hidden};
+use super::{changed, emit, emit_in, load, member, precondition, read::hidden};
 use crate::store::{
     Conn, Mutation, Result,
     db::{col, head, integer, invalid, unsigned},
@@ -195,4 +196,47 @@ pub(in crate::store) fn reorder_project_milestones(
     let ev = EventBody::ProjectMilestonesReordered { project_id: p, order };
     emit_in(m, (board, ItemId::Project(p)), ev, Some(p))?;
     Ok(out)
+}
+
+pub(in crate::store) fn set_task_milestone(
+    m: &mut Mutation<'_, '_>,
+    (task, project, milestone, pre): (TaskId, ProjectId, Option<MilestoneId>, Precondition),
+) -> Result<ItemCard> {
+    let tid = ItemId::Task(task);
+    let mut detail = load(&mut m.c, tid, "item")?;
+    member(m, detail.card.board_id, "item")?;
+    precondition(&detail.card, pre)?;
+    if detail.card.project_id != Some(project) {
+        return Err(StoreError::Conflict(ConflictReason::TaskProjectChanged));
+    }
+    let next = match milestone {
+        Some(mid) => {
+            let sql = "SELECT name FROM @.project_milestones WHERE id=$1 AND project_id=$2";
+            let row =
+                m.c.opt(sql, &[&mid.to_string(), &project.to_string()])?
+                    .ok_or(StoreError::NotFound { what: "milestone" })?;
+            let name = MilestoneName::parse(col::<&str>(&row, 0)?).map_err(invalid)?;
+            Some(Box::new(MilestoneRef { id: mid, name }))
+        }
+        None => None,
+    };
+    let cur = detail.card.milestone.as_deref().map(|ms| ms.id);
+    if cur == milestone {
+        return Ok(detail.card);
+    }
+    let before = detail.clone();
+    detail.card.milestone = next;
+    m.c.exec(
+        "UPDATE @.items SET milestone_id=$1 WHERE id=$2",
+        &[&milestone.map(|id| id.to_string()), &tid.to_string()],
+    )?;
+    changed(m, &before, &mut detail, true)?;
+    #[rustfmt::skip]
+    let body = EventBody::ItemUpdated {
+        item: detail.card.clone(), fields: vec!["milestone".into()],
+        changes: Some(vec![ItemChange::MilestoneId { from: cur, to: milestone }]),
+        dependency_recount_boards: Vec::new(),
+    };
+    emit(m, detail.card.board_id, tid, body)?;
+    Ok(detail.card)
 }

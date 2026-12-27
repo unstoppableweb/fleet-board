@@ -4853,6 +4853,686 @@ mod statements {
         Ok(())
     }
 
+    #[test]
+    fn milestone_statement_counts_match_without_milestones() -> TestResult {
+        use board_core::{
+            ActorRef, AgentLookup, EventBody, ItemChange, ItemSort, MilestoneName, OwnerFilter,
+            PageRequest, Timestamp, TitleQuery,
+            input::{ItemPatch, ItemQuery},
+        };
+        use board_store::{FindItemsQuery, ItemSearch};
+
+        struct Counts {
+            list: usize,
+            search_p1: usize,
+            search_p2: usize,
+            dep_add: usize,
+            dep_rem: usize,
+            wait_expiry: usize,
+            parent_cascade: usize,
+        }
+
+        let check_no_stored = |workspace: &super::Workspace| -> Res<()> {
+            let mut admin = workspace.admin()?;
+            let leaked: i64 = admin
+                .query_one(
+                    &format!(
+                        "SELECT COUNT(*) FROM {}.items \
+                         WHERE (card::jsonb ? 'milestone') OR (data::jsonb ? 'milestone')",
+                        workspace.schema
+                    ),
+                    &[],
+                )?
+                .get(0);
+            assert_eq!(leaked, 0);
+            Ok(())
+        };
+
+        let check_inline_only = |label: &str, stmts: &[String]| {
+            for sql in stmts {
+                if sql.contains("project_milestones") {
+                    assert!(
+                        sql.contains(".items ") && (sql.contains(".card") || sql.contains(".data")),
+                        "{label}: standalone milestone lookup: {sql}"
+                    );
+                }
+            }
+        };
+
+        let setup_project = |with_milestones: bool, tag: &'static str, seed: u8| {
+            let workspace = workspace()?;
+            let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+            let (owner, b, project, ms) = runtime()?.block_on(within(async {
+                let owner = agent(&store, tag, seed).await?;
+                let b = board(&store, &owner, tag).await?;
+                let project = match store
+                    .create_item(
+                        &owner,
+                        input(json!({ "board": b, "kind": "project", "title": "P" }))?,
+                        None,
+                    )
+                    .await?
+                    .value
+                    .item
+                    .id
+                {
+                    ItemId::Project(id) => id,
+                    ItemId::Task(_) => return Err("expected project".into()),
+                };
+                let created_ms = store
+                    .create_project_milestone(&owner, project, MilestoneName::parse("Alpha")?)
+                    .await?
+                    .value;
+                let ms = with_milestones.then_some(created_ms);
+                Ok((owner, b, project, ms))
+            }))?;
+            Ok::<_, Box<dyn std::error::Error>>((workspace, store, capture, owner, b, project, ms))
+        };
+
+        let run_scenario = |with_milestones: bool| -> Res<Counts> {
+            let (ws_read, store, capture, owner, b, project, ms) =
+                setup_project(with_milestones, "ms-par-read", 91)?;
+            let (list, search_p1, search_p2) = runtime()?.block_on(within(async {
+                let mut target_hits = Vec::new();
+                for n in 0..10 {
+                    let hit = n % 2 == 0;
+                    let title = if hit {
+                        format!("TargetMatch {n}")
+                    } else {
+                        format!("Filler {n}")
+                    };
+                    let tid = match store
+                        .create_item(
+                            &owner,
+                            input(json!({
+                                "board": b,
+                                "kind": "task",
+                                "title": title,
+                                "project": project,
+                                "creator_level": "none",
+                            }))?,
+                            None,
+                        )
+                        .await?
+                        .value
+                        .item
+                        .id
+                    {
+                        ItemId::Task(id) => id,
+                        ItemId::Project(_) => return Err("expected task".into()),
+                    };
+                    if let Some(m) = &ms {
+                        store
+                            .set_task_milestone(
+                                &owner,
+                                tid,
+                                project,
+                                Some(m.id),
+                                Precondition::default(),
+                            )
+                            .await?;
+                    }
+                    if hit {
+                        target_hits.push(ItemId::Task(tid));
+                    }
+                }
+                let check_card = |card: &board_core::ItemCard| {
+                    let want = ms.as_ref().map(|m| (m.id, m.name.as_str()));
+                    assert_eq!(
+                        card.milestone.as_deref().map(|m| (m.id, m.name.as_str())),
+                        want
+                    );
+                };
+
+                let rec = capture.start("");
+                let listed = store
+                    .list_items(
+                        ItemQuery {
+                            board: b,
+                            kind: ItemKind::Task,
+                            status: None,
+                            owner: OwnerFilter::Any,
+                            subscriber: None,
+                            project: Some(project),
+                            label: None,
+                            parent: None,
+                            blocked: None,
+                            pull_request: None,
+                            repo: None,
+                            active_before: None,
+                            owner_state: None,
+                            sort: ItemSort::Rank,
+                            fields: Vec::new(),
+                        },
+                        PageRequest {
+                            limit: 4,
+                            after: None,
+                        },
+                    )
+                    .await?;
+                let list_stmts = rec.take()?;
+                check_inline_only("list", &list_stmts);
+                let list = list_stmts.len();
+                assert_eq!(listed.items.len(), 4);
+                assert!(listed.next.is_some());
+                for c in &listed.items {
+                    check_card(c);
+                }
+
+                let search_query = FindItemsQuery::from_search(ItemSearch {
+                    title: Some(TitleQuery::parse("TargetMatch")?),
+                    ..Default::default()
+                });
+                let rec = capture.start("");
+                let p1 = store
+                    .find_items(
+                        search_query.clone(),
+                        PageRequest {
+                            limit: 2,
+                            after: None,
+                        },
+                    )
+                    .await?;
+                let search_p1_stmts = rec.take()?;
+                check_inline_only("search_p1", &search_p1_stmts);
+                let search_p1 = search_p1_stmts.len();
+                assert_eq!(p1.items.len(), 2);
+                assert!(p1.next.is_some());
+                for c in &p1.items {
+                    assert!(target_hits.contains(&c.id));
+                    check_card(c);
+                }
+
+                let rec = capture.start("");
+                let p2 = store
+                    .find_items(
+                        search_query,
+                        PageRequest {
+                            limit: 2,
+                            after: p1.next.clone(),
+                        },
+                    )
+                    .await?;
+                let search_p2_stmts = rec.take()?;
+                check_inline_only("search_p2", &search_p2_stmts);
+                let search_p2 = search_p2_stmts.len();
+                assert_eq!(p2.items.len(), 2);
+                assert!(p2.next.is_some());
+                for c in &p2.items {
+                    assert!(target_hits.contains(&c.id));
+                    assert!(!p1.items.iter().any(|prev| prev.id == c.id));
+                    check_card(c);
+                }
+                Ok((list, search_p1, search_p2))
+            }))?;
+            check_no_stored(&ws_read)?;
+
+            let (ws_dep, store, capture, owner, b, project, ms) =
+                setup_project(with_milestones, "ms-par-dep", 92)?;
+            let (dep_add, dep_rem) = runtime()?.block_on(within(async {
+                let mut dep_tasks = Vec::new();
+                for n in 0..4 {
+                    let tid = match store
+                        .create_item(
+                            &owner,
+                            input(json!({
+                                "board": b,
+                                "kind": "task",
+                                "title": format!("DepNode {n}"),
+                                "project": project,
+                                "creator_level": "none",
+                            }))?,
+                            None,
+                        )
+                        .await?
+                        .value
+                        .item
+                        .id
+                    {
+                        ItemId::Task(id) => id,
+                        ItemId::Project(_) => return Err("expected task".into()),
+                    };
+                    if let Some(m) = &ms {
+                        store
+                            .set_task_milestone(
+                                &owner,
+                                tid,
+                                project,
+                                Some(m.id),
+                                Precondition::default(),
+                            )
+                            .await?;
+                    }
+                    dep_tasks.push(tid);
+                }
+                let check_card = |card: &board_core::ItemCard| {
+                    let want = ms.as_ref().map(|m| (m.id, m.name.as_str()));
+                    assert_eq!(
+                        card.milestone.as_deref().map(|m| (m.id, m.name.as_str())),
+                        want
+                    );
+                };
+                let main_task = ItemId::Task(dep_tasks[0]);
+                let deps = dep_tasks[1..].to_vec();
+
+                let rec = capture.start("");
+                let added = store
+                    .update_item(
+                        &owner,
+                        main_task,
+                        ItemPatch {
+                            add_dependencies: deps.clone(),
+                            ..ItemPatch::default()
+                        },
+                        Precondition::default(),
+                    )
+                    .await?;
+                let dep_add_stmts = rec.take()?;
+                check_inline_only("dep_add", &dep_add_stmts);
+                let dep_add = dep_add_stmts.len();
+                check_card(&added.value.item);
+                let add_ev_cards: Vec<_> = added
+                    .events
+                    .iter()
+                    .filter_map(|ev| match &ev.body {
+                        EventBody::ItemUpdated { item, .. } => Some(item),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(add_ev_cards.len(), 4);
+                for c in add_ev_cards {
+                    check_card(c);
+                }
+
+                let rec = capture.start("");
+                let removed = store
+                    .update_item(
+                        &owner,
+                        main_task,
+                        ItemPatch {
+                            remove_dependencies: deps,
+                            ..ItemPatch::default()
+                        },
+                        Precondition::default(),
+                    )
+                    .await?;
+                let dep_rem_stmts = rec.take()?;
+                check_inline_only("dep_rem", &dep_rem_stmts);
+                let dep_rem = dep_rem_stmts.len();
+                check_card(&removed.value.item);
+                let rem_ev_cards: Vec<_> = removed
+                    .events
+                    .iter()
+                    .filter_map(|ev| match &ev.body {
+                        EventBody::ItemUpdated { item, .. } => Some(item),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(rem_ev_cards.len(), 4);
+                for c in rem_ev_cards {
+                    check_card(c);
+                }
+                Ok((dep_add, dep_rem))
+            }))?;
+            check_no_stored(&ws_dep)?;
+
+            let (ws_wait, store, capture, owner, b, project, ms) =
+                setup_project(with_milestones, "ms-par-wait", 93)?;
+            let wait_expiry = runtime()?.block_on(within(async {
+                let local = WriteCtx {
+                    actor: ActorRef::LocalAdmin,
+                    ..owner.clone()
+                };
+                let temp = store
+                    .register_agent(
+                        &local,
+                        input(json!({ "name": "ms-par-exp", "kind": "agent", "ttl_secs": 60 }))?,
+                        board_core::TokenDigest::new([94; 32]),
+                    )
+                    .await?
+                    .value
+                    .id;
+                store
+                    .add_member(&owner, b, AgentLookup::Id(temp), None)
+                    .await?;
+                let mut wait_tasks = Vec::new();
+                for n in 0..3 {
+                    let tid = match store
+                        .create_item(
+                            &owner,
+                            input(json!({
+                                "board": b,
+                                "kind": "task",
+                                "title": format!("WaitNode {n}"),
+                                "project": project,
+                                "creator_level": "none",
+                            }))?,
+                            None,
+                        )
+                        .await?
+                        .value
+                        .item
+                        .id
+                    {
+                        ItemId::Task(id) => id,
+                        ItemId::Project(_) => return Err("expected task".into()),
+                    };
+                    if let Some(m) = &ms {
+                        store
+                            .set_task_milestone(
+                                &owner,
+                                tid,
+                                project,
+                                Some(m.id),
+                                Precondition::default(),
+                            )
+                            .await?;
+                    }
+                    store
+                        .set_waiting(
+                            &owner,
+                            ItemId::Task(tid),
+                            input(json!({ "agent": temp, "question": format!("wait {n}?") }))?,
+                            Precondition::default(),
+                        )
+                        .await?;
+                    wait_tasks.push(ItemId::Task(tid));
+                }
+                let past_expiry = WriteCtx {
+                    actor: ActorRef::LocalAdmin,
+                    now: Timestamp(owner.now.0 + 120_000),
+                    ..owner.clone()
+                };
+                let rec = capture.start("");
+                let expired = store.expire_agents(&past_expiry, 10).await?;
+                let wait_expiry_stmts = rec.take()?;
+                check_inline_only("wait_expiry", &wait_expiry_stmts);
+                let wait_expiry = wait_expiry_stmts.len();
+                let want = ms.as_ref().map(|m| (m.id, m.name.as_str()));
+                let exp_cards: Vec<_> = expired
+                    .events
+                    .iter()
+                    .filter_map(|ev| match &ev.body {
+                        EventBody::ItemUpdated {
+                            item,
+                            changes: Some(changes),
+                            ..
+                        } if matches!(
+                            changes.as_slice(),
+                            [ItemChange::WaitingOn {
+                                target_expired: true,
+                                ..
+                            }]
+                        ) =>
+                        {
+                            Some(item)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(exp_cards.len(), wait_tasks.len());
+                for c in exp_cards {
+                    assert_eq!(
+                        c.milestone.as_deref().map(|m| (m.id, m.name.as_str())),
+                        want
+                    );
+                }
+                Ok(wait_expiry)
+            }))?;
+            check_no_stored(&ws_wait)?;
+
+            let (ws_casc, store, capture, owner, b, project, ms) =
+                setup_project(with_milestones, "ms-par-casc", 95)?;
+            let parent_cascade = runtime()?.block_on(within(async {
+                let parent = match store
+                    .create_item(
+                        &owner,
+                        input(json!({
+                            "board": b,
+                            "kind": "task",
+                            "title": "CascadeParent",
+                            "project": project,
+                            "creator_level": "none",
+                        }))?,
+                        None,
+                    )
+                    .await?
+                    .value
+                    .item
+                    .id
+                {
+                    ItemId::Task(id) => id,
+                    ItemId::Project(_) => return Err("expected task".into()),
+                };
+                let mut surviving_deps = Vec::new();
+                let mut first_child = None;
+                for n in 0..3 {
+                    let child = match store
+                        .create_item(
+                            &owner,
+                            input(json!({
+                                "board": b,
+                                "kind": "task",
+                                "title": format!("CascadeChild {n}"),
+                                "project": project,
+                                "parent": parent,
+                                "creator_level": "none",
+                            }))?,
+                            None,
+                        )
+                        .await?
+                        .value
+                        .item
+                        .id
+                    {
+                        ItemId::Task(id) => id,
+                        ItemId::Project(_) => return Err("expected task".into()),
+                    };
+                    if first_child.is_none() {
+                        first_child = Some(ItemId::Task(child));
+                    }
+                    let surv = match store
+                        .create_item(
+                            &owner,
+                            input(json!({
+                                "board": b,
+                                "kind": "task",
+                                "title": format!("CascadeSurvivor {n}"),
+                                "project": project,
+                                "dependencies": [child],
+                                "creator_level": "none",
+                            }))?,
+                            None,
+                        )
+                        .await?
+                        .value
+                        .item
+                        .id
+                    {
+                        ItemId::Task(id) => id,
+                        ItemId::Project(_) => return Err("expected task".into()),
+                    };
+                    if let Some(m) = &ms {
+                        store
+                            .set_task_milestone(
+                                &owner,
+                                surv,
+                                project,
+                                Some(m.id),
+                                Precondition::default(),
+                            )
+                            .await?;
+                    } else {
+                        store
+                            .update_item(
+                                &owner,
+                                ItemId::Task(surv),
+                                ItemPatch {
+                                    title: Some(board_core::ItemTitle::parse(&format!(
+                                        "CascadeSurvivor {n} plain"
+                                    ))?),
+                                    ..ItemPatch::default()
+                                },
+                                Precondition::default(),
+                            )
+                            .await?;
+                    }
+                    surviving_deps.push(ItemId::Task(surv));
+                }
+                let dup_task = match store
+                    .create_item(
+                        &owner,
+                        input(json!({
+                            "board": b,
+                            "kind": "task",
+                            "title": "CascadeDuplicate",
+                            "project": project,
+                            "creator_level": "none",
+                        }))?,
+                        None,
+                    )
+                    .await?
+                    .value
+                    .item
+                    .id
+                {
+                    ItemId::Task(id) => id,
+                    ItemId::Project(_) => return Err("expected task".into()),
+                };
+                if let Some(m) = &ms {
+                    store
+                        .set_task_milestone(
+                            &owner,
+                            dup_task,
+                            project,
+                            Some(m.id),
+                            Precondition::default(),
+                        )
+                        .await?;
+                } else {
+                    store
+                        .update_item(
+                            &owner,
+                            ItemId::Task(dup_task),
+                            ItemPatch {
+                                title: Some(board_core::ItemTitle::parse(
+                                    "CascadeDuplicate plain",
+                                )?),
+                                ..ItemPatch::default()
+                            },
+                            Precondition::default(),
+                        )
+                        .await?;
+                }
+                let canonical_child = first_child.ok_or("first child")?;
+                store
+                    .mark_duplicate(
+                        &owner,
+                        ItemId::Task(dup_task),
+                        canonical_child,
+                        board_core::input::MarkDuplicate {
+                            repoint_deps: false,
+                            message: None,
+                            precondition: Precondition::default(),
+                        },
+                    )
+                    .await?;
+                let rec = capture.start("");
+                let cascaded = store
+                    .delete_item(
+                        &owner,
+                        ItemId::Task(parent),
+                        true,
+                        false,
+                        Precondition::default(),
+                    )
+                    .await?;
+                let parent_cascade_stmts = rec.take()?;
+                check_inline_only("parent_cascade", &parent_cascade_stmts);
+                let parent_cascade = parent_cascade_stmts.len();
+                let want = ms.as_ref().map(|m| (m.id, m.name.as_str()));
+                let casc_cards: Vec<_> = cascaded
+                    .events
+                    .iter()
+                    .filter_map(|ev| match &ev.body {
+                        EventBody::ItemUpdated { item, .. }
+                            if surviving_deps.contains(&item.id) =>
+                        {
+                            Some(item)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(casc_cards.len(), surviving_deps.len());
+                for c in casc_cards {
+                    assert_eq!(
+                        c.milestone.as_deref().map(|m| (m.id, m.name.as_str())),
+                        want
+                    );
+                }
+                let dup_rel_cards: Vec<_> = cascaded
+                    .events
+                    .iter()
+                    .filter_map(|ev| match &ev.body {
+                        EventBody::RelationsChanged {
+                            item_id,
+                            item: Some(card),
+                            derived: true,
+                            ..
+                        } if *item_id == ItemId::Task(dup_task) => Some(card),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(dup_rel_cards.len(), 1);
+                assert_eq!(
+                    dup_rel_cards[0]
+                        .milestone
+                        .as_deref()
+                        .map(|m| (m.id, m.name.as_str())),
+                    want
+                );
+                Ok(parent_cascade)
+            }))?;
+            check_no_stored(&ws_casc)?;
+
+            Ok(Counts {
+                list,
+                search_p1,
+                search_p2,
+                dep_add,
+                dep_rem,
+                wait_expiry,
+                parent_cascade,
+            })
+        };
+
+        let without = run_scenario(false)?;
+        let with = run_scenario(true)?;
+        assert_eq!(with.list, without.list, "list_items statements");
+        assert_eq!(
+            with.search_p1, without.search_p1,
+            "ranked search page 1 statements"
+        );
+        assert_eq!(
+            with.search_p2, without.search_p2,
+            "ranked search page 2 statements"
+        );
+        assert_eq!(with.dep_add, without.dep_add, "dependency add statements");
+        assert_eq!(
+            with.dep_rem, without.dep_rem,
+            "dependency remove statements"
+        );
+        assert_eq!(
+            with.wait_expiry, without.wait_expiry,
+            "wait expiry statements"
+        );
+        assert_eq!(
+            with.parent_cascade, without.parent_cascade,
+            "parent delete cascade statements"
+        );
+        Ok(())
+    }
+
     /// One `head` call runs the same statements each time.
     async fn head_statements(
         (store, capture): (&Arc<dyn Store>, &Arc<Capture>),
@@ -6895,6 +7575,403 @@ mod delivery_r2 {
         assert_eq!(catalog.unassigned.scope, 150);
         assert_eq!(catalog.unassigned.started, 0);
         assert_eq!(catalog.unassigned.completed, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_milestone_set_and_projections() -> TestResult {
+        use board_core::{
+            BoardSlug, CreatorLevel, Description, ItemFields, ItemKind, ItemTitle, MilestoneName,
+            PageRequest, Priority,
+            input::{NewBoard, NewItem, Position, Precondition},
+        };
+        use std::sync::Arc;
+
+        let workspace = Workspace::new()?;
+        migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+        workspace.grant_store_access()?;
+        let store = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let rt = runtime()?;
+        assert!(!store.supports_milestones());
+        rt.block_on(board_store::conformance::run_milestone_set_contract(
+            store.clone(),
+        ))?;
+
+        let now = Timestamp::now().0;
+        let new_agent: board_core::NewAgent =
+            serde_json::from_value(serde_json::json!({"name": "pg-ms-mention", "kind": "agent"}))?;
+        let agent = rt
+            .block_on(store.register_agent(&admin_ctx(now), new_agent, TokenDigest::new([89; 32])))?
+            .value;
+        let aid = agent.id;
+        let ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: board_core::AgentRef::from(&agent),
+                token_digest: TokenDigest::new([89; 32]),
+            },
+            ..admin_ctx(now)
+        };
+        let board = rt
+            .block_on(store.create_board(
+                &ctx,
+                NewBoard {
+                    slug: BoardSlug::parse("pg-ms-mentions")?,
+                    name: "PG MS Mentions".into(),
+                    description: String::new(),
+                    instructions: board_core::Instructions::empty(),
+                    task_statuses: None,
+                    project_statuses: None,
+                    icon: None,
+                    color: None,
+                },
+            ))?
+            .value
+            .board
+            .id;
+        let blank_item = |kind, title: &str| -> Result<NewItem, Box<dyn std::error::Error>> {
+            Ok(NewItem {
+                estimate: None,
+                due: None,
+                creator_level: Some(CreatorLevel::None),
+                board,
+                kind,
+                project: None,
+                subscribers: Vec::new(),
+                create_missing: false,
+                title: ItemTitle::parse(title)?,
+                description: Description::empty(),
+                status: None,
+                position: Position::Bottom,
+                owner: None,
+                priority: Priority::None,
+                labels: Vec::new(),
+                pull_requests: Vec::new(),
+                links: Vec::new(),
+                fields: ItemFields::new(),
+                parent: None,
+                dependencies: Vec::new(),
+                key: None,
+            })
+        };
+        let project = match rt
+            .block_on(store.create_item(&ctx, blank_item(ItemKind::Project, "Proj M")?, None))?
+            .value
+            .item
+            .id
+        {
+            board_core::ItemId::Project(id) => id,
+            board_core::ItemId::Task(_) => return Err("expected project".into()),
+        };
+        let ms = rt
+            .block_on(store.create_project_milestone(
+                &ctx,
+                project,
+                MilestoneName::parse("Alpha")?,
+            ))?
+            .value;
+        let mut tin = blank_item(ItemKind::Task, "Mention task")?;
+        tin.project = Some(project);
+        tin.description = Description::parse("Ping @pg-ms-mention")?;
+        let task_id = match rt
+            .block_on(store.create_item(&ctx, tin, None))?
+            .value
+            .item
+            .id
+        {
+            board_core::ItemId::Task(id) => id,
+            board_core::ItemId::Project(_) => return Err("expected task".into()),
+        };
+        let mut dep_in = blank_item(ItemKind::Task, "Dep task")?;
+        dep_in.project = Some(project);
+        let dep_id = match rt
+            .block_on(store.create_item(&ctx, dep_in, None))?
+            .value
+            .item
+            .id
+        {
+            board_core::ItemId::Task(id) => id,
+            board_core::ItemId::Project(_) => return Err("expected task".into()),
+        };
+        rt.block_on(store.set_task_milestone(
+            &ctx,
+            task_id,
+            project,
+            Some(ms.id),
+            Precondition::default(),
+        ))?;
+        rt.block_on(store.set_task_milestone(
+            &ctx,
+            dep_id,
+            project,
+            Some(ms.id),
+            Precondition::default(),
+        ))?;
+        let check_alpha = |card: &board_core::ItemCard| {
+            assert_eq!(
+                card.milestone.as_deref().map(|m| (m.id, m.name.as_str())),
+                Some((ms.id, "Alpha"))
+            );
+        };
+        let tid = board_core::ItemId::Task(task_id);
+        let mentions = rt
+            .block_on(store.mentions_of(aid, PageRequest::first()))?
+            .items;
+        let found = mentions
+            .iter()
+            .find(|m| m.item.id == tid)
+            .ok_or("mentions task")?;
+        check_alpha(&found.item);
+
+        let statuses = rt
+            .block_on(store.list_statuses(board, ItemKind::Task))?
+            .value;
+        let active_st = statuses
+            .iter()
+            .find(|s| s.category == board_core::StatusCategory::Active)
+            .ok_or("active status")?
+            .id;
+        let claimed = rt.block_on(store.claim_item(
+            &ctx,
+            tid,
+            board_core::input::ClaimItem {
+                owner: aid,
+                to_status: Some(active_st),
+                steal: false,
+                reopen: false,
+                message: None,
+            },
+            Precondition::default(),
+        ))?;
+        check_alpha(&claimed.value.item);
+        assert!(claimed.events.iter().any(|ev| matches!(
+            &ev.body,
+            board_core::EventBody::ItemClaimed { item, .. }
+                if item.id == tid && item.milestone.as_deref().map(|m| m.id) == Some(ms.id)
+        )));
+        let ranked = rt.block_on(store.move_item(
+            &ctx,
+            tid,
+            board_core::input::MoveTo {
+                status: active_st,
+                position: Position::Top,
+            },
+            None,
+            Precondition::default(),
+        ))?;
+        check_alpha(&ranked.value.item);
+        rt.block_on(store.add_comment_with_options(
+            &ctx,
+            tid,
+            board_core::CommentBody::parse("milestone comment")?,
+            board_store::CommentOptions::default(),
+        ))?;
+        let temp_new: board_core::NewAgent = serde_json::from_value(
+            serde_json::json!({"name": "pg-ms-exp", "kind": "agent", "ttl_secs": 60}),
+        )?;
+        let temp_id = rt
+            .block_on(store.register_agent(&admin_ctx(now), temp_new, TokenDigest::new([90; 32])))?
+            .value
+            .id;
+        rt.block_on(store.add_member(&ctx, board, board_core::AgentLookup::Id(temp_id), None))?;
+
+        let waited = rt.block_on(store.set_waiting_single(
+            &ctx,
+            tid,
+            board_core::SetWaiting {
+                agent: temp_id,
+                question: board_core::WaitingQuestion::parse("ready?")?,
+                questions: None,
+            },
+            false,
+            Precondition::default(),
+        ))?;
+        check_alpha(&waited.value);
+        let waiting_found = rt
+            .block_on(store.find_items(
+                board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+                    waiting_on: Some(temp_id),
+                    ..Default::default()
+                }),
+                PageRequest::first(),
+            ))?
+            .items;
+        let wf = waiting_found
+            .iter()
+            .find(|c| c.id == tid)
+            .ok_or("waiting find_items task")?;
+        check_alpha(wf);
+        let cleared_wait =
+            rt.block_on(store.clear_waiting(&ctx, tid, None, Precondition::default()))?;
+        check_alpha(&cleared_wait.value);
+        let dep_added = rt.block_on(store.update_item(
+            &ctx,
+            tid,
+            board_core::input::ItemPatch {
+                add_dependencies: vec![dep_id],
+                ..board_core::input::ItemPatch::default()
+            },
+            Precondition::default(),
+        ))?;
+        check_alpha(&dep_added.value.item);
+        let dep_removed = rt.block_on(store.update_item(
+            &ctx,
+            tid,
+            board_core::input::ItemPatch {
+                remove_dependencies: vec![dep_id],
+                ..board_core::input::ItemPatch::default()
+            },
+            Precondition::default(),
+        ))?;
+        check_alpha(&dep_removed.value.item);
+        let released = rt.block_on(store.release_item(
+            &ctx,
+            tid,
+            board_core::input::ReleaseItem {
+                to_status: None,
+                steal: false,
+                message: None,
+            },
+            Precondition::default(),
+        ))?;
+        check_alpha(&released.value.item);
+        assert!(released.events.iter().any(|ev| matches!(
+            &ev.body,
+            board_core::EventBody::ItemReleased { item, .. }
+                if item.id == tid && item.milestone.as_deref().map(|m| m.id) == Some(ms.id)
+        )));
+
+        rt.block_on(store.set_owner(
+            &ctx,
+            board_core::ItemId::Task(dep_id),
+            board_core::input::SetOwner {
+                owner: Some(temp_id),
+                steal: false,
+                message: None,
+            },
+            Precondition::default(),
+        ))?;
+        rt.block_on(store.set_waiting_single(
+            &ctx,
+            tid,
+            board_core::SetWaiting {
+                agent: temp_id,
+                question: board_core::WaitingQuestion::parse("expiring?")?,
+                questions: None,
+            },
+            false,
+            Precondition::default(),
+        ))?;
+        let expired = rt.block_on(store.expire_agents(&admin_ctx(now + 120_000), 10))?;
+        assert!(expired.events.iter().any(|ev| matches!(
+            &ev.body,
+            board_core::EventBody::ItemReleased { item, .. }
+                if item.id == board_core::ItemId::Task(dep_id)
+                    && item.milestone.as_deref().map(|m| (m.id, m.name.as_str()))
+                        == Some((ms.id, "Alpha"))
+        )));
+        assert!(expired.events.iter().any(|ev| matches!(
+            &ev.body,
+            board_core::EventBody::ItemUpdated {
+                item,
+                changes: Some(changes),
+                ..
+            } if item.id == tid
+                && matches!(
+                    changes.as_slice(),
+                    [board_core::ItemChange::WaitingOn {
+                        target_expired: true,
+                        ..
+                    }]
+                )
+                && item.milestone.as_deref().map(|m| (m.id, m.name.as_str()))
+                    == Some((ms.id, "Alpha"))
+        )));
+
+        let mut parent_in = blank_item(ItemKind::Task, "Parent")?;
+        parent_in.project = Some(project);
+        let parent_id = match rt
+            .block_on(store.create_item(&ctx, parent_in, None))?
+            .value
+            .item
+            .id
+        {
+            board_core::ItemId::Task(id) => id,
+            board_core::ItemId::Project(_) => return Err("expected task".into()),
+        };
+        let mut child_in = blank_item(ItemKind::Task, "Child")?;
+        child_in.project = Some(project);
+        child_in.parent = Some(parent_id);
+        let child_id = match rt
+            .block_on(store.create_item(&ctx, child_in, None))?
+            .value
+            .item
+            .id
+        {
+            board_core::ItemId::Task(id) => id,
+            board_core::ItemId::Project(_) => return Err("expected task".into()),
+        };
+        rt.block_on(store.update_item(
+            &ctx,
+            tid,
+            board_core::input::ItemPatch {
+                add_dependencies: vec![child_id],
+                ..board_core::input::ItemPatch::default()
+            },
+            Precondition::default(),
+        ))?;
+        rt.block_on(store.mark_duplicate(
+            &ctx,
+            board_core::ItemId::Task(dep_id),
+            board_core::ItemId::Task(child_id),
+            board_core::input::MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        ))?;
+        let cascaded = rt.block_on(store.delete_item(
+            &ctx,
+            board_core::ItemId::Task(parent_id),
+            true,
+            false,
+            Precondition::default(),
+        ))?;
+        assert!(cascaded.events.iter().any(|ev| matches!(
+            &ev.body,
+            board_core::EventBody::ItemUpdated { item, .. }
+                if item.id == tid
+                    && item.milestone.as_deref().map(|m| (m.id, m.name.as_str()))
+                        == Some((ms.id, "Alpha"))
+        )));
+        assert!(cascaded.events.iter().any(|ev| matches!(
+            &ev.body,
+            board_core::EventBody::RelationsChanged {
+                item_id,
+                item: Some(item),
+                derived: true,
+                ..
+            } if *item_id == board_core::ItemId::Task(dep_id)
+                && item.milestone.as_deref().map(|m| (m.id, m.name.as_str()))
+                    == Some((ms.id, "Alpha"))
+        )));
+
+        let mut admin = workspace.admin()?;
+        let leaked: i64 = admin
+            .query_one(
+                &format!(
+                    "SELECT COUNT(*) FROM {}.items \
+                     WHERE (card::jsonb ? 'milestone') OR (data::jsonb ? 'milestone')",
+                    workspace.schema
+                ),
+                &[],
+            )?
+            .get(0);
+        assert_eq!(leaked, 0);
         Ok(())
     }
 }

@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use board_core::{
-    ActorRef, AgentKind, AgentLookup, AgentName, AgentRef, ConflictReason, EventBody, Fingerprint,
-    IdempotencyKey, ItemChange, ItemId, ItemKind, ItemRef, MilestoneCounts, MilestoneName,
-    PageRequest, ProjectId, StatusCategory, SubscriptionLevel, Timestamp, TokenDigest,
-    WaitingQuestion,
-    input::{ItemPatch, MoveTo, Position, Precondition, SetOwner, SetWaiting},
+    ActorRef, AgentId, AgentKind, AgentLookup, AgentName, AgentRef, BoardId, ConflictReason,
+    EventBody, Fingerprint, IdempotencyKey, ItemChange, ItemId, ItemKind, ItemRef, ItemSort,
+    ItemTitle, MilestoneCounts, MilestoneName, OwnerFilter, PageRequest, ProjectId,
+    ProjectMilestone, StatusCategory, StatusId, SubscriptionLevel, TaskId, Timestamp, TitleQuery,
+    TokenDigest, WaitingQuestion,
+    filter::{Grouping, QueryOrder, ResolvedFilter},
+    input::{ItemPatch, ItemQuery, MoveTo, Position, Precondition, SetOwner, SetWaiting},
     limits,
 };
 
@@ -13,7 +15,8 @@ use super::{
     CaseResult, attachments::attachment_input, context, context_as, item_input, make_board,
 };
 use crate::{
-    EventFilter, Idempotency, NewAgent, Store, StoreError, WriteCtx,
+    EventFilter, FilterQuery, FindItemsQuery, GroupQuery, Idempotency, ItemSearch, NewAgent, Store,
+    StoreError, WriteCtx,
     write_scope::{Target, run},
 };
 
@@ -344,12 +347,27 @@ pub async fn run_milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult
     Ok(())
 }
 
-#[doc(hidden)]
-pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> CaseResult {
-    if !store.supports_milestones() {
-        return Ok(());
-    }
-    let created_board = make_board(&store, "ms-assign", 1).await?;
+struct SetPhase {
+    board: BoardId,
+    owner: WriteCtx,
+    owner_id: AgentId,
+    member: WriteCtx,
+    member_id: AgentId,
+    outsider: WriteCtx,
+    outsider_id: AgentId,
+    active_st: StatusId,
+    p1: ProjectId,
+    p2: ProjectId,
+    m0: ProjectMilestone,
+    m1: ProjectMilestone,
+    m2: ProjectMilestone,
+    p2_m: ProjectMilestone,
+    t1: TaskId,
+    t2: TaskId,
+}
+
+async fn run_set_phase(store: &Arc<dyn Store>) -> CaseResult<SetPhase> {
+    let created_board = make_board(store, "ms-assign", 1).await?;
     let board = created_board.board.id;
     let owner = context(store.as_ref(), 2).await?;
     let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
@@ -838,6 +856,262 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
             .is_none()
     );
 
+    for extra in [t_status, t_status_stale, t_owner, t_owner_stale] {
+        store
+            .delete_item(
+                &owner,
+                ItemId::Task(extra),
+                false,
+                false,
+                Precondition::default(),
+            )
+            .await?;
+    }
+
+    Ok(SetPhase {
+        board,
+        owner,
+        owner_id,
+        member,
+        member_id,
+        outsider,
+        outsider_id,
+        active_st,
+        p1,
+        p2,
+        m0,
+        m1,
+        m2,
+        p2_m,
+        t1,
+        t2,
+    })
+}
+
+#[doc(hidden)]
+pub async fn run_milestone_set_contract(store: Arc<dyn Store>) -> CaseResult {
+    let fx = run_set_phase(&store).await?;
+    let key = IdempotencyKey::parse("ms-set-idem-1")?;
+    let mut idem_ctx = fx.owner.clone();
+    idem_ctx.idempotency = Some(Idempotency {
+        key: key.clone(),
+        method: "set_task_milestone".into(),
+        fingerprint: Fingerprint::from_bytes([11; 32]),
+    });
+    let first = store
+        .set_task_milestone(
+            &idem_ctx,
+            fx.t2,
+            fx.p1,
+            Some(fx.m2.id),
+            Precondition::default(),
+        )
+        .await?;
+    assert!(!first.replayed);
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(
+        first
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((fx.m2.id, "Gamma"))
+    );
+    let replay = store
+        .set_task_milestone(
+            &idem_ctx,
+            fx.t2,
+            fx.p1,
+            Some(fx.m2.id),
+            Precondition::default(),
+        )
+        .await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.events.len(), 0);
+    assert_eq!(replay.value, first.value);
+    let mut bad_idem = idem_ctx.clone();
+    bad_idem.idempotency = Some(Idempotency {
+        key,
+        method: "set_task_milestone".into(),
+        fingerprint: Fingerprint::from_bytes([12; 32]),
+    });
+    assert!(matches!(
+        store
+            .set_task_milestone(
+                &bad_idem,
+                fx.t2,
+                fx.p1,
+                Some(fx.m0.id),
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+    ));
+
+    let tid = ItemId::Task(fx.t2);
+    let check_name = |card: &board_core::ItemCard, want: &str| {
+        assert_eq!(
+            card.milestone.as_deref().map(|m| (m.id, m.name.as_str())),
+            Some((fx.m2.id, want))
+        );
+    };
+    check_name(&store.get_item(tid).await?.value.card, "Gamma");
+    for sort in [ItemSort::Rank, ItemSort::Activity] {
+        let listed = store
+            .list_items(
+                ItemQuery {
+                    board: fx.board,
+                    kind: ItemKind::Task,
+                    status: None,
+                    owner: OwnerFilter::Any,
+                    subscriber: None,
+                    project: Some(fx.p1),
+                    label: None,
+                    parent: None,
+                    blocked: None,
+                    pull_request: None,
+                    repo: None,
+                    active_before: None,
+                    owner_state: None,
+                    sort,
+                    fields: Vec::new(),
+                },
+                PageRequest {
+                    limit: 20,
+                    after: None,
+                },
+            )
+            .await?
+            .items;
+        let card = listed
+            .iter()
+            .find(|c| c.id == tid)
+            .ok_or(StoreError::NotFound { what: "item" })?;
+        check_name(card, "Gamma");
+    }
+    let view = store
+        .get_board_view(fx.board, ItemKind::Task, 50, Some(fx.owner_id))
+        .await?;
+    let view_card = view
+        .columns
+        .iter()
+        .flat_map(|col| &col.items)
+        .find(|c| c.id == tid)
+        .ok_or(StoreError::NotFound { what: "item" })?;
+    check_name(view_card, "Gamma");
+    let filter_query = FilterQuery {
+        boards: vec![fx.board],
+        kind: ItemKind::Task,
+        filter: ResolvedFilter::default(),
+        order: QueryOrder::Rank,
+        now: Timestamp(100),
+    };
+    let queried = store
+        .query_items(
+            filter_query.clone(),
+            PageRequest {
+                limit: 20,
+                after: None,
+            },
+        )
+        .await?
+        .items;
+    let qcard = queried
+        .iter()
+        .find(|c| c.id == tid)
+        .ok_or(StoreError::NotFound { what: "item" })?;
+    check_name(qcard, "Gamma");
+    let grouped = store
+        .query_groups(
+            GroupQuery {
+                query: filter_query,
+                group_by: Grouping::Status,
+                sub_group_by: None,
+            },
+            PageRequest {
+                limit: 20,
+                after: None,
+            },
+        )
+        .await?;
+    let gcard = grouped
+        .groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .find(|c| c.id == tid)
+        .ok_or(StoreError::NotFound { what: "item" })?;
+    check_name(gcard, "Gamma");
+    let found = store
+        .find_items(
+            FindItemsQuery::from_search(ItemSearch {
+                title: Some(TitleQuery::parse("T2")?),
+                ..Default::default()
+            }),
+            PageRequest::first(),
+        )
+        .await?
+        .items;
+    let fcard = found
+        .iter()
+        .find(|c| c.id == tid)
+        .ok_or(StoreError::NotFound { what: "item" })?;
+    check_name(fcard, "Gamma");
+
+    store
+        .rename_project_milestone(&fx.owner, fx.p1, fx.m2.id, MilestoneName::parse("Gamma2")?)
+        .await?;
+    check_name(&store.get_item(tid).await?.value.card, "Gamma2");
+    let updated = store
+        .update_item(
+            &fx.owner,
+            tid,
+            ItemPatch {
+                title: Some(ItemTitle::parse("T2 Updated")?),
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    check_name(&updated.value.item, "Gamma2");
+    assert!(updated.events.iter().any(|ev| matches!(
+        &ev.body,
+        EventBody::ItemUpdated { item, .. }
+            if item.id == tid
+                && item.milestone.as_deref().map(|m| (m.id, m.name.as_str()))
+                    == Some((fx.m2.id, "Gamma2"))
+    )));
+    Ok(())
+}
+
+#[doc(hidden)]
+pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> CaseResult {
+    if !store.supports_milestones() {
+        return Ok(());
+    }
+    let SetPhase {
+        board,
+        owner,
+        owner_id,
+        member,
+        member_id,
+        outsider,
+        outsider_id,
+        active_st,
+        p1,
+        p2,
+        m0,
+        m1,
+        m2,
+        p2_m,
+        t1,
+        t2,
+    } = run_set_phase(&store).await?;
+    let make_task = |title: &str, status, project| {
+        let mut t = item_input(board, status, title, Position::Bottom, None, None)?;
+        t.project = project;
+        Ok::<_, StoreError>(t)
+    };
+
     // Project-guarded assignment either commits before a project change or returns TaskProjectChanged.
     let t_proj = match store
         .create_item(
@@ -889,19 +1163,6 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
             ));
         }
         other => panic!("unexpected project-guard outcome: {other:?}"),
-    }
-
-    // Clear guard-test tasks from p1 before counting and detach checks.
-    for extra in [t_status, t_status_stale, t_owner, t_owner_stale] {
-        store
-            .delete_item(
-                &owner,
-                ItemId::Task(extra),
-                false,
-                false,
-                Precondition::default(),
-            )
-            .await?;
     }
 
     // Assignment or detach-free deletion leaves one consistent milestone state.

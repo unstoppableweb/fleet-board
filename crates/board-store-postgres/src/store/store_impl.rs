@@ -15,8 +15,8 @@ use board_core::{
     Event, Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind,
     ItemRef, Label, LabelId, LabelRef, MentionListItem, MilestoneCatalog, MilestoneId,
     MilestoneName, NewAgent, Page, PageRequest, ProjectId, ProjectMilestone, RelationRecord,
-    Status, StatusId, StatusMessage, StatusRef, StoreId, Timestamp, TokenDigest, WikiLimits,
-    WikiPath,
+    Status, StatusId, StatusMessage, StatusRef, StoreId, TaskId, Timestamp, TokenDigest,
+    WikiLimits, WikiPath,
     id::WikiPageId,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
@@ -1384,6 +1384,7 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn create_project_milestone(&self, ctx: &WriteCtx, p: ProjectId, n: MilestoneName) -> Result<Written<ProjectMilestone>> { self.write(ctx, (p, n), items::create_project_milestone).await }
     #[rustfmt::skip]    async fn rename_project_milestone(&self, ctx: &WriteCtx, p: ProjectId, id: MilestoneId, n: MilestoneName) -> Result<Written<ProjectMilestone>> { self.write(ctx, (p, id, n), items::rename_project_milestone).await }
     #[rustfmt::skip]    async fn reorder_project_milestones(&self, ctx: &WriteCtx, p: ProjectId, o: Vec<MilestoneId>, if_o: Option<Vec<MilestoneId>>) -> Result<Written<Vec<ProjectMilestone>>> { self.write(ctx, (p, o, if_o), items::reorder_project_milestones).await }
+    #[rustfmt::skip]    async fn set_task_milestone(&self, ctx: &WriteCtx, t: TaskId, p: ProjectId, m: Option<MilestoneId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (t, p, m, pre), items::set_task_milestone).await }
     #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backups")) }
 }
 

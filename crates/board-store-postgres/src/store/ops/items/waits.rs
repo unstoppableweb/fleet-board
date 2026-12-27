@@ -15,7 +15,7 @@ use super::{
 };
 use crate::store::{
     Conn, Mutation, Result,
-    db::{EVENT_COLUMNS, col, decode, encode, event, head, integer, invalid},
+    db::{EVENT_COLUMNS, col, decode, encode, event, head, integer, invalid, item_json},
     notify::Notice,
     ops::join,
 };
@@ -1057,9 +1057,12 @@ pub(in crate::store) fn mark_expired_waits(
             continue;
         };
         let stored = m.c.row(
-            "SELECT i.card,i.data,i.board_id,i.waiting_on,i.waiting_by,i.waiting_question,\
-                    i.waiting_since,b.slug \
-             FROM @.items i JOIN @.boards b ON b.id=i.board_id WHERE i.id=$1",
+            &format!(
+                "SELECT {},i.data,i.board_id,i.waiting_on,i.waiting_by,i.waiting_question,\
+                        i.waiting_since,b.slug \
+                 FROM @.items i JOIN @.boards b ON b.id=i.board_id WHERE i.id=$1",
+                item_json("i", "card")
+            ),
             &[&item_id.to_string()],
         )?;
         let Ok(mut card) = col::<&str>(&stored, 0).and_then(decode::<ItemCard>) else {
@@ -1113,7 +1116,9 @@ pub(in crate::store) fn mark_expired_waits(
                 entry.target_expired = true;
             }
         }
-        let Ok(encoded_card) = encode(&card) else {
+        let mut stored_card = card.clone();
+        stored_card.milestone = None;
+        let Ok(encoded_card) = encode(&stored_card) else {
             skips[2] += 1;
             continue;
         };

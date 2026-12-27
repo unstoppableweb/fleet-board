@@ -60,7 +60,7 @@ pub(in crate::store) use history::{
 };
 pub(in crate::store) use milestones::{
     create_project_milestone, list_project_milestones, rename_project_milestone,
-    reorder_project_milestones,
+    reorder_project_milestones, set_task_milestone,
 };
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
@@ -87,7 +87,7 @@ use board_store::StoreError;
 use postgres::types::ToSql;
 
 use super::{Conn, Mutation, Result};
-use crate::store::db::{col, decode, encode, enum_text, integer, invalid, json_error};
+use crate::store::db::{col, decode, encode, enum_text, integer, invalid, item_json, json_error};
 
 type Bound = Vec<Box<dyn ToSql + Sync + Send>>;
 
@@ -210,6 +210,7 @@ fn replace<T: Default + PartialEq>(
 fn stored(t: &ItemDetail) -> Result<(String, String)> {
     let mut stored = t.clone();
     stored.card.status_category = None;
+    stored.card.milestone = None;
     stored.mentions.clear();
     stored.dependencies.clear();
     stored.dependents.clear();
@@ -1085,19 +1086,20 @@ fn linked(c: &mut Conn<'_, '_>, status: StatusId) -> Result<Vec<ItemId>> {
 /// The stored items of `ids`, in that order, with their status category.
 pub(super) fn load_many(c: &mut Conn<'_, '_>, ids: &[ItemId]) -> Result<Vec<ItemDetail>> {
     let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
-    c.rows(
-        "SELECT i.data,s.category FROM @.items i JOIN @.statuses s ON s.id=i.status_id \
-         WHERE i.id=ANY($1::text[]) ORDER BY array_position($1::text[],i.id)",
-        &[&ids],
-    )?
-    .iter()
-    .map(|row| {
-        let mut t: ItemDetail = decode(col(row, 0)?)?;
-        let category = serde_json::Value::String(col(row, 1)?);
-        t.card.status_category = Some(serde_json::from_value(category).map_err(json_error)?);
-        Ok(t)
-    })
-    .collect()
+    let data = item_json("i", "data");
+    let sql = format!(
+        "SELECT {data},s.category FROM @.items i JOIN @.statuses s ON s.id=i.status_id \
+         WHERE i.id=ANY($1::text[]) ORDER BY array_position($1::text[],i.id)"
+    );
+    c.rows(&sql, &[&ids])?
+        .iter()
+        .map(|row| {
+            let mut t: ItemDetail = decode(col(row, 0)?)?;
+            let category = serde_json::Value::String(col(row, 1)?);
+            t.card.status_category = Some(serde_json::from_value(category).map_err(json_error)?);
+            Ok(t)
+        })
+        .collect()
 }
 
 /// Writes the status, rank, times, version, dependency and item counters
@@ -1357,7 +1359,8 @@ pub(in crate::store) fn release_owned_items(
     reason: board_core::HandOffReason,
     detail: Option<board_core::ReleaseDetail>,
 ) -> Result<()> {
-    let rows = m.c.rows(
+    let card = item_json("i", "card");
+    let sql = format!(
         "WITH old AS (SELECT i.id,i.card::jsonb->'owner' AS owner FROM @.items i WHERE i.owner=$1 \
          AND ($2::text IS NULL OR (i.board_id=$2 AND EXISTS(SELECT 1 FROM @.statuses s \
          WHERE s.id=i.status_id AND s.category<>'done'))) FOR UPDATE) \
@@ -1366,8 +1369,15 @@ pub(in crate::store) fn release_owned_items(
          ||jsonb_build_object('version',i.version+1,'updated_at',$3::int8))::text,\
          data=(i.data::jsonb-'owner'-'claimed_at'-'owner_active_at'\
          ||jsonb_build_object('version',i.version+1,'updated_at',$3::int8))::text FROM old WHERE i.id=old.id \
-         RETURNING i.card,old.owner::text,(SELECT category FROM @.statuses s WHERE s.id=i.status_id)",
-        &[&owner.to_string(), &board.map(|b| b.to_string()), &m.ctx.now.0],
+         RETURNING {card},old.owner::text,(SELECT category FROM @.statuses s WHERE s.id=i.status_id)"
+    );
+    let rows = m.c.rows(
+        &sql,
+        &[
+            &owner.to_string(),
+            &board.map(|b| b.to_string()),
+            &m.ctx.now.0,
+        ],
     )?;
     let mut released = Vec::with_capacity(rows.len());
     for row in &rows {

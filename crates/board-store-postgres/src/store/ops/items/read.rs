@@ -8,7 +8,7 @@ use board_store::{BoardColumn, BoardView, Snapshot, StoreError};
 use super::{Query, cards, deps, load, relations, subscribers};
 use crate::store::{
     Conn, Result,
-    db::{col, enum_text, head, integer, invalid, json_error, unsigned},
+    db::{col, enum_text, head, integer, invalid, item_json, json_error, unsigned},
     ops::{labels, page, statuses, token},
 };
 
@@ -381,10 +381,11 @@ pub(in crate::store) fn list_items(
         if q.status.is_some_and(|id| status.id != id) {
             continue;
         }
-        let mut query = Query::new(
-            "SELECT items.card,s.category FROM @.items items JOIN @.statuses s \
+        let mut query = Query::new(&format!(
+            "SELECT {},s.category FROM @.items items JOIN @.statuses s \
              ON s.id=items.status_id WHERE items.board_id=$1 AND items.status_id=$2",
-        );
+            item_json("items", "card")
+        ));
         query.params.push(Box::new(q.board.to_string()));
         query.params.push(Box::new(status.id.to_string()));
         filters(c, (q, member), &mut query)?;
@@ -420,10 +421,11 @@ fn ordered(
     // The order of the `items_board_kind_activity` index.
     const ACTIVITY_ORDER: &str = "(items.owner_active_at IS NULL) NULLS FIRST,\
         COALESCE(items.owner_active_at,9223372036854775807) NULLS FIRST,items.id";
-    let mut query = Query::new(
-        "SELECT items.card,s.category FROM @.items items JOIN @.statuses s ON s.id=items.status_id \
+    let mut query = Query::new(&format!(
+        "SELECT {},s.category FROM @.items items JOIN @.statuses s ON s.id=items.status_id \
          WHERE items.board_id=$1 AND items.kind=$2",
-    );
+        item_json("items", "card")
+    ));
     query.params.push(Box::new(q.board.to_string()));
     query.params.push(Box::new(enum_text(&q.kind)?));
     if let Some(status) = q.status {
@@ -498,13 +500,14 @@ pub(in crate::store) fn board_view(
         limit: per_status,
         after: None,
     };
+    let card_sql = format!(
+        "SELECT {},s.category FROM @.items i JOIN @.statuses s ON s.id=i.status_id \
+         WHERE i.status_id=$1 ORDER BY i.rank,i.id LIMIT $2",
+        item_json("i", "card")
+    );
     for status in statuses(c, board, kind)? {
         let id = status.id.to_string();
-        let rows = c.rows(
-            "SELECT i.card,s.category FROM @.items i JOIN @.statuses s ON s.id=i.status_id \
-             WHERE i.status_id=$1 ORDER BY i.rank,i.id LIMIT $2",
-            &[&id, &i64::from(per_status + 1)],
-        )?;
+        let rows = c.rows(&card_sql, &[&id, &i64::from(per_status + 1)])?;
         let total: i64 = col(
             &c.row("SELECT count(*) FROM @.items WHERE status_id=$1", &[&id])?,
             0,

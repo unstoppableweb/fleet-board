@@ -20,7 +20,8 @@ use super::{Query, member_item};
 use crate::store::{
     Conn, Result,
     db::{
-        EVENT_COLUMNS, check_cursor, col, decode, encode, event, head, integer, invalid, json_error,
+        EVENT_COLUMNS, check_cursor, col, decode, encode, event, head, integer, invalid, item_json,
+        json_error,
     },
     ops::{page, token},
 };
@@ -1666,13 +1667,16 @@ pub(in crate::store) fn mentions_of(
         query.bind(",?::text)))", source);
     }
     query.bind(
-        " ORDER BY created_at DESC,item,start,source_kind,source_id LIMIT ?) \
-         SELECT i.card,i.id,s.category,src.source_kind,src.source_id,src.start,src.created_at,a.data \
-         FROM page src JOIN @.items i ON i.id=src.item JOIN @.statuses s ON s.id=i.status_id \
-         LEFT JOIN @.comments c ON c.id=src.source_id AND src.source_kind='comment' \
-         LEFT JOIN @.mention_sources ms ON ms.item=src.item AND ms.source_kind=src.source_kind \
-         LEFT JOIN @.agents a ON a.id=COALESCE(c.author,ms.saved_by) \
-         ORDER BY src.created_at DESC,src.item,src.start,src.source_kind,src.source_id",
+        &format!(
+            " ORDER BY created_at DESC,item,start,source_kind,source_id LIMIT ?) \
+             SELECT {},i.id,s.category,src.source_kind,src.source_id,src.start,src.created_at,a.data \
+             FROM page src JOIN @.items i ON i.id=src.item JOIN @.statuses s ON s.id=i.status_id \
+             LEFT JOIN @.comments c ON c.id=src.source_id AND src.source_kind='comment' \
+             LEFT JOIN @.mention_sources ms ON ms.item=src.item AND ms.source_kind=src.source_kind \
+             LEFT JOIN @.agents a ON a.id=COALESCE(c.author,ms.saved_by) \
+             ORDER BY src.created_at DESC,src.item,src.start,src.source_kind,src.source_id",
+            item_json("i", "card")
+        ),
         i64::from(request.limit) + 1,
     );
     let rows = query.rows(c)?;
