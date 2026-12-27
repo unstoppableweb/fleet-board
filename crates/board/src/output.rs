@@ -303,7 +303,13 @@ fn marks(
     };
     let estimate = estimate_label(item, board.map(|b| &b["board"]));
     let due = due_label(item, today);
-    format!("{estimate}{due}{owner}{prs}{blocked}{waiting}")
+    let mut marks = format!("{estimate}{due}{owner}{prs}{blocked}{waiting}");
+    for name in ["icon", "color"] {
+        if let Some(value) = item[name].as_str() {
+            let _ = write!(marks, " {name}={value}");
+        }
+    }
+    marks
 }
 
 fn legacy_wait(item: &Value) -> String {
@@ -1524,6 +1530,7 @@ fn item_change_detail(change: &Value) -> Option<String> {
             display_value(from),
             display_value(to)
         )),
+        "icon" | "color" => Some(format!("{} changed", text(change, "field"))),
         "description" => Some(format!(
             "description edited (revision {})",
             text(change, "revision")

@@ -7498,6 +7498,7 @@ mod delivery_r2 {
             .block_on(store.create_item(
                 &ctx,
                 NewItem {
+                    appearance: board_core::appearance::ProjectAppearance::default(),
                     estimate: None,
                     due: None,
                     creator_level: Some(CreatorLevel::None),
@@ -7635,6 +7636,7 @@ mod delivery_r2 {
             .id;
         let blank_item = |kind, title: &str| -> Result<NewItem, Box<dyn std::error::Error>> {
             Ok(NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: Some(CreatorLevel::None),

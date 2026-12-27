@@ -10,6 +10,7 @@ use std::{collections::HashSet, sync::Arc};
 type Result<T = ()> = std::result::Result<T, StoreError>;
 fn item(board: board_core::BoardId, title: &str) -> Result<NewItem> {
     Ok(NewItem {
+        appearance: board_core::appearance::ProjectAppearance::default(),
         estimate: None,
         due: None,
         creator_level: Some(board_core::CreatorLevel::None),

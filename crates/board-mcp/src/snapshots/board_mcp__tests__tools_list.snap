@@ -314,7 +314,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Create a task or project. A `key` makes the create safe to repeat: the same key returns the existing item. `due` is a date, YYYY-MM-DD.",
+    "description": "Create a task or project. Projects accept an optional icon and color. A `key` makes the create safe to repeat: the same key returns the existing item. `due` is a date, YYYY-MM-DD.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `create_item`.",
@@ -322,6 +322,13 @@ expression: listed
         "board": {
           "description": "Board id or slug.",
           "type": "string"
+        },
+        "color": {
+          "description": "An RGB hex color.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "create_missing": {
           "description": "Create missing label names in the same write.",
@@ -395,6 +402,13 @@ expression: listed
           },
           "description": "Free-form fields (at most 32).",
           "type": "object"
+        },
+        "icon": {
+          "description": "A supported Lucide icon name.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "idempotency_key": {
           "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",
@@ -1191,7 +1205,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Change an item's title, description, priority, estimate, due date, labels, links, fields, parent or dependencies. An `estimate` must be on the board's scale; `due` is a date, YYYY-MM-DD; null clears either. Guard with `if_version`, `if_status` or `if_owner`.",
+    "description": "Change an item's title, description, priority, estimate, due date, labels, links, fields, parent or dependencies. An `estimate` must be on the board's scale; `due` is a date, YYYY-MM-DD; null clears either. On a project, set icon and color or clear with null. Guard with `if_version`, `if_status` or `if_owner`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `update_item`.",
@@ -1290,6 +1304,13 @@ expression: listed
           },
           "type": "array"
         },
+        "color": {
+          "description": "New color, or null for the default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "create_missing": {
           "description": "Create missing label names in the same write.",
           "type": "boolean"
@@ -1316,6 +1337,13 @@ expression: listed
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "icon": {
+          "description": "New icon name, or null for the default.",
+          "type": [
+            "string",
             "null"
           ]
         },

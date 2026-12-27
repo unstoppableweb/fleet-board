@@ -3976,6 +3976,7 @@ impl Board {
                         (status, position, parent, dependencies)
                     };
                     let item = NewItem {
+                        appearance: params.appearance,
                         estimate: params.estimate,
                         due: params.due,
                         creator_level: params.creator_level,
@@ -4520,6 +4521,7 @@ impl Board {
                     remove_dependencies.push(self.task_ref(dependency).await?);
                 }
                 let patch = ItemPatch {
+                    appearance: params.appearance,
                     estimate: params.estimate,
                     due: params.due,
                     title: params.title,

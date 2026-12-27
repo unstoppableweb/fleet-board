@@ -71,12 +71,14 @@ const BOARD_APPEARANCE_SQL: &str = include_str!("../migrations/0013_board_appear
 const BOARD_APPEARANCE_VERSION: i64 = 13;
 const PROJECT_MILESTONES_SQL: &str = include_str!("../migrations/0014_project_milestones.sql");
 const PROJECT_MILESTONES_VERSION: i64 = 14;
+const PROJECT_APPEARANCE_SQL: &str = include_str!("../migrations/0015_project_appearance.sql");
+const PROJECT_APPEARANCE_VERSION: i64 = 15;
 
 /// Events that one scope backfill step reads.
 const EVENT_SCOPE_BATCH: usize = 1000;
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = PROJECT_MILESTONES_VERSION;
+pub const CURRENT_VERSION: i64 = PROJECT_APPEARANCE_VERSION;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -2115,6 +2117,9 @@ fn migrate_on(
         if version < PROJECT_MILESTONES_VERSION {
             transaction.batch_execute(&workspace_sql(PROJECT_MILESTONES_SQL, schema))?;
         }
+        if version < PROJECT_APPEARANCE_VERSION {
+            transaction.batch_execute(&workspace_sql(PROJECT_APPEARANCE_SQL, schema))?;
+        }
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
         if version >= 1 {
             transaction.batch_execute("SET LOCAL log_parameter_max_length_on_error = 0")?;
@@ -2516,7 +2521,7 @@ pub(crate) fn verify_schema(
     version: &str,
     meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
-    let milestones = version == PROJECT_MILESTONES_VERSION.to_string();
+    let milestones = matches!(version, "14" | "15");
     let title_fold = milestones || matches!(version, "12" | "13");
     let trgm = title_fold || version == TRGM_VERSION.to_string();
     let scope = trgm || version == EVENT_SCOPE_VERSION.to_string();
@@ -2675,6 +2680,7 @@ pub(crate) fn verify_schema(
         &[&VERSION_KEY, &meta_oid],
     )?;
     let sqlite_schema = match version {
+        "15" => "52",
         "14" => "51",
         "13" => "50",
         _ if scope => "49",

@@ -364,6 +364,7 @@ pub async fn open_child_count_contract(store: Arc<dyn Store>) -> CaseResult {
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 status: board
                     .task_statuses
                     .iter()
@@ -410,6 +411,7 @@ pub async fn open_child_count_contract(store: Arc<dyn Store>) -> CaseResult {
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 owner: ctx.actor.id(),
                 ..item_input(
                     board.board.id,

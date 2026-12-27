@@ -248,6 +248,18 @@ board project move web/phase-6 Active --message "Workers started"
 
 An identical keyed create returns the existing item with `created: false`. A key with different parameters conflicts. Keys are unique across both kinds on a board. When a task moves, its key follows it and the old `board/key` keeps resolving and stays reserved on the source board; moving that same task back is allowed. Deleting the item or the board releases its aliases. Task and project numbers share one sequence. Project deletion with tasks requires `--detach`; deleting a task with children requires `--cascade`. A task, project or board delete also removes the deleted items' text from the board's store (the title, description and its revisions, field keys and values, link titles, wait questions and answers, every comment, and for a board its name, description and instructions), with the rules of a comment delete; it cannot call back copies that already left the board.
 
+With `project.appearance`, a project can store a Lucide icon name and a hex
+color. The daemon expands `#rgb` to lowercase `#rrggbb`. Show and list
+report stored values. An absent value uses the UI default.
+
+```bash
+board project create "Release" --icon rocket --color '#abc'
+board project update web/phase-6 --icon folder --clear-color
+board project update web/phase-6 --clear-icon --color '#332288'
+```
+
+Use `--if-version` to guard a change. Omitting a flag keeps that value.
+
 ## Claim and report progress
 
 ```bash

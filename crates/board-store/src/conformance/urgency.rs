@@ -483,6 +483,7 @@ pub async fn delivery_urgency_contract(store: Arc<dyn Store>) -> CaseResult {
         .create_item(
             &at(&creator, 1_000_001),
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 creator_level: None,
                 ..item_input(own, None, "Self item", Position::default(), None, None)?
             },

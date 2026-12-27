@@ -2495,6 +2495,7 @@ mod tests {
             .map(|agent| (agent, SubscriptionLevel::All))
             .collect();
         let item = ItemCard {
+            appearance: crate::appearance::ProjectAppearance::default(),
             estimate: None,
             due: None,
             id: TaskId::new().into(),

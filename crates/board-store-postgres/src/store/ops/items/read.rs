@@ -94,7 +94,8 @@ fn ref_display(
     member: Option<AgentId>,
 ) -> Result<Option<board_core::RefItem>> {
     let row = c.opt(
-        "SELECT i.board_id,b.slug,i.number,i.kind,i.title,s.category \
+        "SELECT i.board_id,b.slug,i.number,i.kind,i.title,s.category, \
+                jsonb_build_object('icon',i.card::jsonb->'icon','color',i.card::jsonb->'color')::text \
          FROM @.items i \
          JOIN @.statuses s ON s.id=i.status_id \
          JOIN @.boards b ON b.id=i.board_id \
@@ -108,6 +109,7 @@ fn ref_display(
         return Ok(None);
     };
     Ok(Some(board_core::RefItem {
+        appearance: crate::store::db::decode(col(&row, 6)?)?,
         id,
         board_id: col::<&str>(&row, 0)?.parse().map_err(invalid)?,
         board_slug: col::<&str>(&row, 1)?

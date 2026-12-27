@@ -1342,6 +1342,8 @@ fn is_user_map(field_change: bool, key: &str, child: &Value) -> bool {
 /// question and its questions, and the mentions that its text made.
 fn scrub_item_object(map: &mut Map<String, Value>) -> bool {
     let mut changed = set_string(map, "title", DELETED_ITEM_TITLE);
+    changed |= map.remove("icon").is_some();
+    changed |= map.remove("color").is_some();
     changed |= clear_string(map, "description");
     if map
         .get("fields")
@@ -1437,6 +1439,10 @@ fn scrub_change(map: &mut Map<String, Value>) -> bool {
         "title" => {
             changed |= set_string(map, "from", DELETED_ITEM_TITLE);
             changed |= set_string(map, "to", DELETED_ITEM_TITLE);
+        }
+        "icon" | "color" => {
+            changed |= map.remove("from").is_some();
+            changed |= map.remove("to").is_some();
         }
         "fields" => {
             for key in ["set", "unset"] {

@@ -122,6 +122,9 @@ pub enum Position {
 /// Initial values for creating either kind of item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewItem {
+    /// Initial appearance for a project.
+    #[serde(flatten)]
+    pub appearance: crate::appearance::ProjectAppearance,
     /// Owning board.
     pub board: BoardId,
     /// Item kind.
@@ -188,6 +191,7 @@ pub struct NewItem {
 impl NewItem {
     /// Normalizes set-like fields and validates cross-field constraints.
     pub fn validate(mut self) -> Result<Self, CoreError> {
+        self.appearance.validate(self.kind)?;
         if self.kind == ItemKind::Unknown {
             return Err(CoreError::invalid("kind", "must be task or project"));
         }
@@ -248,6 +252,9 @@ impl NewItem {
 /// Changes to an item's editable fields. Owner/subscribers/status have dedicated methods.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemPatch {
+    /// Changes to a project's display values.
+    #[serde(flatten)]
+    pub appearance: crate::appearance::ProjectAppearancePatch,
     /// New title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<ItemTitle>,
@@ -324,7 +331,8 @@ pub struct ItemPatch {
 impl ItemPatch {
     /// Whether no fields or deltas were supplied.
     pub fn is_empty(&self) -> bool {
-        self.title.is_none()
+        self.appearance.is_empty()
+            && self.title.is_none()
             && self.description.is_none()
             && self.priority.is_none()
             && self.estimate.is_none()
@@ -811,6 +819,7 @@ mod tests {
 
     fn new_item(kind: ItemKind) -> NewItem {
         NewItem {
+            appearance: crate::appearance::ProjectAppearance::default(),
             estimate: None,
             due: None,
             creator_level: None,

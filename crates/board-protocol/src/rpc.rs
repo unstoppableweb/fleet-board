@@ -768,6 +768,9 @@ pub enum PositionParam {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateItemParams {
+    /// Project-only icon and color (feature `project.appearance`).
+    #[serde(flatten)]
+    pub appearance: board_core::appearance::ProjectAppearance,
     /// Board id or slug.
     pub board: BoardRef,
     /// Whether this is a task or project item.
@@ -1285,6 +1288,9 @@ pub struct GetBoardViewParams {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateItemParams {
+    /// Project-only icon and color (feature `project.appearance`).
+    #[serde(flatten)]
+    pub appearance: board_core::appearance::ProjectAppearancePatch,
     /// Item id, board-local number or key.
     pub item: ItemRef,
     /// Expected item kind. When set, the request fails with `invalid_request`

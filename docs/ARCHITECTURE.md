@@ -5020,6 +5020,41 @@ One database file `$BOARD_HOME/board.db`.
   COMMIT;
   ```
 
+  **52 → 51 downgrade (project appearance).** Migration 0052 reserves
+  `icon` and `color` in the two item JSON columns without rewriting rows.
+  Use the stopped-daemon, file-based procedure above. Keep the schema 51
+  backup. The downgrade refuses appearance in items, events or saved results.
+
+  ```sql
+  -- 52 → 51: remove the project appearance format marker.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 52" CHECK (v=52));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version();
+  CREATE TEMP TABLE downgrade_appearance_guard (
+    ok INTEGER NOT NULL CONSTRAINT "project appearance data must be absent" CHECK (ok=1));
+  INSERT INTO downgrade_appearance_guard
+    SELECT NOT EXISTS (
+      SELECT 1 FROM items WHERE json_type(card,'$.icon') IS NOT NULL
+        OR json_type(card,'$.color') IS NOT NULL OR json_type(data,'$.icon') IS NOT NULL
+        OR json_type(data,'$.color') IS NOT NULL)
+    AND NOT EXISTS (
+      SELECT 1 FROM (SELECT data AS body FROM events UNION ALL SELECT result FROM idempotency),
+        json_tree(body) AS part
+      WHERE CASE WHEN part.type='object' THEN
+        json_extract(part.value,'$.kind')='project' AND substr(json_extract(part.value,'$.id'),1,4)='prj_'
+        AND (json_type(part.value,'$.icon') IS NOT NULL OR json_type(part.value,'$.color') IS NOT NULL) END)
+    AND NOT EXISTS (
+      SELECT 1 FROM events, json_each(data,'$.changes') AS change
+      WHERE kind IN ('item_created','item_updated') AND json_extract(change.value,'$.field') IN ('icon','color'));
+  PRAGMA user_version=51;
+  DROP TABLE downgrade_appearance_guard;
+  DROP TABLE downgrade_version_guard;
+  COMMIT;
+  ```
+
   **51 → 50 downgrade (project milestones).** Stop the daemon and every agent
   that can start it. Keep the schema 50 backup. Use the file-based procedure
   above. This step requires `user_version` 51 and refuses when any milestone

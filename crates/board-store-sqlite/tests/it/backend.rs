@@ -2047,6 +2047,7 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
                 client_session: None,
             },
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -2624,6 +2625,7 @@ async fn keyed_update_replays_a_result_stored_before_mentions() -> TestResult {
         .create_item(
             &ctx,
             board_core::input::NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -2723,6 +2725,7 @@ async fn v13_upgrade_backfills_searchable_link_columns() -> TestResult {
         .create_item(
             &ctx,
             board_core::input::NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -2852,6 +2855,7 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -3076,6 +3080,7 @@ async fn v19_upgrade_records_who_saved_each_mention_source() -> TestResult {
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -3201,6 +3206,7 @@ async fn v20_upgrade_adds_task_relations_without_seeding_statuses() -> TestResul
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -3441,6 +3447,7 @@ async fn v21_upgrade_preserves_data_through_watch_unified_and_attribution_migrat
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -3630,6 +3637,7 @@ async fn v24_upgrade_adds_board_aliases_preserving_data_and_store_id() -> TestRe
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -5166,6 +5174,7 @@ async fn item_key_alias_triggers_refuse_direct_writes_that_bypass_the_store() ->
         .value
         .board;
     let keyed = NewItem {
+        appearance: board_core::appearance::ProjectAppearance::default(),
         estimate: None,
         due: None,
         creator_level: None,
@@ -5201,6 +5210,7 @@ async fn item_key_alias_triggers_refuse_direct_writes_that_bypass_the_store() ->
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 key: None,
                 title: ItemTitle::parse("direct write target")?,
                 board: target.id,
@@ -5227,6 +5237,7 @@ async fn item_key_alias_triggers_refuse_direct_writes_that_bypass_the_store() ->
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 board: source.id,
                 key: Some("key-before".parse()?),
                 title: ItemTitle::parse("key-only update target")?,
@@ -5241,6 +5252,7 @@ async fn item_key_alias_triggers_refuse_direct_writes_that_bypass_the_store() ->
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 board: third.id,
                 key: Some("reserved-key".parse()?),
                 title: ItemTitle::parse("board-only update target")?,
@@ -5349,6 +5361,7 @@ async fn item_key_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> 
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -5380,6 +5393,7 @@ async fn item_key_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> 
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -5475,6 +5489,7 @@ async fn move_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> Test
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -5506,6 +5521,7 @@ async fn move_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> Test
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -5602,6 +5618,7 @@ async fn v25_upgrade_adds_alias_triggers_preserving_data_and_store_id() -> TestR
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -5823,6 +5840,7 @@ async fn v26_upgrade_adds_item_aliases_preserving_data_and_store_id() -> TestRes
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -5980,6 +5998,7 @@ async fn v27_upgrade_adds_item_key_alias_triggers_preserving_data_and_store_id()
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -6011,6 +6030,7 @@ async fn v27_upgrade_adds_item_key_alias_triggers_preserving_data_and_store_id()
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -6167,6 +6187,7 @@ async fn v28_upgrade_adds_item_key_alias_guard_triggers_preserving_data_and_stor
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -6198,6 +6219,7 @@ async fn v28_upgrade_adds_item_key_alias_guard_triggers_preserving_data_and_stor
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -6402,6 +6424,7 @@ async fn v29_upgrade_adds_query_items_indexes_preserving_data_and_store_id() -> 
                     client_session: None,
                 },
                 NewItem {
+                    appearance: board_core::appearance::ProjectAppearance::default(),
                     estimate: None,
                     due: None,
                     creator_level: None,
@@ -6533,6 +6556,7 @@ async fn v30_upgrade_adds_query_items_order_indexes_preserving_data_and_store_id
             .create_item(
                 &ctx(now),
                 NewItem {
+                    appearance: board_core::appearance::ProjectAppearance::default(),
                     estimate: None,
                     due: None,
                     creator_level: None,
@@ -6697,6 +6721,7 @@ async fn budget_fixture(
             .create_item(
                 &ctx(20 + n),
                 NewItem {
+                    appearance: board_core::appearance::ProjectAppearance::default(),
                     estimate: None,
                     due: None,
                     creator_level: None,
@@ -7136,6 +7161,7 @@ async fn the_probe_counts_at_most_eight_candidates() -> TestResult {
                 .create_item(
                     &ctx(&actor, now),
                     NewItem {
+                        appearance: board_core::appearance::ProjectAppearance::default(),
                         estimate: None,
                         due: None,
                         creator_level: None,
@@ -7330,6 +7356,7 @@ async fn a_small_set_reads_only_the_counted_range() -> TestResult {
                 .create_item(
                     &ctx(&actor, now),
                     NewItem {
+                        appearance: board_core::appearance::ProjectAppearance::default(),
                         estimate: None,
                         due: None,
                         creator_level: None,
@@ -7533,6 +7560,7 @@ async fn query_small_set_cap_boundary_gives_the_same_pages() -> TestResult {
             .create_item(
                 &ctx(now),
                 NewItem {
+                    appearance: board_core::appearance::ProjectAppearance::default(),
                     estimate: None,
                     due: None,
                     creator_level: None,
@@ -8543,6 +8571,7 @@ async fn v31_upgrade_adds_comment_thread_fields_preserving_data_and_store_id() -
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -8678,6 +8707,7 @@ async fn v34_upgrade_backfills_thread_participants_preserving_data_and_store_id(
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -8863,6 +8893,7 @@ async fn v36_upgrade_adds_query_groups_index_preserving_data_and_store_id() -> T
                     client_session: None,
                 },
                 NewItem {
+                    appearance: board_core::appearance::ProjectAppearance::default(),
                     estimate: None,
                     due: None,
                     creator_level: None,
@@ -9009,6 +9040,7 @@ async fn failed_first_duplicate_mark_rolls_back_lazy_status_seed() -> TestResult
         .value
         .board;
     let item = |title: &str| NewItem {
+        appearance: board_core::appearance::ProjectAppearance::default(),
         estimate: None,
         due: None,
         creator_level: None,
@@ -9136,6 +9168,7 @@ async fn v14_upgrade_adds_waiting_fields_and_keeps_history() -> TestResult {
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -9328,6 +9361,7 @@ async fn v10_owner_activity_migration_backfills_claimed_and_unclaimed_owners() -
         .board;
     let new_item = |title: &str| -> Result<NewItem, Box<dyn std::error::Error>> {
         Ok(NewItem {
+            appearance: board_core::appearance::ProjectAppearance::default(),
             estimate: None,
             due: None,
             creator_level: None,
@@ -10014,6 +10048,7 @@ async fn status_transitions_record_display_changes_on_primary_events() -> TestRe
         project: Option<board_core::ProjectId>,
     ) -> Result<board_core::input::NewItem, board_core::CoreError> {
         Ok(board_core::input::NewItem {
+            appearance: board_core::appearance::ProjectAppearance::default(),
             estimate: None,
             due: None,
             creator_level: None,
@@ -10967,6 +11002,7 @@ async fn v5_upgrade_renames_watchers_to_subscribers_and_keeps_every_cursor() -> 
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: Some(board_core::CreatorLevel::None),
@@ -11288,6 +11324,7 @@ async fn v6_upgrade_adds_pull_requests_and_keeps_data_and_timeline() -> TestResu
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -11401,6 +11438,7 @@ async fn v8_upgrade_adds_dependencies_and_keeps_data_and_timeline() -> TestResul
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -11521,6 +11559,7 @@ async fn v12_upgrade_adds_default_subscription_levels_and_keeps_history() -> Tes
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -11665,6 +11704,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
         .create_item(
             &make_ctx(2),
             board_core::input::NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -11696,6 +11736,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
         .create_item(
             &make_ctx(3),
             board_core::input::NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -11733,6 +11774,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
     };
     let make_task = |title: &str, project| {
         Ok::<_, board_core::CoreError>(board_core::input::NewItem {
+            appearance: board_core::appearance::ProjectAppearance::default(),
             estimate: None,
             due: None,
             creator_level: None,
@@ -11987,6 +12029,7 @@ async fn v16_attachment_upgrade_preserves_rows_and_initializes_counters() -> Tes
                 ..ctx.clone()
             },
             board_core::input::NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -12092,6 +12135,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
         .await?
         .value;
     let new = NewItem {
+        appearance: board_core::appearance::ProjectAppearance::default(),
         estimate: None,
         due: None,
         creator_level: None,
@@ -12119,6 +12163,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 title: ItemTitle::parse("empty parent")?,
                 ..new.clone()
             },
@@ -12131,6 +12176,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 kind: ItemKind::Project,
                 title: ItemTitle::parse("project")?,
                 ..new.clone()
@@ -12152,6 +12198,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
             .create_item(
                 &ctx,
                 NewItem {
+                    appearance: board_core::appearance::ProjectAppearance::default(),
                     parent: parent_task,
                     status: Some(status.id),
                     title: ItemTitle::parse(&format!("child {}", status.name.as_str()))?,
@@ -12170,6 +12217,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 parent: parent_task,
                 title: ItemTitle::parse("deleted child")?,
                 ..new.clone()
@@ -12507,6 +12555,7 @@ async fn v35_upgrade_adds_item_estimate_preserving_data_and_store_id() -> TestRe
         .create_item(
             &ctx,
             board_core::input::NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -12675,6 +12724,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
         .create_item(
             &ctx,
             board_core::input::NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: Some(board_core::DueDate::parse("2026-11-20")?),
                 creator_level: None,
@@ -12994,6 +13044,7 @@ async fn estimate_column_follows_the_card_through_every_write() -> TestResult {
     }
     let new_item = |title: &str| -> Result<board_core::input::NewItem, Box<dyn std::error::Error>> {
         Ok(board_core::input::NewItem {
+            appearance: board_core::appearance::ProjectAppearance::default(),
             estimate: Some(board_core::Estimate::try_from(3)?),
             due: None,
             creator_level: None,
@@ -13234,6 +13285,7 @@ pub(crate) fn task_input(
     title: &str,
 ) -> Result<NewItem, Box<dyn std::error::Error>> {
     Ok(NewItem {
+        appearance: board_core::appearance::ProjectAppearance::default(),
         estimate: None,
         due: None,
         creator_level: Some(board_core::CreatorLevel::None),
@@ -16343,7 +16395,15 @@ fn runbook_51_to_50() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 51 → 50: remove the project milestones table, column, indexes and triggers.")
 }
 
+fn step_down_52_to_51(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(
+        path,
+        &runbook_step("  -- 52 → 51: remove the project appearance format marker.")?,
+    )
+}
+
 fn step_down_51_to_50(path: &std::path::Path) -> TestResult {
+    step_down_52_to_51(path)?;
     run_in_sqlite3_shell(path, &runbook_51_to_50()?)
 }
 
@@ -16675,6 +16735,7 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
     let post_count =
         board_store_sqlite::token_pass::count(&post_copy, &std::fs::metadata(&post_copy)?)?;
     assert_eq!(post_count.schema_version, SCHEMA_VERSION);
+    step_down_52_to_51(&path)?;
 
     let conn = Connection::open(&path)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -17627,6 +17688,7 @@ async fn client_session_v44_upgrade_preserves_store_and_records_session() -> Tes
         .create_item(
             &ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -21685,6 +21747,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
 
     let new_task = |title: &str| -> Result<NewItem, Box<dyn std::error::Error>> {
         Ok(NewItem {
+            appearance: board_core::appearance::ProjectAppearance::default(),
             estimate: None,
             due: None,
             creator_level: None,
@@ -22311,6 +22374,7 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         .create_item(
             &asker_ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -22535,6 +22599,7 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
         .create_item(
             &asker_ctx,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: None,
@@ -22688,6 +22753,7 @@ fn marker_new_item(
     title: &str,
 ) -> Result<NewItem, Box<dyn std::error::Error>> {
     Ok(NewItem {
+        appearance: board_core::appearance::ProjectAppearance::default(),
         estimate: None,
         due: None,
         creator_level: None,
