@@ -7015,12 +7015,12 @@ mod delivery_r2 {
         let base_num: i32 = 10;
         let bulk_sql = format!(
             "INSERT INTO {s}.items \
-             (id,board_id,kind,status_id,number,title,description,priority,rank,project_id,\
+             (id,board_id,kind,status_id,number,title,title_fold,description,priority,rank,project_id,\
               milestone_id,version,comment_count,attachment_count,open_deps,dep_count,\
               created_by,created_by_name,created_at,updated_at,status_changed_at,card,data) \
              SELECT 'tsk_bulk' || lpad(g::text, 22, '0'), $1, 'task', \
                CASE WHEN g <= 700 THEN $2 WHEN g <= 1300 THEN $3 ELSE $4 END, \
-               $5 + g, 'Bulk', '', 0, 'z' || lpad(g::text, 6, '0'), $6, \
+               $5 + g, 'Bulk', 'bulk', '', 0, 'z' || lpad(g::text, 6, '0'), $6, \
                CASE WHEN g <= 1900 THEN $7 ELSE NULL END, \
                1, 0, 0, 0, 0, $8, 'pg-ms-proj', 100, 100, 100, '{{}}', '{{}}' \
              FROM generate_series(1, 2050) AS g",
