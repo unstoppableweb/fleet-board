@@ -51,16 +51,27 @@ export default defineConfig({
         // the API client) into a third chunk that `index.html` modulepreloads,
         // which costs the first load more than the lazy panels save.
         //
-        // No other chunks are merged (the UI budget trim): the
-        // shared lazy chunks (Markdown, the menu kit, mentions, the mention
-        // field) each have their own importers, so a merge makes some surface
+        // The item state is a static dependency of the item panel, so Vite
+        // preloads both on the same open. The other shared lazy chunks
+        // (Markdown, the menu kit, mentions, the mention field) each have
+        // their own importers, so a merge makes some surface
         // load code it doesn't use (measured: merging the panel's helpers
         // added 19 to 36 KB to the inbox, the create form, board settings and
         // the palette). Splitting costs about 25 KB of the total, which the
         // total cap counts and no user loads.
-        codeSplitting: { groups: [{ name: "index", tags: ["$initial"] }] },
-        // A 7-character content hash in each name: the minimum the build allows for this
-        // number of chunks (a build that needs a longer hash fails). Every import names a chunk.
+        codeSplitting: {
+          groups: [
+            { name: "index", tags: ["$initial"] },
+            {
+              name: "itemState",
+              test: /[/\\]store[/\\](?:item|itemController|threads)\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+          ],
+        },
+        // Seven-character content hashes keep asset names short. Base 36
+        // compresses the filenames in the entry's preload table.
+        hashCharacters: "base36",
         entryFileNames: "assets/[name]-[hash:7].js",
         chunkFileNames: "assets/[name]-[hash:7].js",
         assetFileNames: "assets/[name]-[hash:7][extname]",

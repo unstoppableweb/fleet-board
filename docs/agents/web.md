@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 168,249 B**: what a typical task open loads (the first load,
+- **Task content ≤ 168,359 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 168,249 B
-  content cap (168,149 B measured, plus 100 B of room).
+  Count all other files against the 168,359 B
+  content cap (168,259 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -194,15 +194,17 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40,960 B** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-  `ItemPanel.js` has a temporary 41,984 B limit. The planned split brings it back to 40,960 B.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 392,308 B** (about 383.1 KB) covers all JS and CSS in
+- **Total at most 392,163 B** (about 383.0 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
+  The item panel split measured 392,063 B total and 168,259 B task
+  content. Main measured 392,208 B total and 168,149 B task content
+  before the split.
   The sidebar builds before and after the appearance merge measured
   384,275 B and 389,523 B total, with 166,877 B and 167,272 B task content.
   The lists, inbox and search board marks build measured 391,968 B total,
@@ -406,10 +408,13 @@ start (a `codeSplitting` group over the `$initial` modules; without it the
 bundler splits the Solid runtime and the API client shared with the lazy
 chunks into a third chunk that `index.html` modulepreloads, which costs
 the first load more than the lazy panels save), one chunk per lazy panel
-importing from the entry, a shared lazy chunk for what the item panel and
+importing from the entry, and a static `itemState` chunk for the item
+controller, store and thread state that preloads with the item panel.
+Seven-character base-36 hashes keep the entry's preload table within
+the first-load budget. A shared lazy chunk for what the item panel and
 the board activity panel both use (`Activity`: the history rows and
-`history.ts`), loaded alongside whichever opens first,
-`modulePreload: { polyfill: false }`, and per-chunk CSS (`cssCodeSplit:
+`history.ts`) loads alongside whichever opens first. The build uses
+`modulePreload: { polyfill: false }` and per-chunk CSS (`cssCodeSplit:
 true`): the entry stylesheet carries what the first screen draws (the
 `styles.css` index and the entry's kit rules), and each lazy chunk brings
 the stylesheets its modules import. The lazy panels' surface rules split
