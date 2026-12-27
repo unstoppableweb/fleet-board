@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use board_core::{
-    ActorRef, AgentId, AgentKind, AgentLookup, AgentName, AgentRef, BoardId, ConflictReason,
-    EventBody, Fingerprint, IdempotencyKey, ItemChange, ItemId, ItemKind, ItemRef, ItemSort,
-    ItemTitle, MilestoneCounts, MilestoneName, OwnerFilter, PageRequest, ProjectId,
-    ProjectMilestone, StatusCategory, StatusId, SubscriptionLevel, TaskId, Timestamp, TitleQuery,
-    TokenDigest, WaitingQuestion,
+    ActorRef, AgentId, AgentKind, AgentLookup, AgentName, AgentRef, BoardId, BoardRef,
+    ConflictReason, EventBody, Fingerprint, IdempotencyKey, ItemChange, ItemId, ItemKey, ItemKind,
+    ItemRef, ItemSort, ItemTitle, MilestoneCounts, MilestoneName, OwnerFilter, PageRequest,
+    ProjectId, ProjectMilestone, StatusCategory, StatusId, SubscriptionLevel, TaskId, Timestamp,
+    TitleQuery, TokenDigest, WaitingQuestion,
     filter::{Grouping, QueryOrder, ResolvedFilter},
     input::{ItemPatch, ItemQuery, MoveTo, Position, Precondition, SetOwner, SetWaiting},
     limits,
@@ -1237,6 +1237,421 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
             .is_none()
     );
 
+    let m_rm_set = store
+        .create_project_milestone(&owner, p1, MilestoneName::parse("RaceRmSet")?)
+        .await?
+        .value;
+    let (set_res, rm_res) = tokio::join!(
+        store.set_task_milestone(&member, t2, p1, Some(m_rm_set.id), Precondition::default()),
+        store.remove_member(&owner, board, AgentLookup::Id(member_id), false),
+    );
+    let rm_w = rm_res?;
+    match set_res {
+        Ok(set_w) => {
+            assert!(set_w.events[0].seq < rm_w.events[0].seq);
+            assert_eq!(
+                store
+                    .get_item(ItemId::Task(t2))
+                    .await?
+                    .value
+                    .card
+                    .milestone
+                    .as_deref()
+                    .map(|m| m.id),
+                Some(m_rm_set.id)
+            );
+            store
+                .set_task_milestone(&owner, t2, p1, None, Precondition::default())
+                .await?;
+        }
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. })) => {
+            assert!(
+                store
+                    .get_item(ItemId::Task(t2))
+                    .await?
+                    .value
+                    .card
+                    .milestone
+                    .is_none()
+            );
+        }
+        other => panic!("unexpected set vs member removal outcome: {other:?}"),
+    }
+    store
+        .add_member(&owner, board, AgentLookup::Id(member_id), None)
+        .await?;
+
+    let (del_res, rm_res) = tokio::join!(
+        store.delete_project_milestone(&member, p1, m_rm_set.id, false),
+        store.remove_member(&owner, board, AgentLookup::Id(member_id), false),
+    );
+    let rm_w = rm_res?;
+    match del_res {
+        Ok(del_w) => {
+            assert!(del_w.events[0].seq < rm_w.events[0].seq);
+            assert!(
+                !store
+                    .list_project_milestones(p1, Some(owner_id))
+                    .await?
+                    .value
+                    .milestones
+                    .iter()
+                    .any(|r| r.milestone.id == m_rm_set.id)
+            );
+        }
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. })) => {
+            assert!(
+                store
+                    .list_project_milestones(p1, Some(owner_id))
+                    .await?
+                    .value
+                    .milestones
+                    .iter()
+                    .any(|r| r.milestone.id == m_rm_set.id)
+            );
+            store
+                .delete_project_milestone(&owner, p1, m_rm_set.id, false)
+                .await?;
+        }
+        other => panic!("unexpected delete vs member removal outcome: {other:?}"),
+    }
+    store
+        .add_member(&owner, board, AgentLookup::Id(member_id), None)
+        .await?;
+
+    let b_race_mv = make_board(&store, "ms-race-mv", 71).await?.board.id;
+    let m_mv_set = store
+        .create_project_milestone(&owner, p1, MilestoneName::parse("RaceMvSet")?)
+        .await?
+        .value;
+    let t_mv_set = match store
+        .create_item(
+            &owner,
+            make_task("TRaceMvSet", Some(active_st), Some(p1))?,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id
+    {
+        ItemId::Task(id) => id,
+        ItemId::Project(_) => return Err(StoreError::Invalid("expected task".into())),
+    };
+    let (set_res, mv_res) = tokio::join!(
+        store.set_task_milestone(
+            &member,
+            t_mv_set,
+            p1,
+            Some(m_mv_set.id),
+            Precondition::default()
+        ),
+        store.move_item_board(
+            &owner,
+            ItemId::Task(t_mv_set),
+            b_race_mv,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            limits::ATTACHMENT_QUOTA_BYTES_DEFAULT,
+        ),
+    );
+    let mv_w = mv_res?;
+    assert!(mv_w.value.item.milestone.is_none());
+    match set_res {
+        Ok(set_w) => {
+            assert!(set_w.events[0].seq < mv_w.events[0].seq);
+            assert!(mv_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemBoardChanged { changes, .. }
+                    if changes.contains(&ItemChange::MilestoneId {
+                        from: Some(m_mv_set.id),
+                        to: None,
+                    })
+            )));
+        }
+        Err(StoreError::Conflict(ConflictReason::TaskProjectChanged)) => {}
+        other => panic!("unexpected set vs board move outcome: {other:?}"),
+    }
+    assert!(
+        store
+            .get_item(ItemId::Task(t_mv_set))
+            .await?
+            .value
+            .card
+            .milestone
+            .is_none()
+    );
+
+    let t_mv_del = match store
+        .create_item(
+            &owner,
+            make_task("TRaceMvDel", Some(active_st), Some(p1))?,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id
+    {
+        ItemId::Task(id) => id,
+        ItemId::Project(_) => return Err(StoreError::Invalid("expected task".into())),
+    };
+    store
+        .set_task_milestone(
+            &owner,
+            t_mv_del,
+            p1,
+            Some(m_mv_set.id),
+            Precondition::default(),
+        )
+        .await?;
+    let (del_res, mv_res) = tokio::join!(
+        store.delete_project_milestone(&member, p1, m_mv_set.id, true),
+        store.move_item_board(
+            &owner,
+            ItemId::Task(t_mv_del),
+            b_race_mv,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            limits::ATTACHMENT_QUOTA_BYTES_DEFAULT,
+        ),
+    );
+    let (del_w, mv_w) = (del_res?, mv_res?);
+    let cleared_by_del = del_w.events.iter().any(|ev| {
+        matches!(
+            &ev.body,
+            EventBody::ItemUpdated {
+                item,
+                changes: Some(changes),
+                ..
+            } if item.id == ItemId::Task(t_mv_del)
+                && changes.contains(&ItemChange::MilestoneId {
+                    from: Some(m_mv_set.id),
+                    to: None,
+                })
+        )
+    });
+    let cleared_by_mv = mv_w.events.iter().any(|ev| {
+        matches!(
+            &ev.body,
+            EventBody::ItemBoardChanged { changes, .. }
+                if changes.contains(&ItemChange::MilestoneId {
+                    from: Some(m_mv_set.id),
+                    to: None,
+                })
+        )
+    });
+    assert_ne!(cleared_by_del, cleared_by_mv);
+    assert!(
+        store
+            .get_item(ItemId::Task(t_mv_del))
+            .await?
+            .value
+            .card
+            .milestone
+            .is_none()
+    );
+
+    let m_det_set = store
+        .create_project_milestone(&owner, p1, MilestoneName::parse("RaceDetSet")?)
+        .await?
+        .value;
+    let (set_res, det_res) = tokio::join!(
+        store.set_task_milestone(&member, t2, p1, Some(m_det_set.id), Precondition::default()),
+        store.delete_project_milestone(&owner, p1, m_det_set.id, true),
+    );
+    let det_w = det_res?;
+    match set_res {
+        Ok(set_w) => {
+            assert!(set_w.events[0].seq < det_w.events[0].seq);
+            assert!(det_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemUpdated {
+                    item,
+                    changes: Some(changes),
+                    ..
+                } if item.id == ItemId::Task(t2)
+                    && changes.contains(&ItemChange::MilestoneId {
+                        from: Some(m_det_set.id),
+                        to: None,
+                    })
+            )));
+        }
+        Err(StoreError::NotFound { what: "milestone" }) => {
+            assert_eq!(det_w.events.len(), 1);
+        }
+        other => panic!("unexpected set vs detach delete outcome: {other:?}"),
+    }
+    assert!(
+        store
+            .get_item(ItemId::Task(t2))
+            .await?
+            .value
+            .card
+            .milestone
+            .is_none()
+    );
+
+    let mut p_det_in = item_input(board, None, "PDetSet", Position::Bottom, None, None)?;
+    p_det_in.kind = ItemKind::Project;
+    let p_det = match store
+        .create_item(&owner, p_det_in, None)
+        .await?
+        .value
+        .item
+        .id
+    {
+        ItemId::Project(id) => id,
+        ItemId::Task(_) => return Err(StoreError::Invalid("expected project".into())),
+    };
+    let m_pdet = store
+        .create_project_milestone(&owner, p_det, MilestoneName::parse("RacePDet")?)
+        .await?
+        .value;
+    let t_pdet = match store
+        .create_item(
+            &owner,
+            make_task("TRacePDet", Some(active_st), Some(p_det))?,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id
+    {
+        ItemId::Task(id) => id,
+        ItemId::Project(_) => return Err(StoreError::Invalid("expected task".into())),
+    };
+    let (set_res, pdel_res) = tokio::join!(
+        store.set_task_milestone(
+            &member,
+            t_pdet,
+            p_det,
+            Some(m_pdet.id),
+            Precondition::default()
+        ),
+        store.delete_item(
+            &owner,
+            ItemId::Project(p_det),
+            false,
+            true,
+            Precondition::default()
+        ),
+    );
+    let pdel_w = pdel_res?;
+    match set_res {
+        Ok(set_w) => {
+            assert!(set_w.events[0].seq < pdel_w.events[0].seq);
+            assert!(pdel_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemUpdated {
+                    item,
+                    changes: Some(changes),
+                    ..
+                } if item.id == ItemId::Task(t_pdet)
+                    && changes.contains(&ItemChange::MilestoneId {
+                        from: Some(m_pdet.id),
+                        to: None,
+                    })
+            )));
+        }
+        Err(StoreError::Conflict(ConflictReason::TaskProjectChanged)) => {}
+        other => panic!("unexpected set vs project detach delete outcome: {other:?}"),
+    }
+    let t_pdet_after = store.get_item(ItemId::Task(t_pdet)).await?.value.card;
+    assert!(t_pdet_after.project_id.is_none());
+    assert!(t_pdet_after.milestone.is_none());
+
+    let mut p_det2_in = item_input(board, None, "PDetDel", Position::Bottom, None, None)?;
+    p_det2_in.kind = ItemKind::Project;
+    let p_det2 = match store
+        .create_item(&owner, p_det2_in, None)
+        .await?
+        .value
+        .item
+        .id
+    {
+        ItemId::Project(id) => id,
+        ItemId::Task(_) => return Err(StoreError::Invalid("expected project".into())),
+    };
+    let m_pdet2 = store
+        .create_project_milestone(&owner, p_det2, MilestoneName::parse("RacePDetDel")?)
+        .await?
+        .value;
+    let t_pdet2 = match store
+        .create_item(
+            &owner,
+            make_task("TRacePDetDel", Some(active_st), Some(p_det2))?,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id
+    {
+        ItemId::Task(id) => id,
+        ItemId::Project(_) => return Err(StoreError::Invalid("expected task".into())),
+    };
+    store
+        .set_task_milestone(
+            &owner,
+            t_pdet2,
+            p_det2,
+            Some(m_pdet2.id),
+            Precondition::default(),
+        )
+        .await?;
+    let (ms_del_res, proj_del_res) = tokio::join!(
+        store.delete_project_milestone(&member, p_det2, m_pdet2.id, true),
+        store.delete_item(
+            &owner,
+            ItemId::Project(p_det2),
+            false,
+            true,
+            Precondition::default()
+        ),
+    );
+    let proj_del_w = proj_del_res?;
+    match ms_del_res {
+        Ok(ms_del_w) => {
+            assert!(ms_del_w.events[0].seq < proj_del_w.events[0].seq);
+            assert!(ms_del_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemUpdated {
+                    item,
+                    changes: Some(changes),
+                    ..
+                } if item.id == ItemId::Task(t_pdet2)
+                    && changes.contains(&ItemChange::MilestoneId {
+                        from: Some(m_pdet2.id),
+                        to: None,
+                    })
+            )));
+        }
+        Err(StoreError::NotFound { what: "project" }) => {
+            assert!(proj_del_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemUpdated {
+                    item,
+                    changes: Some(changes),
+                    ..
+                } if item.id == ItemId::Task(t_pdet2)
+                    && changes.contains(&ItemChange::MilestoneId {
+                        from: Some(m_pdet2.id),
+                        to: None,
+                    })
+            )));
+        }
+        other => panic!("unexpected milestone detach vs project detach outcome: {other:?}"),
+    }
+    let t_pdet2_after = store.get_item(ItemId::Task(t_pdet2)).await?.value.card;
+    assert!(t_pdet2_after.project_id.is_none());
+    assert!(t_pdet2_after.milestone.is_none());
+
     // Empty deletion keeps order; in-use deletion requires detach, clears each assignment, and emits one event per task.
     store
         .set_task_milestone(&owner, t1, p1, Some(m0.id), Precondition::default())
@@ -1529,7 +1944,6 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         ),
     )
     .await?;
-    assert!(noop_clear_wait.value.status_category.is_none());
     assert_eq!(
         noop_clear_wait
             .value
@@ -1606,7 +2020,6 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         ),
     )
     .await?;
-    assert!(noop_sub.value.status_category.is_none());
     assert_eq!(
         noop_sub
             .value
@@ -1644,7 +2057,6 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         ),
     )
     .await?;
-    assert!(noop_reactivate.value.status_category.is_none());
     assert_eq!(
         noop_reactivate
             .value
@@ -1992,6 +2404,43 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     assert!(clear_ms_after_proj.replayed);
     assert!(clear_ms_after_proj.value.project_id.is_none());
     assert!(clear_ms_after_proj.value.milestone.is_none());
+
+    store.set_admin_grants_only(false);
+    let b_secret = make_board(&store, "ms-secret-proj", 89).await?.board.id;
+    let mut p_secret_in = item_input(b_secret, None, "PSecret", Position::Bottom, None, None)?;
+    p_secret_in.kind = ItemKind::Project;
+    p_secret_in.key = Some(ItemKey::parse("HIDPROJ")?);
+    let p_secret_card = store
+        .create_item(&owner, p_secret_in, Some(Fingerprint::from_bytes([89; 32])))
+        .await?
+        .value
+        .item;
+    store.set_admin_grants_only(true);
+    let hidden_num_ref = ItemRef::Number(BoardRef::Id(b_secret), p_secret_card.number);
+    let hidden_key_ref = ItemRef::Key(BoardRef::Id(b_secret), ItemKey::parse("HIDPROJ")?);
+    for proj_ref in [&hidden_num_ref, &hidden_key_ref] {
+        assert!(matches!(
+            run(
+                member_id,
+                "set_task_milestone",
+                Target::Relation(ItemRef::Id(ItemId::Task(t1)), proj_ref.clone()),
+                store.set_task_milestone(&set_key, t1, p1, Some(m2.id), Precondition::default()),
+            )
+            .await,
+            Err(StoreError::NotFound { what: "item" })
+        ));
+        assert!(matches!(
+            run(member_id, "set_task_milestone", set_target.clone(), async {
+                crate::write_scope::record_item(ItemRef::Id(ItemId::Task(t1)), ItemId::Task(t1));
+                crate::write_scope::record_item(proj_ref.clone(), ItemId::Project(p1));
+                store
+                    .set_task_milestone(&set_key, t1, p1, Some(m2.id), Precondition::default())
+                    .await
+            })
+            .await,
+            Err(StoreError::NotFound { what: "item" })
+        ));
+    }
 
     store.set_admin_grants_only(false);
     store

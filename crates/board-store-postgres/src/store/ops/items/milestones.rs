@@ -7,7 +7,10 @@ use board_core::{
 };
 use board_store::{Snapshot, StoreError};
 
-use super::{changed, emit, emit_in, load, member, precondition, read::hidden};
+use super::{
+    Batch, bump, changed, emit, emit_in, item_ids, load, load_many, member, precondition,
+    read::hidden,
+};
 use crate::store::{
     Conn, Mutation, Result,
     db::{col, head, integer, invalid, unsigned},
@@ -239,4 +242,68 @@ pub(in crate::store) fn set_task_milestone(
     };
     emit(m, detail.card.board_id, tid, body)?;
     Ok(detail.card)
+}
+
+pub(in crate::store) fn delete_project_milestone(
+    m: &mut Mutation<'_, '_>,
+    (p, id, detach): (ProjectId, MilestoneId, bool),
+) -> Result<MilestoneId> {
+    let board = check_write(m, p, None)?;
+    let (mid, pid) = (id.to_string(), p.to_string());
+    let exists = "SELECT EXISTS(SELECT 1 FROM @.project_milestones WHERE id=$1 AND project_id=$2)";
+    if !m.c.flag(exists, &[&mid, &pid])? {
+        return Err(StoreError::NotFound { what: "milestone" });
+    }
+    if detach {
+        let ids = item_ids(
+            &mut m.c,
+            "SELECT id FROM @.items WHERE milestone_id=$1 ORDER BY id",
+            &mid,
+        )?;
+        for chunk in ids.chunks(128) {
+            let mut batch = Batch::default();
+            let raw_ids: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+            let details = load_many(&mut m.c, chunk)?;
+            m.c.exec(
+                "UPDATE @.items SET milestone_id=NULL WHERE id=ANY($1::text[])",
+                &[&raw_ids],
+            )?;
+            for mut t in details {
+                t.card.milestone = None;
+                bump(m, &mut t);
+                let (t_board, tid) = (t.card.board_id, t.card.id);
+                let body = EventBody::ItemUpdated {
+                    item: t.card.clone(),
+                    fields: vec!["milestone".into()],
+                    changes: Some(vec![ItemChange::MilestoneId {
+                        from: Some(id),
+                        to: None,
+                    }]),
+                    dependency_recount_boards: Vec::new(),
+                };
+                batch.events.push((t_board, tid, body));
+                batch.rows.push(t);
+            }
+            batch.flush(m)?;
+        }
+    } else {
+        let row = m.c.row(
+            "SELECT COUNT(*)::bigint FROM @.items WHERE milestone_id=$1",
+            &[&mid],
+        )?;
+        let count = u(&row, 0)?;
+        if count > 0 {
+            return Err(StoreError::Conflict(ConflictReason::MilestoneInUse {
+                count,
+            }));
+        }
+    }
+    m.c.exec(
+        "DELETE FROM @.project_milestones WHERE id=$1 AND project_id=$2",
+        &[&mid, &pid],
+    )?;
+    #[rustfmt::skip]
+    let ev = EventBody::ProjectMilestoneDeleted { project_id: p, milestone_id: id };
+    emit_in(m, (board, ItemId::Project(p)), ev, Some(p))?;
+    Ok(id)
 }

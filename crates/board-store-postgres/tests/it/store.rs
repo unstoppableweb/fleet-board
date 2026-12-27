@@ -256,6 +256,8 @@ mod items {
         query_items_scope_snapshot_contract, stats_contract, stats_member_scoping_contract,
         unified_column_contract, query_groups_contract, facet_counts_contract,
         grouped_paging_change_contract, grouped_scope_snapshot_contract,
+        milestone_catalog_contract, milestone_assignment_and_delete_contract,
+        milestone_exit_and_redaction_contract,
     }
 }
 
@@ -7442,10 +7444,7 @@ mod delivery_r2 {
             None,
         )?);
         let rt = runtime()?;
-        assert!(!store.supports_milestones());
-        rt.block_on(board_store::conformance::run_milestone_catalog_contract(
-            store.clone(),
-        ))?;
+        assert!(store.supports_milestones());
 
         let new_agent: board_core::NewAgent =
             serde_json::from_value(serde_json::json!({"name": "pg-ms-cat", "kind": "agent"}))?;
@@ -7597,10 +7596,7 @@ mod delivery_r2 {
             None,
         )?);
         let rt = runtime()?;
-        assert!(!store.supports_milestones());
-        rt.block_on(board_store::conformance::run_milestone_set_contract(
-            store.clone(),
-        ))?;
+        assert!(store.supports_milestones());
 
         let now = Timestamp::now().0;
         let new_agent: board_core::NewAgent =
@@ -7972,6 +7968,231 @@ mod delivery_r2 {
             )?
             .get(0);
         assert_eq!(leaked, 0);
+
+        let milestone_col = |admin: &mut postgres::Client,
+                             id: board_core::ItemId|
+         -> Result<Option<String>, postgres::Error> {
+            Ok(admin
+                .query_one(
+                    &format!(
+                        "SELECT milestone_id FROM {}.items WHERE id=$1",
+                        workspace.schema
+                    ),
+                    &[&id.to_string()],
+                )?
+                .get(0))
+        };
+        let proj_exit = match rt
+            .block_on(store.create_item(&ctx, blank_item(ItemKind::Project, "ProjExit")?, None))?
+            .value
+            .item
+            .id
+        {
+            board_core::ItemId::Project(id) => id,
+            board_core::ItemId::Task(_) => return Err("expected project".into()),
+        };
+        let ms_exit = rt
+            .block_on(store.create_project_milestone(
+                &ctx,
+                proj_exit,
+                MilestoneName::parse("SecretExitMs")?,
+            ))?
+            .value;
+        let b_exit_dst = rt
+            .block_on(store.create_board(
+                &ctx,
+                NewBoard {
+                    slug: BoardSlug::parse("pg-ms-exit-dst")?,
+                    name: "PG MS Exit Dst".into(),
+                    description: String::new(),
+                    instructions: board_core::Instructions::empty(),
+                    task_statuses: None,
+                    project_statuses: None,
+                    icon: None,
+                    color: None,
+                },
+            ))?
+            .value
+            .board
+            .id;
+        let mut t_clear_in = blank_item(ItemKind::Task, "ExitClear")?;
+        t_clear_in.project = Some(proj_exit);
+        let t_clear = match rt
+            .block_on(store.create_item(&ctx, t_clear_in, None))?
+            .value
+            .item
+            .id
+        {
+            board_core::ItemId::Task(id) => id,
+            board_core::ItemId::Project(_) => return Err("expected task".into()),
+        };
+        let mut t_mv_in = blank_item(ItemKind::Task, "ExitMove")?;
+        t_mv_in.project = Some(proj_exit);
+        let t_mv = match rt
+            .block_on(store.create_item(&ctx, t_mv_in, None))?
+            .value
+            .item
+            .id
+        {
+            board_core::ItemId::Task(id) => id,
+            board_core::ItemId::Project(_) => return Err("expected task".into()),
+        };
+        let mut t_det_in = blank_item(ItemKind::Task, "ExitDetach")?;
+        t_det_in.project = Some(proj_exit);
+        let t_det = match rt
+            .block_on(store.create_item(&ctx, t_det_in, None))?
+            .value
+            .item
+            .id
+        {
+            board_core::ItemId::Task(id) => id,
+            board_core::ItemId::Project(_) => return Err("expected task".into()),
+        };
+        for tid_u in [t_clear, t_mv, t_det] {
+            rt.block_on(store.set_task_milestone(
+                &ctx,
+                tid_u,
+                proj_exit,
+                Some(ms_exit.id),
+                Precondition::default(),
+            ))?;
+            assert_eq!(
+                milestone_col(&mut admin, board_core::ItemId::Task(tid_u))?.as_deref(),
+                Some(ms_exit.id.to_string().as_str())
+            );
+        }
+        let upd_clear = rt.block_on(store.update_item(
+            &ctx,
+            board_core::ItemId::Task(t_clear),
+            board_core::input::ItemPatch {
+                project: Some(None),
+                ..board_core::input::ItemPatch::default()
+            },
+            Precondition::default(),
+        ))?;
+        assert!(milestone_col(&mut admin, board_core::ItemId::Task(t_clear))?.is_none());
+        assert!(matches!(
+            &upd_clear.events[0].body,
+            board_core::EventBody::ItemUpdated {
+                fields,
+                changes: Some(changes),
+                ..
+            } if fields.iter().any(|f| f == "milestone")
+                && changes.contains(&board_core::ItemChange::MilestoneId {
+                    from: Some(ms_exit.id),
+                    to: None,
+                })
+        ));
+        let mv_out = rt.block_on(store.move_item_board(
+            &ctx,
+            board_core::ItemId::Task(t_mv),
+            b_exit_dst,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            board_core::limits::ATTACHMENT_QUOTA_BYTES_DEFAULT,
+        ))?;
+        assert!(milestone_col(&mut admin, board_core::ItemId::Task(t_mv))?.is_none());
+        assert!(mv_out.events.iter().any(|ev| matches!(
+            &ev.body,
+            board_core::EventBody::ItemBoardChanged { changes, .. }
+                if changes.contains(&board_core::ItemChange::MilestoneId {
+                    from: Some(ms_exit.id),
+                    to: None,
+                })
+        )));
+        let pdel = rt.block_on(store.delete_item(
+            &ctx,
+            board_core::ItemId::Project(proj_exit),
+            false,
+            true,
+            Precondition::default(),
+        ))?;
+        assert!(milestone_col(&mut admin, board_core::ItemId::Task(t_det))?.is_none());
+        assert!(pdel.events.iter().any(|ev| matches!(
+            &ev.body,
+            board_core::EventBody::ItemUpdated {
+                item,
+                changes: Some(changes),
+                ..
+            } if item.id == board_core::ItemId::Task(t_det)
+                && changes.contains(&board_core::ItemChange::MilestoneId {
+                    from: Some(ms_exit.id),
+                    to: None,
+                })
+        )));
+        let leaked_ev: i64 = admin
+            .query_one(
+                &format!(
+                    "SELECT COUNT(*) FROM {}.events WHERE data LIKE '%SecretExitMs%'",
+                    workspace.schema
+                ),
+                &[],
+            )?
+            .get(0);
+        let leaked_idem: i64 = admin
+            .query_one(
+                &format!(
+                    "SELECT COUNT(*) FROM {}.idempotency WHERE result LIKE '%SecretExitMs%'",
+                    workspace.schema
+                ),
+                &[],
+            )?
+            .get(0);
+        assert_eq!((leaked_ev, leaked_idem), (0, 0));
+
+        let ms_batch = rt
+            .block_on(store.create_project_milestone(
+                &ctx,
+                project,
+                MilestoneName::parse("BatchDetachMs")?,
+            ))?
+            .value;
+        let mut batch_ids = Vec::with_capacity(135);
+        for idx in 0..135 {
+            let mut bin = blank_item(ItemKind::Task, &format!("Batch {idx}"))?;
+            bin.project = Some(project);
+            let b_tid = match rt
+                .block_on(store.create_item(&ctx, bin, None))?
+                .value
+                .item
+                .id
+            {
+                board_core::ItemId::Task(id) => id,
+                board_core::ItemId::Project(_) => return Err("expected task".into()),
+            };
+            rt.block_on(store.set_task_milestone(
+                &ctx,
+                b_tid,
+                project,
+                Some(ms_batch.id),
+                Precondition::default(),
+            ))?;
+            batch_ids.push(board_core::ItemId::Task(b_tid));
+        }
+        batch_ids.sort_by_key(ToString::to_string);
+        let detached =
+            rt.block_on(store.delete_project_milestone(&ctx, project, ms_batch.id, true))?;
+        assert_eq!(detached.events.len(), 136);
+        let got_ids: Vec<_> = detached.events[..135]
+            .iter()
+            .map(|ev| match &ev.body {
+                board_core::EventBody::ItemUpdated { item, .. } => item.id,
+                other => panic!("expected ItemUpdated, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(got_ids, batch_ids);
+        let remaining_ms: i64 = admin
+            .query_one(
+                &format!(
+                    "SELECT COUNT(*) FROM {}.items WHERE milestone_id=$1",
+                    workspace.schema
+                ),
+                &[&ms_batch.id.to_string()],
+            )?
+            .get(0);
+        assert_eq!(remaining_ms, 0);
         Ok(())
     }
 }

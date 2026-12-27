@@ -100,14 +100,23 @@ fn ledger(stored: &str) -> Option<Ledger> {
         .then_some(ledger)
 }
 
-/// An outsider sees a missing board, never a membership conflict.
-fn hidden(error: StoreError) -> StoreError {
+/// An outsider sees a missing board or item, never a membership conflict.
+fn hidden_as(what: &'static str, error: StoreError) -> StoreError {
     match error {
         StoreError::NotFound { .. } | StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
-            StoreError::NotFound { what: "board" }
+            StoreError::NotFound { what }
         }
         error => error,
     }
+}
+
+fn hidden(error: StoreError) -> StoreError {
+    hidden_as("board", error)
+}
+
+fn exists(c: &mut Conn<'_, '_>, table: &str, id: &str) -> Result<bool> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM @.{table} WHERE id=$1)");
+    c.flag(&sql, &[&id])
 }
 
 /// What a refused write tells a member about a board it cannot see, as in
@@ -261,6 +270,17 @@ pub(crate) fn authorize(c: &mut Conn<'_, '_>, member: AgentId, scope: &Scope) ->
             bind_item(c, member, &item, None, &mut proof)?;
         }
     }
+    bind_references(c, member, scope, None, &mut proof)?;
+    Ok(proof)
+}
+
+fn bind_references(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    scope: &Scope,
+    deleted_project_saved: Option<&Proof>,
+    proof: &mut Proof,
+) -> Result<()> {
     let references = scope.references();
     for (reference, id) in references.boards {
         if board(c, &reference, member)? != id {
@@ -269,11 +289,62 @@ pub(crate) fn authorize(c: &mut Conn<'_, '_>, member: AgentId, scope: &Scope) ->
         proof.boards.push((id, false));
     }
     for (reference, id) in references.items {
-        if ops::items::member_item(c, &reference, member)? != id {
-            return Err(item_missing());
+        match ops::items::member_item(c, &reference, member) {
+            Ok(found) if found == id => bind_item(c, member, &reference, None, proof)?,
+            Ok(_) => return Err(item_missing()),
+            Err(StoreError::NotFound { .. })
+                if deleted_project_saved.is_some_and(|saved| {
+                    matches!(id, ItemId::Project(_)) && saved.items.contains(&id)
+                }) && !exists(c, "items", &id.to_string())? =>
+            {
+                if let ItemRef::Number(board, _) | ItemRef::Key(board, _) = &reference {
+                    bind(c, member, board, false, proof).map_err(|e| hidden_as("item", e))?;
+                }
+            }
+            Err(error) => return Err(error),
         }
-        bind_item(c, member, &reference, None, &mut proof)?;
     }
+    Ok(())
+}
+
+fn authorize_milestone_replay(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    scope: &Scope,
+    saved: &Proof,
+) -> Result<Proof> {
+    let Target::Relation(task, project) = &scope.target else {
+        return authorize(c, member, scope);
+    };
+    let mut proof = Proof::default();
+    bind_item(c, member, task, None, &mut proof)?;
+    match bind_item(c, member, project, None, &mut proof) {
+        Ok(()) => {}
+        Err(StoreError::NotFound { .. }) => {
+            let deleted = match project {
+                ItemRef::Id(id @ ItemId::Project(_)) => {
+                    saved.items.contains(id) && !exists(c, "items", &id.to_string())?
+                }
+                ItemRef::Number(board, _) | ItemRef::Key(board, _) => {
+                    bind(c, member, board, false, &mut proof).map_err(|e| hidden_as("item", e))?;
+                    let proj = saved
+                        .items
+                        .iter()
+                        .find(|id| matches!(id, ItemId::Project(_)));
+                    match proj {
+                        Some(id) => !exists(c, "items", &id.to_string())?,
+                        None => false,
+                    }
+                }
+                ItemRef::Id(ItemId::Task(_)) => false,
+            };
+            if !deleted {
+                return Err(item_missing());
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    bind_references(c, member, scope, Some(saved), &mut proof)?;
     Ok(proof)
 }
 
@@ -334,7 +405,7 @@ fn bind_item(
         return Err(item_missing());
     }
     if let ItemRef::Number(board, _) | ItemRef::Key(board, _) = item {
-        bind(c, member, board, false, proof)?;
+        bind(c, member, board, false, proof).map_err(|e| hidden_as("item", e))?;
     }
     let row = c.row(
         "SELECT board_id FROM @.items WHERE id=$1",
@@ -461,10 +532,40 @@ fn card(
     c: &mut Conn<'_, '_>,
     member: AgentId,
     map: &mut serde_json::Map<String, Value>,
+    replayed: bool,
 ) -> Result<()> {
     let Some(id) = visible_card(c, member, map)?.map(str::to_owned) else {
         return Ok(());
     };
+    if replayed {
+        let saved_project = map
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let project_visible = match saved_project.as_deref() {
+            Some(project) => shown(c, member, Some(project), None)? == Some(true),
+            None => false,
+        };
+        if !project_visible {
+            map.remove("project_id");
+        }
+        match (saved_project.as_deref(), map.get_mut("milestone")) {
+            (Some(project), Some(Value::Object(ms))) if project_visible => {
+                if let Some(mid) = ms.get("id").and_then(Value::as_str)
+                    && let Some(row) = c.opt(
+                        "SELECT name FROM @.project_milestones WHERE id=$1 AND project_id=$2",
+                        &[&mid, &project],
+                    )?
+                {
+                    ms.insert("name".into(), Value::String(col::<String>(&row, 0)?));
+                }
+            }
+            (Some(project), Some(Value::Object(_))) if !exists(c, "items", project)? => {}
+            _ => {
+                map.remove("milestone");
+            }
+        }
+    }
     let sql = "SELECT (card::jsonb->'duplicate_of')::text FROM @.items WHERE id=$1";
     if let Some(row) = c.opt(sql, &[&id])? {
         let live = col::<Option<String>>(&row, 0)?
@@ -498,14 +599,19 @@ fn card(
 /// relation with the dependency transfers that it records, and the
 /// cleared project and parent of a board move. No other part of a result
 /// is read.
-pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) -> Result<()> {
+pub(crate) fn project(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    value: &mut Value,
+    replayed: bool,
+) -> Result<()> {
     let Value::Object(map) = value else {
         return Ok(());
     };
-    card(c, member, map)?;
+    card(c, member, map, replayed)?;
     for key in NESTED_CARDS {
         if let Some(Value::Object(inner)) = map.get_mut(key) {
-            card(c, member, inner)?;
+            card(c, member, inner, replayed)?;
         }
     }
     filter(c, member, (map, "repointed"), &[("/board_id", "/id")])?;
@@ -580,6 +686,9 @@ fn data_free_delete(method: &str, payload: &Value) -> bool {
     }
     match method {
         "delete_board" | "delete_item" => payload.is_u64(),
+        "delete_project_milestone" => {
+            serde_json::from_value::<board_core::MilestoneId>(payload.clone()).is_ok()
+        }
         "delete_attachment" => serde_json::from_value::<board_core::Attachment>(payload.clone())
             .is_ok_and(|attachment| placeholder(&attachment)),
         "delete_comment" => serde_json::from_value::<board_store::CommentDeleted>(payload.clone())
@@ -613,6 +722,10 @@ pub(crate) fn replay(
     let method: &str = col(&row, 0)?;
     let matched =
         method == scope.method && col::<&str>(&row, 1)? == identity.fingerprint.to_string();
+    let what = match scope.target {
+        Target::Board(_) | Target::AdminBoard(_) => "board",
+        _ => "item",
+    };
     // The first write freed the alias that a matched retry names. The retry
     // checks the boards of the saved proof and does not resolve the alias.
     // A matched retry of a write that removes its own target checks the
@@ -624,14 +737,23 @@ pub(crate) fn replay(
             | "delete_board"
             | "delete_attachment"
             | "delete_comment"
+            | "delete_project_milestone"
     );
-    let current = if matched && removed {
-        None
+    let deleted_project_ok = matched && method == "set_task_milestone";
+    let (mut saved, current) = if deleted_project_ok {
+        let saved = ledger(col(&row, 2)?).ok_or(StoreError::NotFound { what })?;
+        let current = authorize_milestone_replay(c, member, scope, &saved.hosted_scope)?;
+        (saved, Some(current))
     } else {
-        Some(authorize(c, member, scope)?)
+        let current = if matched && removed {
+            None
+        } else {
+            Some(authorize(c, member, scope)?)
+        };
+        // A result written without a hosted scope has no proof: refused.
+        let saved = ledger(col(&row, 2)?).ok_or(StoreError::NotFound { what })?;
+        (saved, current)
     };
-    // A result written without a hosted scope has no proof: refused.
-    let mut saved = ledger(col(&row, 2)?).ok_or(StoreError::NotFound { what: "board" })?;
     // A keyed create's proof holds the item that it created, and a keyed
     // claim-next's proof the item that it claimed or moved: a retry that
     // resolves the item by its key matches, and the grant check below
@@ -653,7 +775,7 @@ pub(crate) fn replay(
             .iter()
             .all(|board| saved.hosted_scope.named.contains(board))
     {
-        return Err(StoreError::NotFound { what: "board" });
+        return Err(StoreError::NotFound { what });
     }
     if matched
         && let Some(current) = &current
@@ -666,15 +788,10 @@ pub(crate) fn replay(
     }
     let data_free = matched && data_free_delete(method, &saved.payload);
     for (board, admin) in &saved.hosted_scope.boards {
-        if data_free
-            && !c.flag(
-                "SELECT EXISTS(SELECT 1 FROM @.boards WHERE id=$1)",
-                &[&board.to_string()],
-            )?
-        {
+        if data_free && !exists(c, "boards", &board.to_string())? {
             continue;
         }
-        ops::require_member(c, *board, member).map_err(hidden)?;
+        ops::require_member(c, *board, member).map_err(|e| hidden_as(what, e))?;
         if *admin {
             ops::require_board_admin(c, *board, member)?;
         }
@@ -685,11 +802,8 @@ pub(crate) fn replay(
         endpoint_held(c, member, *end)?;
     }
     for item in &saved.hosted_scope.items {
-        if data_free
-            && !c.flag(
-                "SELECT EXISTS(SELECT 1 FROM @.items WHERE id=$1)",
-                &[&item.to_string()],
-            )?
+        if (data_free || (deleted_project_ok && matches!(item, ItemId::Project(_))))
+            && !exists(c, "items", &item.to_string())?
         {
             continue;
         }
@@ -708,7 +822,7 @@ pub(crate) fn replay(
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     ops::items::check_replay(method, &saved.payload)?;
-    project(c, member, &mut saved.payload)?;
+    project(c, member, &mut saved.payload, true)?;
     Ok(Some(StoredResult {
         erasure: if method == "delete_item" {
             Some(board_store::ErasureSource::Item(
