@@ -6945,12 +6945,12 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 168,127 B together
-  (168,027 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 168,249 B together
+  (168,149 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays within 40,960 B
   (`ItemPanel.js` has a temporary 41,984 B limit), and the total JS and
-  CSS stays at or below 392,050 B (about 382.9 KB)
+  CSS stays at or below 392,308 B (about 383.1 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

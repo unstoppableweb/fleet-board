@@ -12,7 +12,7 @@
 // Subscribers. Cancel shows Esc and Create shows Ctrl/⌘ Enter
 // (docs/design/buttons.md, "Dialog actions").
 import { HiddenDialog, wrapTab } from "../ui/Popover";
-import { keepFocusOnChange } from "../ui/layers";
+import { isComposing, keepFocusOnChange } from "../ui/layers";
 import { createEffect, createMemo, createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { TextArea, TextField } from "../ui/Field";
@@ -200,7 +200,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   };
   const onKeyDown = (e: KeyboardEvent): void => {
     if (props.hidden) return;
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !isComposing(e)) {
       e.preventDefault();
       e.stopPropagation();
       // A create in flight finishes first (as Cancel and the backdrop wait):

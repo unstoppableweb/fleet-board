@@ -36,9 +36,7 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
       setShown(true);
       queueMicrotask(() => {
         if (!shown() || target === undefined || tip === undefined) return;
-        const r = target.getBoundingClientRect();
-        const box = tip.getBoundingClientRect();
-        setPos(place({ top: r.top, left: r.left, width: r.width, height: r.height }, { width: box.width, height: box.height }, { width: window.innerWidth, height: window.innerHeight }, "bottom-center"));
+        setPos(place(target.getBoundingClientRect(), tip.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight }, "bottom-center"));
       });
     }, delay);
   };

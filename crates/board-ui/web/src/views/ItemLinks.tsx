@@ -4,7 +4,7 @@ import { countEdits, registerDraft } from "../navGuard";
 import { accessLink, redactText, safeHref, shownTarget, UNLINKED_TITLE } from "../safeLinks";
 import type { ItemController } from "../store/itemController";
 import { Button } from "../ui/Button";
-import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
+import { afterRowRemoval, onItemAction, type ItemActionRequest } from "./itemActions";
 import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import { LinkIcon } from "../ui/icons";
 
@@ -46,7 +46,7 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
     });
   };
   const remove = (link: Link): void => {
-    void p.write("remove the link", setBusy, () => p.controller.removeLink(link)).then(() => restoreItemFocus(addButton));
+    void p.write("remove the link", setBusy, () => p.controller.removeLink(link)).then(afterRowRemoval(() => addButton));
   };
   return (
     <section class="item-section" aria-labelledby="item-links-head" hidden={links().length === 0 && !adding()}>

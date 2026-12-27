@@ -50,13 +50,12 @@ export const FOCUSABLE = `${FIELDS},[tabindex]:not([tabindex='-1'])`;
 
 /** Recover the same control position after a live list update removes the focused row. */
 export function keepListFocus(list: Element, before: number, after: number, fallback: HTMLElement | null): void {
-  const controls = list.children[before]?.querySelectorAll(FOCUSABLE);
-  const at = controls ? Array.from(controls).indexOf(document.activeElement!) : -1;
+  const at = Array.from(list.children[before]?.querySelectorAll(FOCUSABLE) ?? []).indexOf(document.activeElement!);
   queueMicrotask(() => {
     if (document.activeElement !== document.body) return;
-    const row = list.children[after] ?? list.lastElementChild;
-    const next = row?.querySelectorAll<HTMLElement>(FOCUSABLE)[Math.max(0, at)];
-    if (next?.isConnected) next.focus({ preventScroll: true });
+    const row = (list.children[after] ?? list.lastElementChild) as HTMLElement | null;
+    const next = row?.querySelectorAll<HTMLElement>(FOCUSABLE)[Math.max(0, at)] ?? row;
+    next?.focus({ preventScroll: true });
     if (document.activeElement === document.body) fallback?.focus({ preventScroll: true });
   });
 }

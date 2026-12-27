@@ -17,7 +17,7 @@
 // the viewer chooses Add dependency.
 import { createMemo, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
-import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
+import { afterRowRemoval, onItemAction, type ItemActionRequest } from "./itemActions";
 import type { BoardSummary, DependencyRef, Rpc } from "../api/types";
 import { itemHash } from "../route";
 import { cycleDependency, dependencyRef, errorCode, type ItemController } from "../store/itemController";
@@ -150,7 +150,7 @@ export function DependenciesSection(p: {
   };
   const remove = (dep: DependencyRef): void => {
     setInvalid(null);
-    void p.write("remove the dependency", setBusy, () => p.controller.removeDependency(dep.id)).then(() => restoreItemFocus(addButton));
+    void p.write("remove the dependency", setBusy, () => p.controller.removeDependency(dep.id)).then(afterRowRemoval(() => addButton));
   };
   const row = (dep: DependencyRef, blocker: boolean): JSX.Element => (
     <ColumnRow testid={blocker ? "dep-entry" : "blocks-entry"}

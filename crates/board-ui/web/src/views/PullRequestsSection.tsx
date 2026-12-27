@@ -6,7 +6,7 @@ import { redactText } from "../safeLinks";
 import { PrChip } from "./PullRequests";
 import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import { Button } from "../ui/Button";
-import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
+import { afterRowRemoval, onItemAction, type ItemActionRequest } from "./itemActions";
 import { navIcon } from "../ui/icons";
 
 import { capped, GUTTER_LIST_CAP } from "./capped";
@@ -60,7 +60,7 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
   };
   const remove = (ref: string): void => {
     setInvalid(null);
-    void p.write("remove the pull request", setBusy, () => p.controller.removePullRequest(ref)).then(() => restoreItemFocus(addButton));
+    void p.write("remove the pull request", setBusy, () => p.controller.removePullRequest(ref)).then(afterRowRemoval(() => addButton));
   };
   return (
     <section class="item-section" aria-labelledby="item-prs-head" data-testid="pr-section" hidden={refs().length === 0 && !adder.open() && input().trim() === ""}>

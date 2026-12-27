@@ -43,7 +43,7 @@ import { LazyRichInput } from "./richInputLazy";
 import type { Identity } from "../session";
 import { lazyPanel } from "./lazy";
 import { estimateLabel, estimatesOn, scalePoints } from "../estimate";
-import { dismissPending, onItemAction, restoreItemFocus, type ItemAction, type ItemActionCommand, type ItemActionRequest } from "./itemActions";
+import { afterRowRemoval, dismissPending, onItemAction, restoreItemFocus, type ItemAction, type ItemActionCommand, type ItemActionRequest } from "./itemActions";
 import { SectionHeading, SectionRemove } from "./addForm";
 import { capped } from "./capped";
 import { panelItemRefs } from "../relations";
@@ -1270,9 +1270,10 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const [joinLevel, setJoinLevel] = createSignal<SubscriptionLevel>("status");
   let subscribeButton: HTMLButtonElement | undefined;
   const removeSubscriber = (id: string): void => {
+    const restore = afterRowRemoval(() => id === props.self && subscribers().length ? subscribeButton : buttons.subscriber);
     void save("subscribers", id === props.self ? "unsubscribe from this item" : "remove a subscriber", (version) => controller.removeSubscribers([id], version)).then((ok) => {
       if (ok && id === props.self) setJoinLevel("status");
-      restoreItemFocus(id === props.self ? subscribeButton : buttons.subscriber);
+      restore();
     });
   };
   const subscribe = (): void => {
@@ -1520,7 +1521,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       <section class="item-section">
         <h3>Labels <Show when={labels().length > 0}><span class="muted">{labels().length}</span></Show></h3>
         <div class="labels property-labels" data-testid="item-labels">
-          <For each={labelRows.shown()}>{(label) => <span class="column-label" onPointerOver={(e) => {
+          <For each={labelRows.shown()}>{(label) => <span class="column-label" tabindex="-1" onPointerOver={(e) => {
             const text = e.currentTarget.querySelector<HTMLElement>(".label-text");
             if (text) text.title = text.scrollWidth > text.clientWidth ? redactText(label.name) : "";
           }}><LabelChip label={label} /></span>}</For>
@@ -1579,7 +1580,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               const selfLabel = () => personal ? name() + " (you)" : name();
               const levelLabel = () => personal ? "Your subscription level" : "Subscription level of " + name();
               return (
-                <li class="column-row" data-testid="subscriber-chip" data-agent={id} data-level={levels() ? levelOf(id) ?? "" : undefined}>
+                <li class="column-row" data-testid="subscriber-chip" data-agent={id} data-self={personal || undefined} data-level={levels() ? levelOf(id) ?? "" : undefined}>
                   <PresenceDot ui={props.presence ?? null} agent={agentOf(id)} />
                   <span class="column-text" title={selfLabel()}>{selfLabel()}</span>
                   <Show when={!writeBlocked()} fallback={<Show when={levels()}><span class="muted">{LEVEL_LABEL[levelOf(id) ?? "unknown"]}</span></Show>}>
