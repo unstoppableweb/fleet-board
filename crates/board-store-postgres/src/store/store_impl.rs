@@ -13,9 +13,10 @@ use board_core::{
     AttachmentId, BlobDigest, Board, BoardId, BoardMember, BoardRef, BoardRole, BoardSlug,
     BoardWatch, BoardWatchLevel, Comment, CommentBody, CommentId, Cursor, DescriptionRevision,
     Event, Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind,
-    ItemRef, Label, LabelId, LabelRef, MentionListItem, NewAgent, Page, PageRequest, ProjectId,
-    RelationRecord, Status, StatusId, StatusMessage, StatusRef, StoreId, Timestamp, TokenDigest,
-    WikiLimits, WikiPath,
+    ItemRef, Label, LabelId, LabelRef, MentionListItem, MilestoneCatalog, MilestoneId,
+    MilestoneName, NewAgent, Page, PageRequest, ProjectId, ProjectMilestone, RelationRecord,
+    Status, StatusId, StatusMessage, StatusRef, StoreId, Timestamp, TokenDigest, WikiLimits,
+    WikiPath,
     id::WikiPageId,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
@@ -1379,6 +1380,10 @@ impl Store for PgStore {
         })
         .await
     }
+    #[rustfmt::skip]    async fn list_project_milestones(&self, p: ProjectId, m: Option<AgentId>) -> Result<Snapshot<MilestoneCatalog>> { self.read(move |c, store| items::list_project_milestones(c, store, p, m)).await }
+    #[rustfmt::skip]    async fn create_project_milestone(&self, ctx: &WriteCtx, p: ProjectId, n: MilestoneName) -> Result<Written<ProjectMilestone>> { self.write(ctx, (p, n), items::create_project_milestone).await }
+    #[rustfmt::skip]    async fn rename_project_milestone(&self, ctx: &WriteCtx, p: ProjectId, id: MilestoneId, n: MilestoneName) -> Result<Written<ProjectMilestone>> { self.write(ctx, (p, id, n), items::rename_project_milestone).await }
+    #[rustfmt::skip]    async fn reorder_project_milestones(&self, ctx: &WriteCtx, p: ProjectId, o: Vec<MilestoneId>, if_o: Option<Vec<MilestoneId>>) -> Result<Written<Vec<ProjectMilestone>>> { self.write(ctx, (p, o, if_o), items::reorder_project_milestones).await }
     #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backups")) }
 }
 

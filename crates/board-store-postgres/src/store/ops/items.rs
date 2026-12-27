@@ -13,6 +13,7 @@ mod find;
 mod groups;
 mod history;
 mod item_redaction;
+mod milestones;
 mod owners;
 mod query;
 mod read;
@@ -56,6 +57,10 @@ pub(in crate::store) use comments::{
 pub(in crate::store) use history::{Finish, scanned, visible};
 pub(in crate::store) use history::{
     Progress, Scan, Scans, activity, activity_hosted, history, mentions_of,
+};
+pub(in crate::store) use milestones::{
+    create_project_milestone, list_project_milestones, rename_project_milestone,
+    reorder_project_milestones,
 };
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,

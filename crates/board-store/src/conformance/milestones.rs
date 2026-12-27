@@ -22,6 +22,11 @@ pub async fn milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     if !store.supports_milestones() {
         return Ok(());
     }
+    run_milestone_catalog_contract(store).await
+}
+
+#[doc(hidden)]
+pub async fn run_milestone_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let created_board = make_board(&store, "milestones", 1).await?;
     let board = created_board.board.id;
     let owner = context(store.as_ref(), 2).await?;
@@ -1599,18 +1604,22 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         Err(StoreError::NotFound { what: "item" })
     ));
     assert!(matches!(
-        run(
-            member_id,
-            "set_task_milestone",
-            move_replay_target,
-            store.set_task_milestone(
-                &move_replay_key,
-                t_moved_replay,
-                p1,
-                Some(m2.id),
-                Precondition::default(),
-            ),
-        )
+        run(member_id, "set_task_milestone", move_replay_target, async {
+            crate::write_scope::record_item(
+                ItemRef::Id(ItemId::Task(t_moved_replay)),
+                ItemId::Task(t_moved_replay),
+            );
+            crate::write_scope::record_item(ItemRef::Id(ItemId::Project(p1)), ItemId::Project(p1));
+            store
+                .set_task_milestone(
+                    &move_replay_key,
+                    t_moved_replay,
+                    p1,
+                    Some(m2.id),
+                    Precondition::default(),
+                )
+                .await
+        },)
         .await,
         Err(StoreError::NotFound { what: "item" })
     ));
@@ -1630,16 +1639,34 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     store
         .add_member(&owner, board, AgentLookup::Id(member_id), None)
         .await?;
-    store
-        .delete_item(
-            &owner,
-            ItemId::Project(p1),
-            false,
-            true,
-            Precondition::default(),
-        )
-        .await?;
-    store.set_admin_grants_only(true);
+    let set_after_proj_recorded = run(member_id, "set_task_milestone", set_target.clone(), async {
+        crate::write_scope::record_item(ItemRef::Id(ItemId::Task(t1)), ItemId::Task(t1));
+        crate::write_scope::record_item(ItemRef::Id(ItemId::Project(p1)), ItemId::Project(p1));
+        store
+            .delete_item(
+                &owner,
+                ItemId::Project(p1),
+                false,
+                true,
+                Precondition::default(),
+            )
+            .await?;
+        store.set_admin_grants_only(true);
+        store
+            .set_task_milestone(&set_key, t1, p1, Some(m2.id), Precondition::default())
+            .await
+    })
+    .await?;
+    assert!(set_after_proj_recorded.replayed);
+    assert!(set_after_proj_recorded.value.project_id.is_none());
+    assert_eq!(
+        set_after_proj_recorded
+            .value
+            .milestone
+            .as_deref()
+            .map(|m| (m.id, m.name.as_str())),
+        Some((m2.id, "(deleted milestone)"))
+    );
     let del_after_proj = run(
         member_id,
         "delete_project_milestone",

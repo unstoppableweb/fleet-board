@@ -30,12 +30,8 @@ mod tests {
             methods: &["backup"],
             features: &[],
         },
-        Group { // project milestones (implemented in follow-on PRs)
+        Group { // project milestones
             store_fns: &[
-                "list_project_milestones",
-                "create_project_milestone",
-                "rename_project_milestone",
-                "reorder_project_milestones",
                 "delete_project_milestone",
                 "set_task_milestone",
             ],

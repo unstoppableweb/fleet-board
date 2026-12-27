@@ -6742,4 +6742,159 @@ mod delivery_r2 {
         );
         Ok(())
     }
+
+    #[test]
+    fn postgres_milestone_catalog_and_counts() -> TestResult {
+        use board_core::{
+            BoardSlug, CreatorLevel, Description, ItemFields, ItemKind, ItemTitle, MilestoneName,
+            Priority, StatusCategory,
+            input::{NewBoard, NewItem, Position},
+        };
+        use std::sync::Arc;
+
+        let workspace = Workspace::new()?;
+        migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+        workspace.grant_store_access()?;
+        let store = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let rt = runtime()?;
+        assert!(!store.supports_milestones());
+        rt.block_on(board_store::conformance::run_milestone_catalog_contract(
+            store.clone(),
+        ))?;
+
+        let new_agent: board_core::NewAgent =
+            serde_json::from_value(serde_json::json!({"name": "pg-ms-cat", "kind": "agent"}))?;
+        let agent = rt
+            .block_on(store.register_agent(&admin_ctx(100), new_agent, TokenDigest::new([88; 32])))?
+            .value;
+        let aid = agent.id;
+        let ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: board_core::AgentRef::from(&agent),
+                token_digest: TokenDigest::new([88; 32]),
+            },
+            ..admin_ctx(100)
+        };
+        let created = rt
+            .block_on(store.create_board(
+                &ctx,
+                NewBoard {
+                    slug: BoardSlug::parse("pg-ms-counts")?,
+                    name: "PG MS Counts".into(),
+                    description: String::new(),
+                    instructions: board_core::Instructions::empty(),
+                    task_statuses: None,
+                    project_statuses: None,
+                    icon: None,
+                    color: None,
+                },
+            ))?
+            .value;
+        let board = created.board.id;
+        let active_st = created
+            .task_statuses
+            .iter()
+            .find(|s| s.category == StatusCategory::Active)
+            .ok_or("active status")?
+            .id;
+        let done_st = created
+            .task_statuses
+            .iter()
+            .find(|s| s.category == StatusCategory::Done)
+            .ok_or("done status")?
+            .id;
+        let open_st = created
+            .task_statuses
+            .iter()
+            .find(|s| s.category == StatusCategory::Queued)
+            .ok_or("queued status")?
+            .id;
+        let project = match rt
+            .block_on(store.create_item(
+                &ctx,
+                NewItem {
+                    estimate: None,
+                    due: None,
+                    creator_level: Some(CreatorLevel::None),
+                    board,
+                    kind: ItemKind::Project,
+                    project: None,
+                    subscribers: Vec::new(),
+                    create_missing: false,
+                    title: ItemTitle::parse("Proj Counts")?,
+                    description: Description::empty(),
+                    status: None,
+                    position: Position::Bottom,
+                    owner: None,
+                    priority: Priority::None,
+                    labels: Vec::new(),
+                    pull_requests: Vec::new(),
+                    links: Vec::new(),
+                    fields: ItemFields::new(),
+                    parent: None,
+                    dependencies: Vec::new(),
+                    key: None,
+                },
+                None,
+            ))?
+            .value
+            .item
+            .id
+        {
+            board_core::ItemId::Project(id) => id,
+            board_core::ItemId::Task(_) => return Err("expected project".into()),
+        };
+        let ms = rt
+            .block_on(store.create_project_milestone(
+                &ctx,
+                project,
+                MilestoneName::parse("Alpha")?,
+            ))?
+            .value;
+
+        let mut admin = workspace.admin()?;
+        let base_num: i32 = 10;
+        let bulk_sql = format!(
+            "INSERT INTO {s}.items \
+             (id,board_id,kind,status_id,number,title,title_fold,description,priority,rank,project_id,\
+              milestone_id,version,comment_count,attachment_count,open_deps,dep_count,\
+              created_by,created_by_name,created_at,updated_at,status_changed_at,card,data) \
+             SELECT 'tsk_bulk' || lpad(g::text, 22, '0'), $1, 'task', \
+               CASE WHEN g <= 700 THEN $2 WHEN g <= 1300 THEN $3 ELSE $4 END, \
+               $5 + g, 'Bulk', 'bulk', '', 0, 'z' || lpad(g::text, 6, '0'), $6, \
+               CASE WHEN g <= 1900 THEN $7 ELSE NULL END, \
+               1, 0, 0, 0, 0, $8, 'pg-ms-cat', 100, 100, 100, '{{}}', '{{}}' \
+             FROM generate_series(1, 2050) AS g",
+            s = workspace.schema
+        );
+        admin.execute(
+            &bulk_sql,
+            &[
+                &board.to_string(),
+                &active_st.to_string(),
+                &done_st.to_string(),
+                &open_st.to_string(),
+                &base_num,
+                &project.to_string(),
+                &ms.id.to_string(),
+                &aid.to_string(),
+            ],
+        )?;
+        let catalog = rt
+            .block_on(store.list_project_milestones(project, Some(aid)))?
+            .value;
+        assert_eq!(catalog.milestones.len(), 1);
+        assert_eq!(catalog.milestones[0].counts.scope, 1900);
+        assert_eq!(catalog.milestones[0].counts.started, 700);
+        assert_eq!(catalog.milestones[0].counts.completed, 600);
+        assert_eq!(catalog.unassigned.scope, 150);
+        assert_eq!(catalog.unassigned.started, 0);
+        assert_eq!(catalog.unassigned.completed, 0);
+        Ok(())
+    }
 }
