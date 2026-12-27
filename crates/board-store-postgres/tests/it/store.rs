@@ -4888,6 +4888,17 @@ mod statements {
             Ok(())
         };
 
+        let check_inline_only = |label: &str, stmts: &[String]| {
+            for sql in stmts {
+                if sql.contains("project_milestones") {
+                    assert!(
+                        sql.contains(".items ") && (sql.contains(".card") || sql.contains(".data")),
+                        "{label}: standalone milestone lookup: {sql}"
+                    );
+                }
+            }
+        };
+
         let setup_project = |with_milestones: bool, tag: &'static str, seed: u8| {
             let workspace = workspace()?;
             let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
@@ -4999,7 +5010,9 @@ mod statements {
                         },
                     )
                     .await?;
-                let list = rec.take()?.len();
+                let list_stmts = rec.take()?;
+                check_inline_only("list", &list_stmts);
+                let list = list_stmts.len();
                 assert_eq!(listed.items.len(), 4);
                 assert!(listed.next.is_some());
                 for c in &listed.items {
@@ -5020,7 +5033,9 @@ mod statements {
                         },
                     )
                     .await?;
-                let search_p1 = rec.take()?.len();
+                let search_p1_stmts = rec.take()?;
+                check_inline_only("search_p1", &search_p1_stmts);
+                let search_p1 = search_p1_stmts.len();
                 assert_eq!(p1.items.len(), 2);
                 assert!(p1.next.is_some());
                 for c in &p1.items {
@@ -5038,7 +5053,9 @@ mod statements {
                         },
                     )
                     .await?;
-                let search_p2 = rec.take()?.len();
+                let search_p2_stmts = rec.take()?;
+                check_inline_only("search_p2", &search_p2_stmts);
+                let search_p2 = search_p2_stmts.len();
                 assert_eq!(p2.items.len(), 2);
                 assert!(p2.next.is_some());
                 for c in &p2.items {
@@ -5110,7 +5127,9 @@ mod statements {
                         Precondition::default(),
                     )
                     .await?;
-                let dep_add = rec.take()?.len();
+                let dep_add_stmts = rec.take()?;
+                check_inline_only("dep_add", &dep_add_stmts);
+                let dep_add = dep_add_stmts.len();
                 check_card(&added.value.item);
                 let add_ev_cards: Vec<_> = added
                     .events
@@ -5137,7 +5156,9 @@ mod statements {
                         Precondition::default(),
                     )
                     .await?;
-                let dep_rem = rec.take()?.len();
+                let dep_rem_stmts = rec.take()?;
+                check_inline_only("dep_rem", &dep_rem_stmts);
+                let dep_rem = dep_rem_stmts.len();
                 check_card(&removed.value.item);
                 let rem_ev_cards: Vec<_> = removed
                     .events
@@ -5224,7 +5245,9 @@ mod statements {
                 };
                 let rec = capture.start("");
                 let expired = store.expire_agents(&past_expiry, 10).await?;
-                let wait_expiry = rec.take()?.len();
+                let wait_expiry_stmts = rec.take()?;
+                check_inline_only("wait_expiry", &wait_expiry_stmts);
+                let wait_expiry = wait_expiry_stmts.len();
                 let want = ms.as_ref().map(|m| (m.id, m.name.as_str()));
                 let exp_cards: Vec<_> = expired
                     .events
@@ -5282,6 +5305,7 @@ mod statements {
                     ItemId::Project(_) => return Err("expected task".into()),
                 };
                 let mut surviving_deps = Vec::new();
+                let mut first_child = None;
                 for n in 0..3 {
                     let child = match store
                         .create_item(
@@ -5304,6 +5328,9 @@ mod statements {
                         ItemId::Task(id) => id,
                         ItemId::Project(_) => return Err("expected task".into()),
                     };
+                    if first_child.is_none() {
+                        first_child = Some(ItemId::Task(child));
+                    }
                     let surv = match store
                         .create_item(
                             &owner,
@@ -5352,6 +5379,64 @@ mod statements {
                     }
                     surviving_deps.push(ItemId::Task(surv));
                 }
+                let dup_task = match store
+                    .create_item(
+                        &owner,
+                        input(json!({
+                            "board": b,
+                            "kind": "task",
+                            "title": "CascadeDuplicate",
+                            "project": project,
+                            "creator_level": "none",
+                        }))?,
+                        None,
+                    )
+                    .await?
+                    .value
+                    .item
+                    .id
+                {
+                    ItemId::Task(id) => id,
+                    ItemId::Project(_) => return Err("expected task".into()),
+                };
+                if let Some(m) = &ms {
+                    store
+                        .set_task_milestone(
+                            &owner,
+                            dup_task,
+                            project,
+                            Some(m.id),
+                            Precondition::default(),
+                        )
+                        .await?;
+                } else {
+                    store
+                        .update_item(
+                            &owner,
+                            ItemId::Task(dup_task),
+                            ItemPatch {
+                                title: Some(board_core::ItemTitle::parse(
+                                    "CascadeDuplicate plain",
+                                )?),
+                                ..ItemPatch::default()
+                            },
+                            Precondition::default(),
+                        )
+                        .await?;
+                }
+                let canonical_child = first_child.ok_or("first child")?;
+                store
+                    .mark_duplicate(
+                        &owner,
+                        ItemId::Task(dup_task),
+                        canonical_child,
+                        board_core::input::MarkDuplicate {
+                            repoint_deps: false,
+                            message: None,
+                            precondition: Precondition::default(),
+                        },
+                    )
+                    .await?;
                 let rec = capture.start("");
                 let cascaded = store
                     .delete_item(
@@ -5362,7 +5447,9 @@ mod statements {
                         Precondition::default(),
                     )
                     .await?;
-                let parent_cascade = rec.take()?.len();
+                let parent_cascade_stmts = rec.take()?;
+                check_inline_only("parent_cascade", &parent_cascade_stmts);
+                let parent_cascade = parent_cascade_stmts.len();
                 let want = ms.as_ref().map(|m| (m.id, m.name.as_str()));
                 let casc_cards: Vec<_> = cascaded
                     .events
@@ -5383,6 +5470,27 @@ mod statements {
                         want
                     );
                 }
+                let dup_rel_cards: Vec<_> = cascaded
+                    .events
+                    .iter()
+                    .filter_map(|ev| match &ev.body {
+                        EventBody::RelationsChanged {
+                            item_id,
+                            item: Some(card),
+                            derived: true,
+                            ..
+                        } if *item_id == ItemId::Task(dup_task) => Some(card),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(dup_rel_cards.len(), 1);
+                assert_eq!(
+                    dup_rel_cards[0]
+                        .milestone
+                        .as_deref()
+                        .map(|m| (m.id, m.name.as_str())),
+                    want
+                );
                 Ok(parent_cascade)
             }))?;
             check_no_stored(&ws_casc)?;
@@ -7816,6 +7924,16 @@ mod delivery_r2 {
             },
             Precondition::default(),
         ))?;
+        rt.block_on(store.mark_duplicate(
+            &ctx,
+            board_core::ItemId::Task(dep_id),
+            board_core::ItemId::Task(child_id),
+            board_core::input::MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        ))?;
         let cascaded = rt.block_on(store.delete_item(
             &ctx,
             board_core::ItemId::Task(parent_id),
@@ -7829,6 +7947,17 @@ mod delivery_r2 {
                 if item.id == tid
                     && item.milestone.as_deref().map(|m| (m.id, m.name.as_str()))
                         == Some((ms.id, "Alpha"))
+        )));
+        assert!(cascaded.events.iter().any(|ev| matches!(
+            &ev.body,
+            board_core::EventBody::RelationsChanged {
+                item_id,
+                item: Some(item),
+                derived: true,
+                ..
+            } if *item_id == board_core::ItemId::Task(dep_id)
+                && item.milestone.as_deref().map(|m| (m.id, m.name.as_str()))
+                    == Some((ms.id, "Alpha"))
         )));
 
         let mut admin = workspace.admin()?;
