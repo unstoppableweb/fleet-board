@@ -114,51 +114,71 @@ pub enum Step {
 #[cfg(feature = "test-support")]
 pub type Probe = Arc<dyn Fn(Step, &Connection) + Send + Sync>;
 
-/// Without `test-support` a probe has no value: no code can make one, so a
-/// release `boardd` has no probe call.
-#[cfg(not(feature = "test-support"))]
-#[derive(Clone)]
-pub(crate) enum Probe {}
+/// Controls deadline checks in budgeted reads on the test store.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum QueryDeadline {
+    /// Use the configured time budget.
+    #[default]
+    RealTime,
+    /// Stop at the given occurrence of a step, counting from one in each read.
+    AtCheck(Step, usize),
+    /// Complete the read without a time budget.
+    Disabled,
+}
 
-/// Calls `probe` at `step`.
-fn run_probe(probe: &Probe, step: Step, connection: &Connection) {
-    #[cfg(feature = "test-support")]
-    probe(step, connection);
-    #[cfg(not(feature = "test-support"))]
-    {
-        let _ = (step, connection);
-        match *probe {}
+#[cfg(feature = "test-support")]
+#[derive(Default, Clone)]
+pub(crate) struct ProbeConfig {
+    callback: Option<Probe>,
+    deadline: QueryDeadline,
+}
+
+#[cfg(feature = "test-support")]
+impl ProbeConfig {
+    fn active(&self) -> bool {
+        self.callback.is_some() || self.deadline != QueryDeadline::RealTime
     }
 }
 
-/// Where the store keeps its [`Probe`]. Built only with `test-support`.
+#[cfg(not(feature = "test-support"))]
+#[derive(Clone)]
+pub(crate) enum ProbeConfig {}
+
+/// Where the store keeps its deadline test settings.
 #[cfg(feature = "test-support")]
 #[derive(Default)]
-pub(crate) struct ProbeSlot(std::sync::Mutex<Option<Probe>>);
+pub(crate) struct ProbeSlot(std::sync::Mutex<ProbeConfig>);
 
 #[cfg(feature = "test-support")]
 impl fmt::Debug for ProbeSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let set = self.0.lock().is_ok_and(|probe| probe.is_some());
+        let set = self.0.lock().is_ok_and(|probe| probe.active());
         f.debug_tuple("ProbeSlot").field(&set).finish()
     }
 }
 
 #[cfg(feature = "test-support")]
 impl ProbeSlot {
-    /// The probe, for one page.
-    pub(crate) fn get(&self) -> Result<Option<Probe>> {
-        Ok(self
+    /// Copies the settings for one read.
+    pub(crate) fn get(&self) -> Result<Option<ProbeConfig>> {
+        let probe = self
             .0
             .lock()
-            .map_err(|e| StoreError::Internal(e.to_string()))?
-            .clone())
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(probe.active().then(|| probe.clone()))
     }
 
-    /// Sets or removes the probe.
+    /// Sets or removes the callback.
     pub(crate) fn set(&self, probe: Option<Probe>) {
         if let Ok(mut slot) = self.0.lock() {
-            *slot = probe;
+            slot.callback = probe;
+        }
+    }
+
+    pub(crate) fn set_deadline(&self, deadline: QueryDeadline) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.deadline = deadline;
         }
     }
 }
@@ -209,32 +229,43 @@ pub(crate) struct Deadline {
     /// Set when the handler stopped a statement.
     stopped: Arc<AtomicBool>,
     event_progress: AtomicBool,
-    probe: Option<Probe>,
+    probe: Option<ProbeConfig>,
+    #[cfg(feature = "test-support")]
+    checks: std::sync::atomic::AtomicUsize,
 }
 
 impl fmt::Debug for Deadline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Deadline")
+        let mut debug = f.debug_struct("Deadline");
+        debug
             .field("expiry", &self.expiry)
             .field("stopped", &self.stopped)
             .field("event_progress", &self.has_event_progress())
-            .field("probe", &self.probe.is_some())
-            .finish()
+            .field("probe", &self.probe.is_some());
+        #[cfg(feature = "test-support")]
+        debug.field("checks", &self.checks);
+        debug.finish()
     }
 }
 
 impl Deadline {
     /// A deadline `budget` from now. A budget too large for the clock gives
     /// a deadline that never ends.
-    pub(crate) fn start(budget: Duration, probe: Option<Probe>) -> Self {
+    pub(crate) fn start(budget: Duration, probe: Option<ProbeConfig>) -> Self {
+        let at = Instant::now().checked_add(budget);
+        #[cfg(feature = "test-support")]
+        let at = at.filter(|_| {
+            probe
+                .as_ref()
+                .is_none_or(|probe| probe.deadline == QueryDeadline::RealTime)
+        });
         Self {
-            expiry: Expiry {
-                budget,
-                at: Instant::now().checked_add(budget),
-            },
+            expiry: Expiry { budget, at },
             stopped: Arc::new(AtomicBool::new(false)),
             event_progress: AtomicBool::new(false),
             probe,
+            #[cfg(feature = "test-support")]
+            checks: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -248,6 +279,8 @@ impl Deadline {
             stopped: Arc::new(AtomicBool::new(false)),
             event_progress: AtomicBool::new(false),
             probe: None,
+            #[cfg(feature = "test-support")]
+            checks: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -295,9 +328,24 @@ impl Deadline {
     /// [`StoreError::QueryBudget`] when the budget is spent. The probe (a
     /// test hook) sees `step` first.
     pub(crate) fn check(&self, step: Step, connection: &Connection) -> Result<()> {
+        #[cfg(feature = "test-support")]
         if let Some(probe) = &self.probe {
-            run_probe(probe, step, connection);
+            if let Some(callback) = &probe.callback {
+                callback(step, connection);
+            }
+            if let QueryDeadline::AtCheck(target, occurrence) = probe.deadline {
+                let checks = if step == target {
+                    self.checks.fetch_add(1, Ordering::Relaxed) + 1
+                } else {
+                    self.checks.load(Ordering::Relaxed)
+                };
+                if checks >= occurrence {
+                    return Err(self.expiry.spent());
+                }
+            }
         }
+        #[cfg(not(feature = "test-support"))]
+        let _ = (step, connection);
         self.expiry.check()
     }
 
