@@ -256,8 +256,18 @@ mod items {
         query_items_scope_snapshot_contract, stats_contract, stats_member_scoping_contract,
         unified_column_contract, query_groups_contract, facet_counts_contract,
         grouped_paging_change_contract, grouped_scope_snapshot_contract,
-        milestone_catalog_contract, milestone_assignment_and_delete_contract,
+        milestone_catalog_contract, run_milestone_set_contract,
         milestone_exit_and_redaction_contract,
+    }
+
+    #[test]
+    fn milestone_assignment_and_delete_contract() -> TestResult {
+        case(|store| {
+            Box::pin(conformance::milestone_assignment_and_delete_contract_for(
+                store,
+                Some(board_core::StatusCategory::Active),
+            ))
+        })
     }
 }
 
@@ -7991,9 +8001,17 @@ mod delivery_r2 {
             board_core::ItemId::Project(id) => id,
             board_core::ItemId::Task(_) => return Err("expected project".into()),
         };
+        let keyed_create = WriteCtx {
+            idempotency: Some(board_store::Idempotency {
+                key: board_core::IdempotencyKey::parse("pg-ms-exit-create")?,
+                method: "create_project_milestone".into(),
+                fingerprint: board_core::Fingerprint::from_bytes([81; 32]),
+            }),
+            ..ctx.clone()
+        };
         let ms_exit = rt
             .block_on(store.create_project_milestone(
-                &ctx,
+                &keyed_create,
                 proj_exit,
                 MilestoneName::parse("SecretExitMs")?,
             ))?
@@ -8048,7 +8066,15 @@ mod delivery_r2 {
             board_core::ItemId::Task(id) => id,
             board_core::ItemId::Project(_) => return Err("expected task".into()),
         };
-        for tid_u in [t_clear, t_mv, t_det] {
+        let keyed_set = WriteCtx {
+            idempotency: Some(board_store::Idempotency {
+                key: board_core::IdempotencyKey::parse("pg-ms-exit-set")?,
+                method: "set_task_milestone".into(),
+                fingerprint: board_core::Fingerprint::from_bytes([82; 32]),
+            }),
+            ..ctx.clone()
+        };
+        for tid_u in [t_clear, t_mv] {
             rt.block_on(store.set_task_milestone(
                 &ctx,
                 tid_u,
@@ -8061,6 +8087,37 @@ mod delivery_r2 {
                 Some(ms_exit.id.to_string().as_str())
             );
         }
+        rt.block_on(store.set_task_milestone(
+            &keyed_set,
+            t_det,
+            proj_exit,
+            Some(ms_exit.id),
+            Precondition::default(),
+        ))?;
+        assert_eq!(
+            milestone_col(&mut admin, board_core::ItemId::Task(t_det))?.as_deref(),
+            Some(ms_exit.id.to_string().as_str())
+        );
+        let stored_before: i64 = admin
+            .query_one(
+                &format!(
+                    "SELECT COUNT(*) FROM {}.idempotency WHERE result LIKE '%SecretExitMs%'",
+                    workspace.schema
+                ),
+                &[],
+            )?
+            .get(0);
+        assert_eq!(stored_before, 2);
+        let ev_before: i64 = admin
+            .query_one(
+                &format!(
+                    "SELECT COUNT(*) FROM {}.events WHERE data LIKE '%SecretExitMs%'",
+                    workspace.schema
+                ),
+                &[],
+            )?
+            .get(0);
+        assert!(ev_before >= 2);
         let upd_clear = rt.block_on(store.update_item(
             &ctx,
             board_core::ItemId::Task(t_clear),
@@ -8140,7 +8197,39 @@ mod delivery_r2 {
                 &[],
             )?
             .get(0);
-        assert_eq!((leaked_ev, leaked_idem), (0, 0));
+        let redacted_idem: i64 = admin
+            .query_one(
+                &format!(
+                    "SELECT COUNT(*) FROM {}.idempotency WHERE result LIKE '%(deleted milestone)%'",
+                    workspace.schema
+                ),
+                &[],
+            )?
+            .get(0);
+        assert_eq!((leaked_ev, leaked_idem, redacted_idem), (0, 0, 2));
+        let replayed_create = rt.block_on(store.create_project_milestone(
+            &keyed_create,
+            proj_exit,
+            MilestoneName::parse("SecretExitMs")?,
+        ))?;
+        assert!(replayed_create.replayed);
+        assert_eq!(replayed_create.value.name.as_str(), "(deleted milestone)");
+        let replayed_set = rt.block_on(store.set_task_milestone(
+            &keyed_set,
+            t_det,
+            proj_exit,
+            Some(ms_exit.id),
+            Precondition::default(),
+        ))?;
+        assert!(replayed_set.replayed);
+        assert_eq!(
+            replayed_set
+                .value
+                .milestone
+                .as_deref()
+                .map(|m| m.name.as_str()),
+            Some("(deleted milestone)")
+        );
 
         let ms_batch = rt
             .block_on(store.create_project_milestone(
@@ -8193,6 +8282,1044 @@ mod delivery_r2 {
             )?
             .get(0);
         assert_eq!(remaining_ms, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_milestone_two_store_guard_races() -> TestResult {
+        use board_core::{
+            AgentLookup, BoardSlug, ConflictReason, CreatorLevel, Description, EventBody,
+            ItemChange, ItemFields, ItemId, ItemKind, ItemTitle, MilestoneName, Priority,
+            input::{NewBoard, NewItem, Position, Precondition},
+            limits,
+        };
+        use board_store::StoreError;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let workspace = Workspace::new()?;
+        migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+        workspace.grant_store_access()?;
+        let left = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let right = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let schema = workspace.schema.clone();
+        let role = workspace
+            .runtime_config()
+            .get_user()
+            .ok_or("runtime user")?
+            .to_owned();
+        workspace
+            .migrator_config()
+            .connect(NoTls)?
+            .batch_execute(&format!(
+                "CREATE FUNCTION {schema}.pause_ms_guard() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN \
+                   IF NEW.kind = 'member_left' THEN PERFORM pg_catalog.pg_advisory_xact_lock(7101); \
+                   ELSIF NEW.kind = 'item_board_changed' THEN PERFORM pg_catalog.pg_advisory_xact_lock(7102); \
+                   ELSIF NEW.kind = 'project_milestone_deleted' THEN PERFORM pg_catalog.pg_advisory_xact_lock(7103); \
+                   ELSIF NEW.kind = 'item_deleted' THEN PERFORM pg_catalog.pg_advisory_xact_lock(7104); \
+                   ELSIF NEW.kind = 'item_updated' AND NEW.data LIKE '%milestone%' THEN PERFORM pg_catalog.pg_advisory_xact_lock(7105); \
+                   END IF; \
+                   RETURN NEW; \
+                 END $$; \
+                 CREATE TRIGGER pause_ms_guard AFTER INSERT ON {schema}.events \
+                 FOR EACH ROW EXECUTE FUNCTION {schema}.pause_ms_guard()"
+            ))?;
+
+        let locker = Arc::new(Mutex::new(workspace.admin()?));
+        let observer = Arc::new(Mutex::new(workspace.admin()?));
+        let rt = runtime()?;
+
+        let exec_lock = |client: Arc<Mutex<postgres::Client>>, sql: String| async move {
+            tokio::task::spawn_blocking(
+                move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                    client
+                        .lock()
+                        .map_err(|_| "lock poisoned")?
+                        .batch_execute(&sql)?;
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(|e| format!("join error: {e}"))?
+            .map_err(|e| e.to_string())
+        };
+        let wait_lock = |observer: Arc<Mutex<postgres::Client>>, cond: String| async move {
+            for _ in 0..200 {
+                let obs = Arc::clone(&observer);
+                let sql = cond.clone();
+                let seen = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+                    let mut c = obs.lock().map_err(|_| "lock poisoned".to_owned())?;
+                    c.query_one(&sql, &[])
+                        .map(|r| r.get::<_, bool>(0))
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))??;
+                if seen {
+                    return Ok::<(), String>(());
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Err(format!("lock condition timed out: {cond}"))
+        };
+
+        let run_ordered = |lock_id: i64,
+                           first: std::pin::Pin<
+            Box<dyn std::future::Future<Output = ()> + Send>,
+        >,
+                           second: std::pin::Pin<
+            Box<dyn std::future::Future<Output = ()> + Send>,
+        >| {
+            let locker = Arc::clone(&locker);
+            let observer = Arc::clone(&observer);
+            let role = role.clone();
+            async move {
+                exec_lock(
+                    Arc::clone(&locker),
+                    format!("SELECT pg_advisory_lock({lock_id})"),
+                )
+                .await?;
+                let h1 = tokio::spawn(first);
+                let adv_sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                     WHERE a.usename = '{role}' AND NOT l.granted \
+                       AND l.locktype = 'advisory' AND l.objid = {lock_id})"
+                );
+                let wait_adv = wait_lock(Arc::clone(&observer), adv_sql).await;
+                if let Err(err) = wait_adv {
+                    let _ = exec_lock(
+                        Arc::clone(&locker),
+                        "SELECT pg_advisory_unlock_all()".into(),
+                    )
+                    .await;
+                    let _ = h1.await;
+                    return Err(err);
+                }
+                let h2 = tokio::spawn(second);
+                let tx_sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                     WHERE a.usename = '{role}' AND NOT l.granted AND l.locktype = 'transactionid')"
+                );
+                let wait_tx = wait_lock(Arc::clone(&observer), tx_sql).await;
+                let _ = exec_lock(
+                    Arc::clone(&locker),
+                    format!("SELECT pg_advisory_unlock({lock_id})"),
+                )
+                .await;
+                wait_tx?;
+                h1.await.map_err(|e| format!("first join error: {e}"))?;
+                h2.await.map_err(|e| format!("second join error: {e}"))?;
+                Ok::<(), String>(())
+            }
+        };
+
+        rt.block_on(async {
+            let now = Timestamp::now().0;
+            let owner_agent = left
+                .register_agent(
+                    &admin_ctx(now),
+                    serde_json::from_value(
+                        serde_json::json!({"name": "pg-2s-owner", "kind": "agent"}),
+                    )?,
+                    TokenDigest::new([71; 32]),
+                )
+                .await?
+                .value;
+            let member_agent = left
+                .register_agent(
+                    &admin_ctx(now),
+                    serde_json::from_value(
+                        serde_json::json!({"name": "pg-2s-member", "kind": "agent"}),
+                    )?,
+                    TokenDigest::new([72; 32]),
+                )
+                .await?
+                .value;
+            let member_id = member_agent.id;
+            let owner = WriteCtx {
+                actor: ActorRef::Agent {
+                    agent: board_core::AgentRef::from(&owner_agent),
+                    token_digest: TokenDigest::new([71; 32]),
+                },
+                ..admin_ctx(now)
+            };
+            let member = WriteCtx {
+                actor: ActorRef::Agent {
+                    agent: board_core::AgentRef::from(&member_agent),
+                    token_digest: TokenDigest::new([72; 32]),
+                },
+                ..admin_ctx(now)
+            };
+            let mk_board = |slug: &str| NewBoard {
+                slug: BoardSlug::parse(slug).expect("slug"),
+                name: slug.into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+                icon: None,
+                color: None,
+            };
+            let board = left
+                .create_board(&owner, mk_board("pg-2s-src"))
+                .await?
+                .value
+                .board
+                .id;
+            let b_move_target = left
+                .create_board(&owner, mk_board("ms-move-target"))
+                .await?
+                .value
+                .board
+                .id;
+            left.add_member(&owner, board, AgentLookup::Id(member_id), None)
+                .await?;
+            left.add_member(&owner, b_move_target, AgentLookup::Id(member_id), None)
+                .await?;
+            let mk_item = |kind, title: &str, project| NewItem {
+                estimate: None,
+                due: None,
+                creator_level: Some(CreatorLevel::None),
+                board,
+                kind,
+                project,
+                subscribers: Vec::new(),
+                create_missing: false,
+                title: ItemTitle::parse(title).expect("title"),
+                description: Description::empty(),
+                status: None,
+                position: Position::Bottom,
+                owner: None,
+                priority: Priority::None,
+                labels: Vec::new(),
+                pull_requests: Vec::new(),
+                links: Vec::new(),
+                fields: ItemFields::new(),
+                parent: None,
+                dependencies: Vec::new(),
+                key: None,
+            };
+            let proj = match left
+                .create_item(&owner, mk_item(ItemKind::Project, "MainProj", None), None)
+                .await?
+                .value
+                .item
+                .id
+            {
+                ItemId::Project(id) => id,
+                ItemId::Task(_) => return Err("expected project".into()),
+            };
+            let mk_task = |store: &Arc<PgStore>, owner: &WriteCtx, title: &str, p| {
+                let store = Arc::clone(store);
+                let owner = owner.clone();
+                let item = mk_item(ItemKind::Task, title, Some(p));
+                async move {
+                    match store.create_item(&owner, item, None).await?.value.item.id {
+                        ItemId::Task(id) => Ok::<_, Box<dyn std::error::Error>>(id),
+                        ItemId::Project(_) => Err("expected task".into()),
+                    }
+                }
+            };
+
+            let m_rm = left
+                .create_project_milestone(&owner, proj, MilestoneName::parse("MemberRemovalSet")?)
+                .await?
+                .value;
+            let t_rm = mk_task(&left, &owner, "TaskRmSet", proj).await?;
+            let rm_out = Arc::new(Mutex::new(None));
+            let set_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7101,
+                {
+                    let (s, o, out) = (Arc::clone(&left), owner.clone(), Arc::clone(&rm_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.remove_member(&o, board, AgentLookup::Id(member_id), false)
+                                .await,
+                        );
+                    })
+                },
+                {
+                    let (s, m, out) = (Arc::clone(&right), member.clone(), Arc::clone(&set_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.set_task_milestone(
+                                &m,
+                                t_rm,
+                                proj,
+                                Some(m_rm.id),
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            rm_out.lock().unwrap().take().unwrap()?;
+            assert!(matches!(
+                set_out.lock().unwrap().take().unwrap(),
+                Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
+            ));
+            assert!(
+                left.get_item(ItemId::Task(t_rm))
+                    .await?
+                    .value
+                    .card
+                    .milestone
+                    .is_none()
+            );
+            left.add_member(&owner, board, AgentLookup::Id(member_id), None)
+                .await?;
+
+            let set_out = Arc::new(Mutex::new(None));
+            let rm_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7105,
+                {
+                    let (s, m, out) = (Arc::clone(&left), member.clone(), Arc::clone(&set_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.set_task_milestone(
+                                &m,
+                                t_rm,
+                                proj,
+                                Some(m_rm.id),
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+                {
+                    let (s, o, out) = (Arc::clone(&right), owner.clone(), Arc::clone(&rm_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.remove_member(&o, board, AgentLookup::Id(member_id), false)
+                                .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            let set_w = set_out.lock().unwrap().take().unwrap()?;
+            let rm_w = rm_out.lock().unwrap().take().unwrap()?;
+            assert!(set_w.events[0].seq < rm_w.events[0].seq);
+            assert_eq!(
+                left.get_item(ItemId::Task(t_rm))
+                    .await?
+                    .value
+                    .card
+                    .milestone
+                    .as_deref()
+                    .map(|m| m.id),
+                Some(m_rm.id)
+            );
+            left.set_task_milestone(&owner, t_rm, proj, None, Precondition::default())
+                .await?;
+            left.add_member(&owner, board, AgentLookup::Id(member_id), None)
+                .await?;
+
+            let rm_out = Arc::new(Mutex::new(None));
+            let del_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7101,
+                {
+                    let (s, o, out) = (Arc::clone(&left), owner.clone(), Arc::clone(&rm_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.remove_member(&o, board, AgentLookup::Id(member_id), false)
+                                .await,
+                        );
+                    })
+                },
+                {
+                    let (s, m, out) = (Arc::clone(&right), member.clone(), Arc::clone(&del_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() =
+                            Some(s.delete_project_milestone(&m, proj, m_rm.id, false).await);
+                    })
+                },
+            )
+            .await?;
+            rm_out.lock().unwrap().take().unwrap()?;
+            assert!(matches!(
+                del_out.lock().unwrap().take().unwrap(),
+                Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
+            ));
+            assert!(
+                left.list_project_milestones(proj, None)
+                    .await?
+                    .value
+                    .milestones
+                    .iter()
+                    .any(|r| r.milestone.id == m_rm.id)
+            );
+            left.add_member(&owner, board, AgentLookup::Id(member_id), None)
+                .await?;
+
+            let del_out = Arc::new(Mutex::new(None));
+            let rm_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7103,
+                {
+                    let (s, m, out) = (Arc::clone(&left), member.clone(), Arc::clone(&del_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() =
+                            Some(s.delete_project_milestone(&m, proj, m_rm.id, false).await);
+                    })
+                },
+                {
+                    let (s, o, out) = (Arc::clone(&right), owner.clone(), Arc::clone(&rm_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.remove_member(&o, board, AgentLookup::Id(member_id), false)
+                                .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            let del_w = del_out.lock().unwrap().take().unwrap()?;
+            let rm_w = rm_out.lock().unwrap().take().unwrap()?;
+            assert!(del_w.events[0].seq < rm_w.events[0].seq);
+            assert!(
+                !left
+                    .list_project_milestones(proj, None)
+                    .await?
+                    .value
+                    .milestones
+                    .iter()
+                    .any(|r| r.milestone.id == m_rm.id)
+            );
+            left.add_member(&owner, board, AgentLookup::Id(member_id), None)
+                .await?;
+
+            let m_mv = left
+                .create_project_milestone(&owner, proj, MilestoneName::parse("MoveSet")?)
+                .await?
+                .value;
+            let t_mv_a = mk_task(&left, &owner, "TaskMoveSet", proj).await?;
+            let mv_out = Arc::new(Mutex::new(None));
+            let set_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7102,
+                {
+                    let (s, o, out) = (Arc::clone(&left), owner.clone(), Arc::clone(&mv_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.move_item_board(
+                                &o,
+                                ItemId::Task(t_mv_a),
+                                b_move_target,
+                                None,
+                                None,
+                                None,
+                                Precondition::default(),
+                                limits::ATTACHMENT_QUOTA_BYTES_DEFAULT,
+                            )
+                            .await,
+                        );
+                    })
+                },
+                {
+                    let (s, m, out) = (Arc::clone(&right), member.clone(), Arc::clone(&set_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.set_task_milestone(
+                                &m,
+                                t_mv_a,
+                                proj,
+                                Some(m_mv.id),
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            mv_out.lock().unwrap().take().unwrap()?;
+            assert!(matches!(
+                set_out.lock().unwrap().take().unwrap(),
+                Err(StoreError::Conflict(ConflictReason::TaskProjectChanged))
+            ));
+            assert!(
+                left.get_item(ItemId::Task(t_mv_a))
+                    .await?
+                    .value
+                    .card
+                    .milestone
+                    .is_none()
+            );
+
+            let t_mv_b = mk_task(&left, &owner, "TaskMoveSetSecond", proj).await?;
+            let set_out = Arc::new(Mutex::new(None));
+            let mv_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7105,
+                {
+                    let (s, m, out) = (Arc::clone(&left), member.clone(), Arc::clone(&set_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.set_task_milestone(
+                                &m,
+                                t_mv_b,
+                                proj,
+                                Some(m_mv.id),
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+                {
+                    let (s, o, out) = (Arc::clone(&right), owner.clone(), Arc::clone(&mv_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.move_item_board(
+                                &o,
+                                ItemId::Task(t_mv_b),
+                                b_move_target,
+                                None,
+                                None,
+                                None,
+                                Precondition::default(),
+                                limits::ATTACHMENT_QUOTA_BYTES_DEFAULT,
+                            )
+                            .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            let set_w = set_out.lock().unwrap().take().unwrap()?;
+            let mv_w = mv_out.lock().unwrap().take().unwrap()?;
+            assert!(set_w.events[0].seq < mv_w.events[0].seq);
+            assert!(mv_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemBoardChanged { changes, .. }
+                    if changes.contains(&ItemChange::MilestoneId {
+                        from: Some(m_mv.id),
+                        to: None,
+                    })
+            )));
+            assert!(
+                left.get_item(ItemId::Task(t_mv_b))
+                    .await?
+                    .value
+                    .card
+                    .milestone
+                    .is_none()
+            );
+
+            let t_mv_del_a = mk_task(&left, &owner, "TaskMoveDelete", proj).await?;
+            left.set_task_milestone(
+                &owner,
+                t_mv_del_a,
+                proj,
+                Some(m_mv.id),
+                Precondition::default(),
+            )
+            .await?;
+            let mv_out = Arc::new(Mutex::new(None));
+            let del_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7102,
+                {
+                    let (s, o, out) = (Arc::clone(&left), owner.clone(), Arc::clone(&mv_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.move_item_board(
+                                &o,
+                                ItemId::Task(t_mv_del_a),
+                                b_move_target,
+                                None,
+                                None,
+                                None,
+                                Precondition::default(),
+                                limits::ATTACHMENT_QUOTA_BYTES_DEFAULT,
+                            )
+                            .await,
+                        );
+                    })
+                },
+                {
+                    let (s, m, out) = (Arc::clone(&right), member.clone(), Arc::clone(&del_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() =
+                            Some(s.delete_project_milestone(&m, proj, m_mv.id, true).await);
+                    })
+                },
+            )
+            .await?;
+            let mv_w = mv_out.lock().unwrap().take().unwrap()?;
+            let del_w = del_out.lock().unwrap().take().unwrap()?;
+            assert!(mv_w.events[0].seq < del_w.events[0].seq);
+            assert_eq!(del_w.events.len(), 1);
+            assert!(mv_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemBoardChanged { changes, .. }
+                    if changes.contains(&ItemChange::MilestoneId {
+                        from: Some(m_mv.id),
+                        to: None,
+                    })
+            )));
+
+            let m_mv_b = left
+                .create_project_milestone(&owner, proj, MilestoneName::parse("MoveDelete")?)
+                .await?
+                .value;
+            let t_mv_del_b = mk_task(&left, &owner, "TaskMoveDeleteSecond", proj).await?;
+            left.set_task_milestone(
+                &owner,
+                t_mv_del_b,
+                proj,
+                Some(m_mv_b.id),
+                Precondition::default(),
+            )
+            .await?;
+            let del_out = Arc::new(Mutex::new(None));
+            let mv_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7103,
+                {
+                    let (s, m, out) = (Arc::clone(&left), member.clone(), Arc::clone(&del_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() =
+                            Some(s.delete_project_milestone(&m, proj, m_mv_b.id, true).await);
+                    })
+                },
+                {
+                    let (s, o, out) = (Arc::clone(&right), owner.clone(), Arc::clone(&mv_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.move_item_board(
+                                &o,
+                                ItemId::Task(t_mv_del_b),
+                                b_move_target,
+                                None,
+                                None,
+                                None,
+                                Precondition::default(),
+                                limits::ATTACHMENT_QUOTA_BYTES_DEFAULT,
+                            )
+                            .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            let del_w = del_out.lock().unwrap().take().unwrap()?;
+            let mv_w = mv_out.lock().unwrap().take().unwrap()?;
+            assert!(del_w.events[0].seq < mv_w.events[0].seq);
+            assert_eq!(del_w.events.len(), 2);
+            assert!(!mv_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemBoardChanged { changes, .. }
+                    if changes.iter().any(|c| matches!(c, ItemChange::MilestoneId { .. }))
+            )));
+
+            let m_det_a = left
+                .create_project_milestone(&owner, proj, MilestoneName::parse("DetachSet")?)
+                .await?
+                .value;
+            let t_det_a = mk_task(&left, &owner, "TaskDetachSet", proj).await?;
+            let del_out = Arc::new(Mutex::new(None));
+            let set_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7103,
+                {
+                    let (s, o, out) = (Arc::clone(&left), owner.clone(), Arc::clone(&del_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() =
+                            Some(s.delete_project_milestone(&o, proj, m_det_a.id, true).await);
+                    })
+                },
+                {
+                    let (s, m, out) = (Arc::clone(&right), member.clone(), Arc::clone(&set_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.set_task_milestone(
+                                &m,
+                                t_det_a,
+                                proj,
+                                Some(m_det_a.id),
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            let del_w = del_out.lock().unwrap().take().unwrap()?;
+            assert_eq!(del_w.events.len(), 1);
+            assert!(matches!(
+                set_out.lock().unwrap().take().unwrap(),
+                Err(StoreError::NotFound { what: "milestone" })
+            ));
+            assert!(
+                left.get_item(ItemId::Task(t_det_a))
+                    .await?
+                    .value
+                    .card
+                    .milestone
+                    .is_none()
+            );
+
+            let m_det_b = left
+                .create_project_milestone(&owner, proj, MilestoneName::parse("DetachSetSecond")?)
+                .await?
+                .value;
+            let set_out = Arc::new(Mutex::new(None));
+            let del_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7105,
+                {
+                    let (s, m, out) = (Arc::clone(&left), member.clone(), Arc::clone(&set_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.set_task_milestone(
+                                &m,
+                                t_det_a,
+                                proj,
+                                Some(m_det_b.id),
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+                {
+                    let (s, o, out) = (Arc::clone(&right), owner.clone(), Arc::clone(&del_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() =
+                            Some(s.delete_project_milestone(&o, proj, m_det_b.id, true).await);
+                    })
+                },
+            )
+            .await?;
+            let set_w = set_out.lock().unwrap().take().unwrap()?;
+            let del_w = del_out.lock().unwrap().take().unwrap()?;
+            assert!(set_w.events[0].seq < del_w.events[0].seq);
+            assert_eq!(del_w.events.len(), 2);
+            assert!(
+                left.get_item(ItemId::Task(t_det_a))
+                    .await?
+                    .value
+                    .card
+                    .milestone
+                    .is_none()
+            );
+
+            let p_det_a = match left
+                .create_item(
+                    &owner,
+                    mk_item(ItemKind::Project, "ProjectDetach", None),
+                    None,
+                )
+                .await?
+                .value
+                .item
+                .id
+            {
+                ItemId::Project(id) => id,
+                ItemId::Task(_) => return Err("expected project".into()),
+            };
+            let m_pdet_a = left
+                .create_project_milestone(&owner, p_det_a, MilestoneName::parse("ProjectDetach")?)
+                .await?
+                .value;
+            let t_pdet_a = mk_task(&left, &owner, "TaskProjectDetach", p_det_a).await?;
+            let pdel_out = Arc::new(Mutex::new(None));
+            let set_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7104,
+                {
+                    let (s, o, out) = (Arc::clone(&left), owner.clone(), Arc::clone(&pdel_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.delete_item(
+                                &o,
+                                ItemId::Project(p_det_a),
+                                false,
+                                true,
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+                {
+                    let (s, m, out) = (Arc::clone(&right), member.clone(), Arc::clone(&set_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.set_task_milestone(
+                                &m,
+                                t_pdet_a,
+                                p_det_a,
+                                Some(m_pdet_a.id),
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            pdel_out.lock().unwrap().take().unwrap()?;
+            assert!(matches!(
+                set_out.lock().unwrap().take().unwrap(),
+                Err(StoreError::Conflict(ConflictReason::TaskProjectChanged))
+            ));
+
+            let p_det_b = match left
+                .create_item(
+                    &owner,
+                    mk_item(ItemKind::Project, "ProjectDetachSecond", None),
+                    None,
+                )
+                .await?
+                .value
+                .item
+                .id
+            {
+                ItemId::Project(id) => id,
+                ItemId::Task(_) => return Err("expected project".into()),
+            };
+            let m_pdet_b = left
+                .create_project_milestone(&owner, p_det_b, MilestoneName::parse("ProjectDetach")?)
+                .await?
+                .value;
+            let t_pdet_b = mk_task(&left, &owner, "TaskProjectDetachSecond", p_det_b).await?;
+            let set_out = Arc::new(Mutex::new(None));
+            let pdel_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7105,
+                {
+                    let (s, m, out) = (Arc::clone(&left), member.clone(), Arc::clone(&set_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.set_task_milestone(
+                                &m,
+                                t_pdet_b,
+                                p_det_b,
+                                Some(m_pdet_b.id),
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+                {
+                    let (s, o, out) = (Arc::clone(&right), owner.clone(), Arc::clone(&pdel_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.delete_item(
+                                &o,
+                                ItemId::Project(p_det_b),
+                                false,
+                                true,
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            let set_w = set_out.lock().unwrap().take().unwrap()?;
+            let pdel_w = pdel_out.lock().unwrap().take().unwrap()?;
+            assert!(set_w.events[0].seq < pdel_w.events[0].seq);
+            assert!(pdel_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemUpdated {
+                    item,
+                    changes: Some(changes),
+                    ..
+                } if item.id == ItemId::Task(t_pdet_b)
+                    && changes.contains(&ItemChange::MilestoneId {
+                        from: Some(m_pdet_b.id),
+                        to: None,
+                    })
+            )));
+
+            let p_dd_a = match left
+                .create_item(
+                    &owner,
+                    mk_item(ItemKind::Project, "ProjectDetachDelete", None),
+                    None,
+                )
+                .await?
+                .value
+                .item
+                .id
+            {
+                ItemId::Project(id) => id,
+                ItemId::Task(_) => return Err("expected project".into()),
+            };
+            let m_dd_a = left
+                .create_project_milestone(
+                    &owner,
+                    p_dd_a,
+                    MilestoneName::parse("ProjectDetachDelete")?,
+                )
+                .await?
+                .value;
+            let t_dd_a = mk_task(&left, &owner, "TaskProjectDetachDelete", p_dd_a).await?;
+            left.set_task_milestone(
+                &owner,
+                t_dd_a,
+                p_dd_a,
+                Some(m_dd_a.id),
+                Precondition::default(),
+            )
+            .await?;
+            let pdel_out = Arc::new(Mutex::new(None));
+            let del_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7104,
+                {
+                    let (s, o, out) = (Arc::clone(&left), owner.clone(), Arc::clone(&pdel_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.delete_item(
+                                &o,
+                                ItemId::Project(p_dd_a),
+                                false,
+                                true,
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+                {
+                    let (s, m, out) = (Arc::clone(&right), member.clone(), Arc::clone(&del_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.delete_project_milestone(&m, p_dd_a, m_dd_a.id, true)
+                                .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            let pdel_w = pdel_out.lock().unwrap().take().unwrap()?;
+            assert!(matches!(
+                del_out.lock().unwrap().take().unwrap(),
+                Err(StoreError::NotFound { what: "project" })
+            ));
+            assert!(pdel_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemUpdated {
+                    item,
+                    changes: Some(changes),
+                    ..
+                } if item.id == ItemId::Task(t_dd_a)
+                    && changes.contains(&ItemChange::MilestoneId {
+                        from: Some(m_dd_a.id),
+                        to: None,
+                    })
+            )));
+
+            let p_dd_b = match left
+                .create_item(
+                    &owner,
+                    mk_item(ItemKind::Project, "ProjectDetachDeleteSecond", None),
+                    None,
+                )
+                .await?
+                .value
+                .item
+                .id
+            {
+                ItemId::Project(id) => id,
+                ItemId::Task(_) => return Err("expected project".into()),
+            };
+            let m_dd_b = left
+                .create_project_milestone(
+                    &owner,
+                    p_dd_b,
+                    MilestoneName::parse("ProjectDetachDelete")?,
+                )
+                .await?
+                .value;
+            let t_dd_b = mk_task(&left, &owner, "TaskProjectDetachDeleteSecond", p_dd_b).await?;
+            left.set_task_milestone(
+                &owner,
+                t_dd_b,
+                p_dd_b,
+                Some(m_dd_b.id),
+                Precondition::default(),
+            )
+            .await?;
+            let del_out = Arc::new(Mutex::new(None));
+            let pdel_out = Arc::new(Mutex::new(None));
+            run_ordered(
+                7103,
+                {
+                    let (s, m, out) = (Arc::clone(&left), member.clone(), Arc::clone(&del_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.delete_project_milestone(&m, p_dd_b, m_dd_b.id, true)
+                                .await,
+                        );
+                    })
+                },
+                {
+                    let (s, o, out) = (Arc::clone(&right), owner.clone(), Arc::clone(&pdel_out));
+                    Box::pin(async move {
+                        *out.lock().unwrap() = Some(
+                            s.delete_item(
+                                &o,
+                                ItemId::Project(p_dd_b),
+                                false,
+                                true,
+                                Precondition::default(),
+                            )
+                            .await,
+                        );
+                    })
+                },
+            )
+            .await?;
+            let del_w = del_out.lock().unwrap().take().unwrap()?;
+            let pdel_w = pdel_out.lock().unwrap().take().unwrap()?;
+            assert!(del_w.events[0].seq < pdel_w.events[0].seq);
+            assert!(del_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemUpdated {
+                    item,
+                    changes: Some(changes),
+                    ..
+                } if item.id == ItemId::Task(t_dd_b)
+                    && changes.contains(&ItemChange::MilestoneId {
+                        from: Some(m_dd_b.id),
+                        to: None,
+                    })
+            )));
+            assert!(!pdel_w.events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::ItemUpdated {
+                    changes: Some(changes),
+                    ..
+                } if changes.iter().any(|c| matches!(c, ItemChange::MilestoneId { .. }))
+            )));
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
         Ok(())
     }
 }

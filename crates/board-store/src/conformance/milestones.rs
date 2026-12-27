@@ -1085,6 +1085,14 @@ pub async fn run_milestone_set_contract(store: Arc<dyn Store>) -> CaseResult {
 
 #[doc(hidden)]
 pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> CaseResult {
+    Box::pin(milestone_assignment_and_delete_contract_for(store, None)).await
+}
+
+#[doc(hidden)]
+pub async fn milestone_assignment_and_delete_contract_for(
+    store: Arc<dyn Store>,
+    expected_noop_status_category: Option<StatusCategory>,
+) -> CaseResult {
     if !store.supports_milestones() {
         return Ok(());
     }
@@ -1238,7 +1246,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     );
 
     let m_rm_set = store
-        .create_project_milestone(&owner, p1, MilestoneName::parse("RaceRmSet")?)
+        .create_project_milestone(&owner, p1, MilestoneName::parse("MemberRemovalSet")?)
         .await?
         .value;
     let (set_res, rm_res) = tokio::join!(
@@ -1319,15 +1327,18 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         .add_member(&owner, board, AgentLookup::Id(member_id), None)
         .await?;
 
-    let b_race_mv = make_board(&store, "ms-race-mv", 71).await?.board.id;
+    let b_move_target = make_board(&store, "ms-move-target", 71).await?.board.id;
+    store
+        .add_member(&owner, b_move_target, AgentLookup::Id(member_id), None)
+        .await?;
     let m_mv_set = store
-        .create_project_milestone(&owner, p1, MilestoneName::parse("RaceMvSet")?)
+        .create_project_milestone(&owner, p1, MilestoneName::parse("MoveSet")?)
         .await?
         .value;
     let t_mv_set = match store
         .create_item(
             &owner,
-            make_task("TRaceMvSet", Some(active_st), Some(p1))?,
+            make_task("TaskMoveSet", Some(active_st), Some(p1))?,
             None,
         )
         .await?
@@ -1349,7 +1360,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         store.move_item_board(
             &owner,
             ItemId::Task(t_mv_set),
-            b_race_mv,
+            b_move_target,
             None,
             None,
             None,
@@ -1387,7 +1398,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     let t_mv_del = match store
         .create_item(
             &owner,
-            make_task("TRaceMvDel", Some(active_st), Some(p1))?,
+            make_task("TaskMoveDelete", Some(active_st), Some(p1))?,
             None,
         )
         .await?
@@ -1412,7 +1423,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         store.move_item_board(
             &owner,
             ItemId::Task(t_mv_del),
-            b_race_mv,
+            b_move_target,
             None,
             None,
             None,
@@ -1457,7 +1468,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     );
 
     let m_det_set = store
-        .create_project_milestone(&owner, p1, MilestoneName::parse("RaceDetSet")?)
+        .create_project_milestone(&owner, p1, MilestoneName::parse("DetachSet")?)
         .await?
         .value;
     let (set_res, det_res) = tokio::join!(
@@ -1496,7 +1507,7 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
             .is_none()
     );
 
-    let mut p_det_in = item_input(board, None, "PDetSet", Position::Bottom, None, None)?;
+    let mut p_det_in = item_input(board, None, "ProjectDetach", Position::Bottom, None, None)?;
     p_det_in.kind = ItemKind::Project;
     let p_det = match store
         .create_item(&owner, p_det_in, None)
@@ -1509,13 +1520,13 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         ItemId::Task(_) => return Err(StoreError::Invalid("expected project".into())),
     };
     let m_pdet = store
-        .create_project_milestone(&owner, p_det, MilestoneName::parse("RacePDet")?)
+        .create_project_milestone(&owner, p_det, MilestoneName::parse("ProjectDetach")?)
         .await?
         .value;
     let t_pdet = match store
         .create_item(
             &owner,
-            make_task("TRacePDet", Some(active_st), Some(p_det))?,
+            make_task("TaskProjectDetach", Some(active_st), Some(p_det))?,
             None,
         )
         .await?
@@ -1566,7 +1577,14 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     assert!(t_pdet_after.project_id.is_none());
     assert!(t_pdet_after.milestone.is_none());
 
-    let mut p_det2_in = item_input(board, None, "PDetDel", Position::Bottom, None, None)?;
+    let mut p_det2_in = item_input(
+        board,
+        None,
+        "ProjectDetachDelete",
+        Position::Bottom,
+        None,
+        None,
+    )?;
     p_det2_in.kind = ItemKind::Project;
     let p_det2 = match store
         .create_item(&owner, p_det2_in, None)
@@ -1579,13 +1597,13 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         ItemId::Task(_) => return Err(StoreError::Invalid("expected project".into())),
     };
     let m_pdet2 = store
-        .create_project_milestone(&owner, p_det2, MilestoneName::parse("RacePDetDel")?)
+        .create_project_milestone(&owner, p_det2, MilestoneName::parse("ProjectDetachDelete")?)
         .await?
         .value;
     let t_pdet2 = match store
         .create_item(
             &owner,
-            make_task("TRacePDetDel", Some(active_st), Some(p_det2))?,
+            make_task("TaskProjectDetachDelete", Some(active_st), Some(p_det2))?,
             None,
         )
         .await?
@@ -1945,6 +1963,10 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     )
     .await?;
     assert_eq!(
+        noop_clear_wait.value.status_category,
+        expected_noop_status_category
+    );
+    assert_eq!(
         noop_clear_wait
             .value
             .milestone
@@ -2021,6 +2043,10 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
     )
     .await?;
     assert_eq!(
+        noop_sub.value.status_category,
+        expected_noop_status_category
+    );
+    assert_eq!(
         noop_sub
             .value
             .milestone
@@ -2057,6 +2083,10 @@ pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> 
         ),
     )
     .await?;
+    assert_eq!(
+        noop_reactivate.value.status_category,
+        expected_noop_status_category
+    );
     assert_eq!(
         noop_reactivate
             .value
