@@ -91,9 +91,9 @@ mod favorites;
 pub use favorites::{board_delete_favorites_contract, favorites_contract};
 mod milestones;
 pub use milestones::{
-    milestone_assignment_and_delete_contract, milestone_catalog_contract,
-    milestone_exit_and_redaction_contract, run_milestone_catalog_contract,
-    run_milestone_set_contract,
+    milestone_assignment_and_delete_contract, milestone_assignment_and_delete_contract_for,
+    milestone_catalog_contract, milestone_exit_and_redaction_contract,
+    run_milestone_catalog_contract, run_milestone_set_contract,
 };
 mod inbox;
 pub use inbox::{

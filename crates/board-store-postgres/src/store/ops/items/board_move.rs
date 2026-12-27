@@ -280,7 +280,7 @@ pub(in crate::store) fn move_item_board(
         )?;
     }
     m.c.exec(
-        "UPDATE @.items SET board_id=$2,number=$3,key=$4 WHERE id=$1",
+        "UPDATE @.items SET board_id=$2,number=$3,key=$4,milestone_id=NULL WHERE id=$1",
         &[&item_text, &to_board.to_string(), &integer(number)?, &key],
     )?;
     m.c.exec(
@@ -349,6 +349,7 @@ pub(in crate::store) fn move_item_board(
     } else {
         None
     };
+    let cleared_milestone = detail.card.milestone.take().map(|ms| ms.id);
     changed(m, &before, &mut detail, true)?;
     if old_open != new_open {
         deps::refresh(m, &[source.id, to_board], &[(id, unlinked.as_ref())])?;
@@ -369,6 +370,10 @@ pub(in crate::store) fn move_item_board(
         (before.card.project_id != detail.card.project_id).then(|| (
             ItemChange::ProjectId { from: cleared.project.clone(), to: new_project_on_source },
             ItemChange::ProjectId { from: old_project_on_target, to: new_project_on_target },
+        )),
+        cleared_milestone.map(|from| (
+            ItemChange::MilestoneId { from: Some(from), to: None },
+            ItemChange::MilestoneId { from: Some(from), to: None },
         )),
         before.card.parent_id.is_some().then(|| (
             ItemChange::ParentId { from: cleared.parent.clone(), to: None },

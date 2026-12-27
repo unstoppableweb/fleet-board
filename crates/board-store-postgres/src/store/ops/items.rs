@@ -59,8 +59,8 @@ pub(in crate::store) use history::{
     Progress, Scan, Scans, activity, activity_hosted, history, mentions_of,
 };
 pub(in crate::store) use milestones::{
-    create_project_milestone, list_project_milestones, rename_project_milestone,
-    reorder_project_milestones, set_task_milestone,
+    create_project_milestone, delete_project_milestone, list_project_milestones,
+    rename_project_milestone, reorder_project_milestones, set_task_milestone,
 };
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,

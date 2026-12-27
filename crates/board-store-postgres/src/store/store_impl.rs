@@ -146,6 +146,9 @@ impl Store for PgStore {
     fn supports_favorites(&self) -> bool {
         true
     }
+    fn supports_milestones(&self) -> bool {
+        true
+    }
     async fn favorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
         let agent = board_store::favorite_owner(&ctx.actor)?;
         self.write(ctx, (agent, item, true), favorites::set).await
@@ -1385,6 +1388,7 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn rename_project_milestone(&self, ctx: &WriteCtx, p: ProjectId, id: MilestoneId, n: MilestoneName) -> Result<Written<ProjectMilestone>> { self.write(ctx, (p, id, n), items::rename_project_milestone).await }
     #[rustfmt::skip]    async fn reorder_project_milestones(&self, ctx: &WriteCtx, p: ProjectId, o: Vec<MilestoneId>, if_o: Option<Vec<MilestoneId>>) -> Result<Written<Vec<ProjectMilestone>>> { self.write(ctx, (p, o, if_o), items::reorder_project_milestones).await }
     #[rustfmt::skip]    async fn set_task_milestone(&self, ctx: &WriteCtx, t: TaskId, p: ProjectId, m: Option<MilestoneId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (t, p, m, pre), items::set_task_milestone).await }
+    #[rustfmt::skip]    async fn delete_project_milestone(&self, ctx: &WriteCtx, p: ProjectId, id: MilestoneId, d: bool) -> Result<Written<MilestoneId>> { self.write(ctx, (p, id, d), items::delete_project_milestone).await }
     #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backups")) }
 }
 

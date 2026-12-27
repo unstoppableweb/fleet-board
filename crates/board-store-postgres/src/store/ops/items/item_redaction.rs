@@ -33,6 +33,7 @@ use crate::store::{
 const DELETED_ITEM_TITLE: &str = "(deleted item)";
 /// The name that a deleted board's stored copies show.
 const DELETED_BOARD_NAME: &str = "(deleted board)";
+const DELETED_MILESTONE_NAME: &str = "(deleted milestone)";
 const TEXT_SIBLINGS: &[&str] = &[
     "mentioned",
     "unresolved_mentions",
@@ -294,6 +295,19 @@ impl Removal {
                 }
                 if self.is_item(map.get("id")) && map.get("title").is_some_and(Value::is_string) {
                     changed |= scrub_item_object(map);
+                }
+                if self.is_item(map.get("project_id")) {
+                    if map
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.starts_with(board_core::MilestoneId::PREFIX))
+                        && map.get("name").is_some_and(Value::is_string)
+                    {
+                        changed |= set_string(map, "name", DELETED_MILESTONE_NAME);
+                    }
+                    if let Some(Value::Object(ms)) = map.get_mut("milestone") {
+                        changed |= set_string(ms, "name", DELETED_MILESTONE_NAME);
+                    }
                 }
                 if self.is_board(map.get("id")) && map.contains_key("slug") {
                     changed |= set_string(map, "name", DELETED_BOARD_NAME);

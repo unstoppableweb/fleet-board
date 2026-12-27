@@ -688,7 +688,7 @@ pub(super) fn write_once<T: Serialize>(
             )?;
         }
         if let Some((member, _)) = hosted {
-            hosted::project(&mut m.c, member, &mut value)?;
+            hosted::project(&mut m.c, member, &mut value, false)?;
         }
         redacting = m.checkpoint;
         revocations = super::watches::ReadRevocation::collect(

@@ -29,7 +29,7 @@ pub(in crate::store) fn delete_item(
     let mut detached = Vec::new();
     if item.card.kind == ItemKind::Project {
         let tasks = mutation.c.rows(
-            "SELECT data FROM @.items WHERE project_id=$1 ORDER BY id",
+            "SELECT data,milestone_id FROM @.items WHERE project_id=$1 ORDER BY id",
             &[&id.to_string()],
         )?;
         if !tasks.is_empty() && !detach {
@@ -39,22 +39,42 @@ pub(in crate::store) fn delete_item(
         }
         for row in tasks {
             let mut task: ItemDetail = decode(col(&row, 0)?)?;
+            let cleared_milestone: Option<board_core::MilestoneId> = col::<Option<&str>>(&row, 1)?
+                .map(str::parse)
+                .transpose()
+                .map_err(invalid)?;
             detached.push(task.card.id.to_string());
             let project = snapshot(&mut mutation.c, id, task.card.board_id)?;
             let before = task.clone();
             task.card.project_id = None;
+            task.card.milestone = None;
+            if cleared_milestone.is_some() {
+                mutation.c.exec(
+                    "UPDATE @.items SET milestone_id=NULL WHERE id=$1",
+                    &[&task.card.id.to_string()],
+                )?;
+            }
             changed(mutation, &before, &mut task, false)?;
+            let mut fields = vec!["project".to_owned()];
+            let mut changes = vec![ItemChange::ProjectId {
+                from: Some(project),
+                to: None,
+            }];
+            if let Some(from) = cleared_milestone {
+                fields.push("milestone".to_owned());
+                changes.push(ItemChange::MilestoneId {
+                    from: Some(from),
+                    to: None,
+                });
+            }
             emit(
                 mutation,
                 task.card.board_id,
                 task.card.id,
                 EventBody::ItemUpdated {
                     item: task.card,
-                    fields: vec!["project".to_owned()],
-                    changes: Some(vec![ItemChange::ProjectId {
-                        from: Some(project),
-                        to: None,
-                    }]),
+                    fields,
+                    changes: Some(changes),
                     dependency_recount_boards: Vec::new(),
                 },
             )?;
@@ -153,6 +173,10 @@ pub(in crate::store) fn delete_board(
     for item in &ids {
         relations::cleanup_for_delete(mutation, *item, &deleted)?;
     }
+    mutation.c.exec(
+        "UPDATE @.items SET milestone_id=NULL WHERE board_id=$1 AND milestone_id IS NOT NULL",
+        &[&key],
+    )?;
     let count = mutation
         .c
         .exec("DELETE FROM @.items WHERE board_id=$1", &[&key])?;

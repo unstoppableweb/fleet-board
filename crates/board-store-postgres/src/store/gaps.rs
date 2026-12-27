@@ -30,13 +30,6 @@ mod tests {
             methods: &["backup"],
             features: &[],
         },
-        Group { // project milestones
-            store_fns: &[
-                "delete_project_milestone",
-            ],
-            methods: &[],
-            features: &[],
-        },
     ];
 
     fn union(pick: fn(&Group) -> &'static [&'static str]) -> BTreeSet<&'static str> {

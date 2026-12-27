@@ -150,7 +150,8 @@ impl<'a> HostedGate<'a> {
                     }) && !self.exists("items", &item.to_string())? =>
                 {
                     if let ItemRef::Number(board, _) | ItemRef::Key(board, _) = &reference {
-                        self.bind_board(board, false, proof)?;
+                        self.bind_board(board, false, proof)
+                            .map_err(|error| queries::hosted_target_error(error, "item"))?;
                     }
                 }
                 Err(error) => return Err(error),
@@ -173,7 +174,8 @@ impl<'a> HostedGate<'a> {
                         saved.items.contains(id) && !self.exists("items", &id.to_string())?
                     }
                     ItemRef::Number(board, _) | ItemRef::Key(board, _) => {
-                        self.bind_board(board, false, &mut proof)?;
+                        self.bind_board(board, false, &mut proof)
+                            .map_err(|error| queries::hosted_target_error(error, "item"))?;
                         let proj = saved
                             .items
                             .iter()
