@@ -16675,6 +16675,11 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
                 comment_json,
             ],
         )?;
+        conn.execute(
+            "INSERT INTO events(tag,at,actor_name,kind,data) VALUES
+             (7,11,'tester','settings_changed','{\"key\":\"fixture\",\"value\":true}')",
+            [],
+        )?;
         let all_tables: Vec<String> = conn
             .prepare(
                 "SELECT name FROM sqlite_master \
@@ -16714,6 +16719,8 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
 
     let upgraded = SqliteStore::open(&path)?;
     assert_eq!(upgraded.store_id(), store_id);
+    let head = upgraded.head().await?;
+    assert_eq!(head.seq.0, 1);
     let loaded = upgraded.get_item(t1_id).await?.value.card;
     assert!(loaded.milestone.is_none());
     assert_eq!(
@@ -16735,6 +16742,28 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
     let post_count =
         board_store_sqlite::token_pass::count(&post_copy, &std::fs::metadata(&post_copy)?)?;
     assert_eq!(post_count.schema_version, SCHEMA_VERSION);
+    step_down_52_to_51(&path)?;
+    step_down_52_to_51(&post_copy)?;
+
+    let version = |file: &std::path::Path| {
+        Connection::open(file)?.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+    };
+    let conn = Connection::open(&post_copy)?;
+    conn.execute(
+        "UPDATE items SET card=json_set(card,'$.icon',NULL) WHERE id=?1",
+        [p1_id.to_string()],
+    )?;
+    let refused = SqliteStore::open(&post_copy);
+    let guard = "expected item JSON without icon or color";
+    assert!(refused.is_err_and(|error| error.to_string().contains(guard)));
+    assert_eq!(version(&post_copy)?, 51);
+    drop(conn);
+    let direct = SqliteStore::open(&path)?;
+    assert_eq!(direct.head().await?, head);
+    direct.close().await?;
+    assert_eq!(version(&path)?, 52);
+    let backup = dir.path().join("milestones-upgrade.db.pre-52.bak");
+    assert_eq!(version(&backup)?, 51);
     step_down_52_to_51(&path)?;
 
     let conn = Connection::open(&path)?;

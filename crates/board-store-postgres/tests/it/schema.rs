@@ -6226,6 +6226,35 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
     let before = meta(&mut migrator, schema)?;
     assert_eq!(before["postgres_schema"], "14");
     assert_eq!(before["sqlite_schema"], "51");
+    let upgrade = || migrate(&workspace.migrator_config(), NoTls, schema);
+    let seed = format!(
+        "INSERT INTO {schema}.events(seq,tag,at,actor_name,kind,data) VALUES
+         (1,7,11,'tester','settings_changed','{{\"key\":\"fixture\",\"value\":true}}');
+         UPDATE {schema}.items SET data='{{\"color\":null}}' WHERE id='{p1}'"
+    );
+    migrator
+        .batch_execute(&seed)
+        .map_err(safe("seed event and reserved item key"))?;
+    assert!(matches!(
+        upgrade(),
+        Err(MigrateError::Database { sqlstate: Some(code) }) if code == "P0001"
+    ));
+    assert_eq!(meta(&mut migrator, schema)?, before);
+    let restore = format!("UPDATE {schema}.items SET data='{{}}' WHERE id=$1");
+    migrator
+        .execute(&restore, &[&p1])
+        .map_err(safe("restore item data"))?;
+    let tables = ["items", "events"];
+    let saved = tables.map(|table| snapshot_pg_table(&mut migrator, schema, table, None));
+    assert_eq!(upgrade()?.from_version, 14);
+    assert_eq!(meta(&mut migrator, schema)?, latest);
+    for (table, rows) in tables.into_iter().zip(saved) {
+        let migrated = snapshot_pg_table(&mut migrator, schema, table, None)?;
+        assert_eq!(migrated, rows?);
+    }
+    migrator
+        .batch_execute(&appearance_step)
+        .map_err(safe("restore version 14"))?;
 
     // Refuses when a milestone row exists, and when a task carries a milestone.
     let m1 = board_core::MilestoneId::new().to_string();
