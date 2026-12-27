@@ -4853,6 +4853,138 @@ mod statements {
         Ok(())
     }
 
+    #[test]
+    fn batched_event_milestone_projection_is_one_query_per_chunk() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let (owner, project, ms, label, extra_status, fallback_status, task_ids) = runtime()?
+            .block_on(within(async {
+                let owner = agent(&store, "ms-batch-ev", 84).await?;
+                let b = board(&store, &owner, "ms-batch-ev").await?;
+                let fallback_status = store.list_statuses(b, ItemKind::Task).await?.value[0].id;
+                let project = match store
+                    .create_item(
+                        &owner,
+                        input(json!({ "board": b, "kind": "project", "title": "P" }))?,
+                        None,
+                    )
+                    .await?
+                    .value
+                    .item
+                    .id
+                {
+                    ItemId::Project(id) => id,
+                    ItemId::Task(_) => return Err("expected project".into()),
+                };
+                let ms = store
+                    .create_project_milestone(
+                        &owner,
+                        project,
+                        board_core::MilestoneName::parse("Alpha")?,
+                    )
+                    .await?
+                    .value;
+                let label = store
+                    .create_label(&owner, b, input(json!({ "name": "bulk-ms" }))?)
+                    .await?
+                    .value
+                    .id;
+                let extra_status = store
+                    .create_status(
+                        &owner,
+                        b,
+                        ItemKind::Task,
+                        input(json!({ "name": "Temp", "category": "active" }))?,
+                        None,
+                    )
+                    .await?
+                    .value
+                    .id;
+                let mut task_ids = Vec::new();
+                for n in 0..8 {
+                    let id = store
+                        .create_item(
+                            &owner,
+                            input(json!({
+                                "board": b,
+                                "kind": "task",
+                                "title": format!("T{n}"),
+                                "status": extra_status,
+                                "project": project,
+                                "labels": ["bulk-ms"],
+                                "creator_level": "none",
+                            }))?,
+                            None,
+                        )
+                        .await?
+                        .value
+                        .item
+                        .id;
+                    task_ids.push(id);
+                }
+                Ok((
+                    owner,
+                    project,
+                    ms,
+                    label,
+                    extra_status,
+                    fallback_status,
+                    task_ids,
+                ))
+            }))?;
+        let mut admin = workspace.admin()?;
+        let ids: Vec<String> = task_ids.iter().map(ToString::to_string).collect();
+        admin.execute(
+            &format!(
+                "UPDATE {}.items SET milestone_id=$1 WHERE id=ANY($2)",
+                workspace.schema
+            ),
+            &[&ms.id.to_string(), &ids],
+        )?;
+        let (deleted, label_queries, moved, status_queries) =
+            runtime()?.block_on(within(async {
+                let rec = capture.start("project_milestones");
+                let deleted = store.delete_label(&owner, label).await?;
+                let label_queries = rec.take()?;
+
+                let rec = capture.start("project_milestones");
+                let moved = store
+                    .delete_status(&owner, extra_status, Some(fallback_status))
+                    .await?;
+                let status_queries = rec.take()?;
+                Ok((deleted, label_queries, moved, status_queries))
+            }))?;
+        assert_eq!(label_queries.len(), 1, "{label_queries:?}");
+        let upd_cards: Vec<_> = deleted
+            .events
+            .iter()
+            .filter_map(|ev| match &ev.body {
+                board_core::EventBody::ItemUpdated { item, .. } => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(upd_cards.len(), 8);
+        assert!(upd_cards.iter().all(|c| {
+            c.project_id == Some(project)
+                && c.milestone.as_deref().map(|m| (m.id, m.name.as_str())) == Some((ms.id, "Alpha"))
+        }));
+        assert_eq!(status_queries.len(), 1, "{status_queries:?}");
+        let moved_cards: Vec<_> = moved
+            .events
+            .iter()
+            .filter_map(|ev| match &ev.body {
+                board_core::EventBody::ItemMoved { item, .. } => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moved_cards.len(), 8);
+        assert!(moved_cards.iter().all(|c| {
+            c.project_id == Some(project)
+                && c.milestone.as_deref().map(|m| (m.id, m.name.as_str())) == Some((ms.id, "Alpha"))
+        }));
+        Ok(())
+    }
+
     /// One `head` call runs the same statements each time.
     async fn head_statements(
         (store, capture): (&Arc<dyn Store>, &Arc<Capture>),

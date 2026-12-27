@@ -16,8 +16,8 @@ use board_store::{MarkDuplicateResult, StoreError};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    cards, changed, comments::subscriber_changes, deps, emit, is_open, load, member, move_policy,
-    precondition, relocate, status_change, subscribers,
+    changed, comments::subscriber_changes, deps, emit, is_open, load, member, move_policy,
+    precondition, raw_cards, relocate, status_change, subscribers,
 };
 use crate::store::{
     Conn, Mutation, Result,
@@ -100,8 +100,7 @@ fn linked(c: &mut Conn<'_, '_>, ids: &str, item: ItemId) -> Result<Vec<RelatedIt
         "SELECT i.card,s.category FROM ({ids}) x JOIN @.items i ON i.id=x.o \
          JOIN @.statuses s ON s.id=i.status_id ORDER BY i.number,i.id LIMIT 65"
     );
-    let rows = c.rows(&sql, &[&item.to_string()])?;
-    let found = cards(c, &rows)?;
+    let found = raw_cards(&c.rows(&sql, &[&item.to_string()])?)?;
     let internal = |text: &str| StoreError::Internal(text.into());
     if found.len() > LIMIT {
         return Err(internal("relation fan-out exceeds its limit"));
