@@ -299,7 +299,6 @@ BEGIN;
 SET LOCAL search_path TO pg_catalog, pg_temp;
 SELECT "__workspace__".acquire_workspace_write_lock();
 DO $$
-DECLARE appearance jsonpath := '$.** ? (@.kind == "project" && @.id like_regex "^prj_" && (exists(@.icon) || exists(@.color)))';
 BEGIN
     IF (SELECT value FROM "__workspace__".meta WHERE key='postgres_schema') IS DISTINCT FROM '15'
        OR (SELECT value FROM "__workspace__".meta WHERE key='sqlite_schema') IS DISTINCT FROM '52' THEN
@@ -307,10 +306,20 @@ BEGIN
     END IF;
     IF EXISTS (SELECT 1 FROM "__workspace__".items WHERE card::jsonb ?| ARRAY['icon','color']
             OR data::jsonb ?| ARRAY['icon','color'])
-       OR EXISTS (SELECT 1 FROM "__workspace__".events WHERE jsonb_path_exists(data::jsonb, appearance)
-            OR (kind IN ('item_created','item_updated') AND
-                jsonb_path_exists(data::jsonb, '$.changes[*] ? (@.field == "icon" || @.field == "color")')))
-       OR EXISTS (SELECT 1 FROM "__workspace__".idempotency WHERE jsonb_path_exists(result::jsonb, appearance)) THEN
+       OR EXISTS (SELECT 1 FROM "__workspace__".events WHERE kind IN ('item_created','item_updated')
+            AND jsonb_path_exists(data::jsonb, '$.changes[*] ? (@.field == "icon" || @.field == "color")'))
+       OR EXISTS (
+            SELECT 1 FROM (
+                SELECT data::jsonb -> 'item' AS card FROM "__workspace__".events
+                UNION ALL
+                SELECT card FROM "__workspace__".idempotency
+                CROSS JOIN LATERAL (SELECT (CASE WHEN starts_with(result, 'hosted:') THEN substr(result, 8)
+                                                ELSE result END)::jsonb AS saved) AS ledger
+                CROSS JOIN LATERAL (VALUES (saved), (saved->'item'), (saved->'payload'),
+                                           (saved#>'{payload,item}')) AS copies(card)
+            ) AS cards
+            WHERE card->>'kind' = 'project' AND starts_with(card->>'id', 'prj_')
+              AND card ?| ARRAY['icon','color']) THEN
         RAISE EXCEPTION 'project appearance data must be absent';
     END IF;
 END $$;

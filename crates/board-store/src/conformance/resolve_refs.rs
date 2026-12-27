@@ -7,7 +7,7 @@ use super::{
 use crate::BoardWithStatuses;
 use board_core::{
     AgentLookup, BoardPatch, BoardSlug, Color, ConflictReason, EventBody, Fingerprint, ItemCard,
-    ItemChange, ItemKind, ItemRef, RefItem, ResolvedRef, StatusCategory, StatusId,
+    ItemChange, ItemKind, ItemRef, PageRequest, RefItem, ResolvedRef, StatusCategory, StatusId,
     appearance::ProjectAppearancePatch,
     input::{ItemPatch, Position, Precondition},
     limits,
@@ -107,7 +107,6 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
     project_input.kind = ItemKind::Project;
     project_input.appearance.icon = Some("folder".into());
     project_input.appearance.color = Some(Color::parse("#ABC")?);
-    let before_project = store.head().await?;
     let project_write = store.create_item(&actor, project_input, None).await?;
     assert!(
         matches!(&project_write.events[..], [event] if matches!(&event.body,
@@ -350,6 +349,14 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
         ]
     );
 
+    let history =
+        || store.item_history_for_member(project.id, None, PageRequest::first(), false, reader);
+    assert!(history().await?.items.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCreated { item, .. }
+            if item.id == project.id && item.title == project.title && item.appearance == project.appearance
+    )));
+
     // Removing `home` leaves `target` granted: `moved` resolves by `target`
     // number and id, and its former alias on ungranted `home` is omitted.
     store
@@ -361,15 +368,7 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
             .await,
         Err(StoreError::NotFound { .. })
     ));
-    let filter = crate::EventFilter {
-        item: Some(project.id),
-        member: Some(reader),
-        ..Default::default()
-    };
-    match store.events_after(&before_project, &filter, 10).await {
-        Err(StoreError::Unsupported(_)) => {}
-        result => assert_eq!(result?, [] as [Arc<board_core::Event>; 0]),
-    }
+    assert!(matches!(history().await, Err(StoreError::NotFound { .. })));
     let target_only = store.resolve_items(&scoped_refs, Some(reader)).await?;
     assert_eq!(
         target_only.value,

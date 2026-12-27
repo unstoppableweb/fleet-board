@@ -5041,11 +5041,14 @@ One database file `$BOARD_HOME/board.db`.
         OR json_type(card,'$.color') IS NOT NULL OR json_type(data,'$.icon') IS NOT NULL
         OR json_type(data,'$.color') IS NOT NULL)
     AND NOT EXISTS (
-      SELECT 1 FROM (SELECT data AS body FROM events UNION ALL SELECT result FROM idempotency),
-        json_tree(body) AS part
-      WHERE CASE WHEN part.type='object' THEN
-        json_extract(part.value,'$.kind')='project' AND substr(json_extract(part.value,'$.id'),1,4)='prj_'
-        AND (json_type(part.value,'$.icon') IS NOT NULL OR json_type(part.value,'$.color') IS NOT NULL) END)
+      SELECT 1 FROM (
+        SELECT data -> '$.item' AS card FROM events
+        UNION ALL SELECT result FROM idempotency
+        UNION ALL SELECT result -> '$.item' FROM idempotency
+        UNION ALL SELECT result -> '$.payload' FROM idempotency
+        UNION ALL SELECT result -> '$.payload.item' FROM idempotency)
+      WHERE json_extract(card,'$.kind')='project' AND substr(json_extract(card,'$.id'),1,4)='prj_'
+        AND (json_type(card,'$.icon') IS NOT NULL OR json_type(card,'$.color') IS NOT NULL))
     AND NOT EXISTS (
       SELECT 1 FROM events, json_each(data,'$.changes') AS change
       WHERE kind IN ('item_created','item_updated') AND json_extract(change.value,'$.field') IN ('icon','color'));
