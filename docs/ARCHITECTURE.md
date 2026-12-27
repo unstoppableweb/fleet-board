@@ -5041,12 +5041,12 @@ One database file `$BOARD_HOME/board.db`.
         OR json_type(card,'$.color') IS NOT NULL OR json_type(data,'$.icon') IS NOT NULL
         OR json_type(data,'$.color') IS NOT NULL)
     AND NOT EXISTS (
+      WITH saved_paths(path) AS (VALUES ('$'), ('$.item'), ('$.payload'), ('$.payload.item'))
       SELECT 1 FROM (
-        SELECT data -> '$.item' AS card FROM events
-        UNION ALL SELECT result FROM idempotency
-        UNION ALL SELECT result -> '$.item' FROM idempotency
-        UNION ALL SELECT result -> '$.payload' FROM idempotency
-        UNION ALL SELECT result -> '$.payload.item' FROM idempotency)
+        SELECT CASE json_type(body,path) WHEN 'object' THEN json_extract(body,path) END AS card
+        FROM (
+          SELECT data AS body,'$.item' AS path FROM events
+          UNION ALL SELECT result,path FROM idempotency CROSS JOIN saved_paths))
       WHERE json_extract(card,'$.kind')='project' AND substr(json_extract(card,'$.id'),1,4)='prj_'
         AND (json_type(card,'$.icon') IS NOT NULL OR json_type(card,'$.color') IS NOT NULL))
     AND NOT EXISTS (
