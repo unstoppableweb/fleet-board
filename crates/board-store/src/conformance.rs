@@ -371,6 +371,7 @@ fn item_input(
     key: Option<&str>,
 ) -> CaseResult<NewItem> {
     Ok(NewItem {
+        appearance: board_core::appearance::ProjectAppearance::default(),
         estimate: None,
         due: None,
         // The cases predate creator subscriptions and count subscribers and

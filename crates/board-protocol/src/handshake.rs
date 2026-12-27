@@ -215,6 +215,8 @@ pub mod feature {
     pub const BOARD_APPEARANCE: &str = "board.appearance";
     /// `update_board` compares the expected icon and color in the write transaction.
     pub const BOARD_APPEARANCE_GUARD: &str = "board.appearance_guard";
+    /// A project can store its own icon and color.
+    pub const PROJECT_APPEARANCE: &str = "project.appearance";
 
     /// The daemon supports file attachment metadata and content routes.
     pub const ATTACHMENTS: &str = "attachments";
@@ -474,6 +476,7 @@ impl Manifest {
                 feature::BOARD_INSTRUCTIONS_EDIT,
                 feature::BOARD_APPEARANCE,
                 feature::BOARD_APPEARANCE_GUARD,
+                feature::PROJECT_APPEARANCE,
                 feature::BOARD_UNIFIED_COLUMN,
                 feature::ITEM_TITLE_SEARCH,
                 feature::WAIT_QUESTIONS,

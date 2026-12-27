@@ -415,6 +415,7 @@ pub(in crate::store) fn create_item(
     let subscriber_count = u64::try_from(subscribers.len()).map_err(invalid)?;
     #[rustfmt::skip]
     let card = ItemCard {
+        appearance: new.appearance,
         estimate: new.estimate, due: new.due, id, board_id: new.board, kind: new.kind,
         duplicate_of: None, number: unsigned(number)?, key: new.key, title: new.title,
         status_id: status.id, waiting_on: None, waiting_by: None, waiting_question: None,
@@ -476,7 +477,13 @@ pub(in crate::store) fn create_item(
         save(&mut m.c, Some(&old), &detail, fingerprint.as_ref())?;
     }
     let card = detail.card.clone();
-    let mut fields: Vec<String> = Vec::new();
+    let (mut fields, mut changes): (Vec<String>, Vec<_>) = card
+        .appearance
+        .changes(&board_core::appearance::ProjectAppearance::default())
+        .into_iter()
+        .flatten()
+        .map(|(name, change)| (name.to_owned(), change))
+        .unzip();
     if !card.fields.is_empty() {
         fields.push("fields".into());
     }
@@ -485,7 +492,6 @@ pub(in crate::store) fn create_item(
         fields.extend((open_deps > 0).then(|| "open_deps".into()));
     }
     fields.extend((!mention_changes.is_empty()).then(|| "mentions".into()));
-    let mut changes = Vec::new();
     if dep_count > 0 {
         changes.push(ItemChange::Dependencies {
             added,
@@ -691,6 +697,7 @@ pub(in crate::store) fn update_item(
         .chain(&patch.remove_dependencies);
     deps::preflight(m, edges.map(|&d| d.into()))?;
     let old = t.clone();
+    patch.appearance.apply(&mut t.card).map_err(invalid)?;
     let card = &mut t.card;
     if let Some(v) = patch.title {
         card.title = v;
@@ -771,6 +778,7 @@ pub(in crate::store) fn update_item(
     let edges = (&patch.add_dependencies[..], &patch.remove_dependencies[..]);
     let edges = update_dependencies(m, &mut t, edges)?;
     let (c, o) = (&t, &old);
+    let appearance = t.card.appearance.changes(&old.card.appearance);
     let mut fields: Vec<String> = [
         ("title", c.card.title != o.card.title),
         ("description", c.description != o.description),
@@ -790,6 +798,12 @@ pub(in crate::store) fn update_item(
     .filter(|(_, changed)| *changed)
     .map(|(name, _)| name.to_owned())
     .collect();
+    fields.extend(
+        appearance
+            .iter()
+            .flatten()
+            .map(|(name, _)| (*name).to_owned()),
+    );
     let counts = |c: &ItemCard| (c.open_deps.unwrap_or(0), c.dep_count.unwrap_or(0));
     let (before, after) = (counts(&old.card), counts(&t.card));
     for (name, changed) in [
@@ -865,6 +879,7 @@ pub(in crate::store) fn update_item(
             .transpose()?;
         // `item_changes` records the subscriber changes.
         let mut changes = item_changes(&mut m.c, &old, &t, revision)?;
+        changes.extend(appearance.into_iter().flatten().map(|(_, change)| change));
         changes.extend(mention_changes);
         let ids = edges.as_ref().map(|(added, removed, ids)| {
             #[rustfmt::skip]

@@ -890,7 +890,7 @@ async fn run_set_phase(store: &Arc<dyn Store>) -> CaseResult<SetPhase> {
 
 #[doc(hidden)]
 pub async fn run_milestone_set_contract(store: Arc<dyn Store>) -> CaseResult {
-    let fx = run_set_phase(&store).await?;
+    let fx = Box::pin(run_set_phase(&store)).await?;
     let key = IdempotencyKey::parse("ms-set-idem-1")?;
     let mut idem_ctx = fx.owner.clone();
     idem_ctx.idempotency = Some(Idempotency {
@@ -1117,7 +1117,7 @@ pub async fn milestone_assignment_and_delete_contract_for(
         p2_m,
         t1,
         t2,
-    } = run_set_phase(&store).await?;
+    } = Box::pin(run_set_phase(&store)).await?;
     let make_task = |title: &str, status, project| {
         let mut t = item_input(board, status, title, Position::Bottom, None, None)?;
         t.project = project;

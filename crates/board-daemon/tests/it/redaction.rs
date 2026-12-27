@@ -88,6 +88,7 @@ async fn fixture() -> TestResult<(
         .create_item(
             &author,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: Some(board_core::CreatorLevel::None),

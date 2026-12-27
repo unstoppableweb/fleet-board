@@ -1157,6 +1157,18 @@ fn needed_feature(body: &RequestBody) -> Option<(&'static str, &'static str)> {
             board_protocol::feature::WAIT_IDENTITY,
             "argument `wait` for board_item_clear_waiting",
         )),
+        RequestBody::CreateItem(params)
+            if params.appearance.icon.is_some() || params.appearance.color.is_some() =>
+        {
+            Some((
+                board_protocol::feature::PROJECT_APPEARANCE,
+                "the `icon` or `color` argument for board_item_create",
+            ))
+        }
+        RequestBody::UpdateItem(params) if !params.appearance.is_empty() => Some((
+            board_protocol::feature::PROJECT_APPEARANCE,
+            "the `icon` or `color` argument for board_item_update",
+        )),
         RequestBody::CreateBoard(params) if params.icon.is_some() || params.color.is_some() => {
             Some((
                 board_protocol::feature::BOARD_APPEARANCE,

@@ -435,6 +435,7 @@ fn label() -> Label {
 
 fn item_card() -> ItemCard {
     ItemCard {
+        appearance: board_core::appearance::ProjectAppearance::default(),
         estimate: Some(board_core::Estimate::try_from(3).unwrap()),
         due: Some(board_core::DueDate::parse("2026-11-20").unwrap()),
         id: ItemId::Task(task_id()),
@@ -494,6 +495,7 @@ fn item_card() -> ItemCard {
 
 fn waiting_item_card() -> ItemCard {
     ItemCard {
+        appearance: board_core::appearance::ProjectAppearance::default(),
         waiting_on: Some(AgentRef {
             id: subscriber_agent_id(),
             name: "waiting-agent".parse().unwrap(),
@@ -921,6 +923,7 @@ fn requests() -> Vec<Request> {
             label: label_ref(),
         })),
         request(RequestBody::CreateItem(CreateItemParams {
+            appearance: board_core::appearance::ProjectAppearance::default(),
             estimate: Some(board_core::Estimate::try_from(5).unwrap()),
             due: Some(board_core::DueDate::parse("2027-01-31").unwrap()),
             board: board_ref(),
@@ -1067,6 +1070,7 @@ fn requests() -> Vec<Request> {
             per_status: Some(30),
         })),
         request(RequestBody::UpdateItem(UpdateItemParams {
+            appearance: board_core::appearance::ProjectAppearancePatch::default(),
             // Null clears the estimate.
             estimate: Some(None),
             due: Some(Some(board_core::DueDate::parse("2026-12-01").unwrap())),
@@ -1470,6 +1474,7 @@ fn event_envelopes() -> Vec<EventEnvelope> {
     let label = label();
     let comment = comment();
     let released_card = ItemCard {
+        appearance: board_core::appearance::ProjectAppearance::default(),
         status_id: queued_status_id(),
         owner: None,
         claimed_at: None,
@@ -1910,6 +1915,7 @@ fn event_envelopes() -> Vec<EventEnvelope> {
         },
         EventBody::ItemBoardChanged {
             item: ItemCard {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 board_id: "brd_00000000000000000000000004".parse().unwrap(),
                 number: 42,
                 ..card.clone()
@@ -2518,6 +2524,7 @@ fn results() -> Vec<(String, Value)> {
                     board_core::ResolvedRef {
                         reference: "web#42".to_owned(),
                         item: board_core::RefItem {
+                            appearance: board_core::appearance::ProjectAppearance::default(),
                             id: ItemId::Task(task_id()),
                             board_id: board_id(),
                             board_slug: BoardSlug::parse("web").unwrap(),
@@ -2530,6 +2537,9 @@ fn results() -> Vec<(String, Value)> {
                     board_core::ResolvedRef {
                         reference: "prj_00000000000000000000000000".to_owned(),
                         item: board_core::RefItem {
+                            appearance: board_core::appearance::ProjectAppearance {
+                                icon: Some("folder".into()), color: Some(Color::parse("#aabbcc").unwrap()),
+                            },
                             id: ItemId::Project(project_id()),
                             board_id: board_id(),
                             board_slug: BoardSlug::parse("web").unwrap(),
@@ -2542,6 +2552,7 @@ fn results() -> Vec<(String, Value)> {
                     board_core::ResolvedRef {
                         reference: "old-web#7".to_owned(),
                         item: board_core::RefItem {
+                            appearance: board_core::appearance::ProjectAppearance::default(),
                             id: ItemId::Task(parent_task_id()),
                             board_id: board_id(),
                             board_slug: BoardSlug::parse("web").unwrap(),
@@ -2569,6 +2580,7 @@ fn results() -> Vec<(String, Value)> {
             "find_items",
             serde_json::to_value(FindItemsResult {
                 items: vec![ItemCard {
+                    appearance: board_core::appearance::ProjectAppearance::default(),
                     pull_requests: vec!["owner/repo#123".parse().unwrap()],
                     ..card.clone()
                 }],
@@ -2738,6 +2750,7 @@ fn results() -> Vec<(String, Value)> {
             serde_json::to_value(ItemBoardWritten {
                 moved: board_core::ItemBoardMoved {
                     item: ItemCard {
+                        appearance: board_core::appearance::ProjectAppearance::default(),
                         board_id: "brd_00000000000000000000000004".parse().unwrap(),
                         number: 42,
                         ..card.clone()
@@ -3988,6 +4001,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         round_trip(&ItemInfo {
             item: ItemDetail {
                 card: ItemCard {
+                    appearance: board_core::appearance::ProjectAppearance::default(),
                     waits: previews(board_core::WaitCardEntry {
                         wait_id: wait_id(),
                         agent: AgentRef {
@@ -4294,12 +4308,17 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         cursor: cursor(),
     });
 
+    let appearance_requests = [
+        json!({"method":"create_item","params":{"board":"web","kind":"project","title":"Appearance","icon":"folder","color":"#aabbcc"}}),
+        json!({"method":"update_item","params":{"item":"web#3","icon":null,"color":"#112233","if_version":2}}),
+    ].map(|value| round_trip(&serde_json::from_value::<Request>(value).unwrap()));
     insta::assert_json_snapshot!(
         "wire_contract",
         json!({
             "agent_delivery_channels": agent_channels,
             "delivery_channels": channels,
             "delivery_private_events": private_events,
+            "project_appearance_requests": appearance_requests,
             "requests": request_values,
             "responses": responses,
             "events": event_values,

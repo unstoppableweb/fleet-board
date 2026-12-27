@@ -393,6 +393,20 @@ fn skill_and_cli_agree() {
          the help parser in crates/board/tests/it/skill_drift.rs needs updating",
         commands.len()
     );
+    for domain in ["project", "task"] {
+        for verb in ["create", "update"] {
+            let help = parse_help(&help_text(&[domain.into(), verb.into()]));
+            for flag in ["icon", "color", "clear-icon", "clear-color"] {
+                let expected =
+                    domain == "project" && (verb == "update" || !flag.starts_with("clear-"));
+                assert_eq!(
+                    help.flags.contains(flag),
+                    expected,
+                    "{domain} {verb} --{flag}"
+                );
+            }
+        }
+    }
     let skill_root = repo_root().join(SKILL_DIR);
     let files = markdown_files(&skill_root);
     let problems = problems(&commands, &flags, &skill_root, &files);

@@ -80,6 +80,7 @@ pub async fn item_patch_and_timestamps_contract(store: Arc<dyn Store>) -> Result
         .create_item(
             &context(store.as_ref(), 10).await?,
             NewItem {
+                appearance: board_core::appearance::ProjectAppearance::default(),
                 estimate: None,
                 due: None,
                 creator_level: Some(board_core::CreatorLevel::None),

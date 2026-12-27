@@ -1642,12 +1642,15 @@ fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
     migrator
         .batch_execute("ROLLBACK")
         .map_err(safe("roll back wrong-version downgrade"))?;
-    for expected in [12, 14] {
+    for expected in [12, CURRENT_VERSION] {
         let outcome = migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert_eq!(outcome.from_version, expected);
     }
     let after = markers(&mut migrator)?;
-    assert_eq!(&after[..2], &["14", "51"]);
+    assert_eq!(
+        &after[..2],
+        &[CURRENT_VERSION.to_string(), SCHEMA_VERSION.to_string()]
+    );
     assert_eq!(after[2], before[2]);
     let data: String = migrator
         .query_one(&format!("SELECT data FROM {schema}.boards"), &[])
@@ -1801,6 +1804,7 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
         let tid = board_core::TaskId::new();
         let iid = tid.to_string();
         let card = serde_json::to_string(&board_core::ItemCard {
+            appearance: board_core::appearance::ProjectAppearance::default(),
             id: board_core::ItemId::Task(tid),
             board_id: bid.parse()?,
             kind: board_core::ItemKind::Task,
@@ -6034,8 +6038,8 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
     let meta_rows = meta(&mut migrator, schema)?;
     assert_eq!(meta_rows.len(), 3);
     assert_eq!(meta_rows["store_id"], store_id_before);
-    assert_eq!(meta_rows["postgres_schema"], "14");
-    assert_eq!(meta_rows["sqlite_schema"], "51");
+    assert_eq!(meta_rows["postgres_schema"], CURRENT_VERSION.to_string());
+    assert_eq!(meta_rows["sqlite_schema"], SCHEMA_VERSION.to_string());
 
     for table in &v13_tables {
         let drop_key = (table == "items").then_some("milestone_id");
@@ -6157,6 +6161,22 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
+    let latest = meta(&mut migrator, schema)?;
+    let appearance_step = include_str!("../../../../docs/postgres.md")
+        .split_once("### Downgrade from version 15 to version 14")
+        .and_then(|(_, after)| {
+            after.split_once(
+                "```sql
+",
+            )
+        })
+        .and_then(|(_, after)| after.split_once("```"))
+        .ok_or("documented downgrade 15 to 14 SQL")?
+        .0
+        .replace(r#""__workspace__""#, &format!(r#""{schema}""#));
+    migrator
+        .batch_execute(&appearance_step)
+        .map_err(safe("downgrade 15 to 14"))?;
     seed_slug_owner(&mut migrator, schema)?;
     let board: String = migrator
         .query_one(&format!("SELECT id FROM {schema}.boards LIMIT 1"), &[])
@@ -6206,6 +6226,35 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
     let before = meta(&mut migrator, schema)?;
     assert_eq!(before["postgres_schema"], "14");
     assert_eq!(before["sqlite_schema"], "51");
+    let upgrade = || migrate(&workspace.migrator_config(), NoTls, schema);
+    let seed = format!(
+        "INSERT INTO {schema}.events(seq,tag,at,actor_name,kind,data) VALUES
+         (1,7,11,'tester','settings_changed','{{\"key\":\"fixture\",\"value\":true}}');
+         UPDATE {schema}.items SET data='{{\"color\":null}}' WHERE id='{p1}'"
+    );
+    migrator
+        .batch_execute(&seed)
+        .map_err(safe("seed event and reserved item key"))?;
+    assert!(matches!(
+        upgrade(),
+        Err(MigrateError::Database { sqlstate: Some(code) }) if code == "P0001"
+    ));
+    assert_eq!(meta(&mut migrator, schema)?, before);
+    let restore = format!("UPDATE {schema}.items SET data='{{}}' WHERE id=$1");
+    migrator
+        .execute(&restore, &[&p1])
+        .map_err(safe("restore item data"))?;
+    let tables = ["items", "events"];
+    let saved = tables.map(|table| snapshot_pg_table(&mut migrator, schema, table, None));
+    assert_eq!(upgrade()?.from_version, 14);
+    assert_eq!(meta(&mut migrator, schema)?, latest);
+    for (table, rows) in tables.into_iter().zip(saved) {
+        let migrated = snapshot_pg_table(&mut migrator, schema, table, None)?;
+        assert_eq!(migrated, rows?);
+    }
+    migrator
+        .batch_execute(&appearance_step)
+        .map_err(safe("restore version 14"))?;
 
     // Refuses when a milestone row exists, and when a task carries a milestone.
     let m1 = board_core::MilestoneId::new().to_string();
@@ -6271,7 +6320,7 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
         open_runtime(&mut workspace.runtime()?, schema, None)?.to_string(),
         before["store_id"]
     );
-    assert_eq!(meta(&mut migrator, schema)?, before);
+    assert_eq!(meta(&mut migrator, schema)?, latest);
     Ok(())
 }
 

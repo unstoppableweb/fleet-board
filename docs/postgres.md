@@ -287,6 +287,47 @@ if the check returns the same store ID.
 After a TLS failure, a second line names the class: the certificate is not
 trusted, not valid for the host, or expired.
 
+### Downgrade from version 15 to version 14
+
+Stop the workspace and drain its connections. Keep the pre-upgrade backup.
+Replace `__workspace__` with the validated workspace name. Run the SQL as
+the migrator with stop-on-error. The step refuses appearance data in items,
+retained events or saved results.
+
+```sql
+BEGIN;
+SET LOCAL search_path TO pg_catalog, pg_temp;
+SELECT "__workspace__".acquire_workspace_write_lock();
+DO $$
+BEGIN
+    IF (SELECT value FROM "__workspace__".meta WHERE key='postgres_schema') IS DISTINCT FROM '15'
+       OR (SELECT value FROM "__workspace__".meta WHERE key='sqlite_schema') IS DISTINCT FROM '52' THEN
+        RAISE EXCEPTION 'this step needs postgres_schema 15 and sqlite_schema 52';
+    END IF;
+    IF EXISTS (SELECT 1 FROM "__workspace__".items WHERE card::jsonb ?| ARRAY['icon','color']
+            OR data::jsonb ?| ARRAY['icon','color'])
+       OR EXISTS (SELECT 1 FROM "__workspace__".events WHERE kind IN ('item_created','item_updated')
+            AND jsonb_path_exists(data::jsonb, '$.changes[*] ? (@.field == "icon" || @.field == "color")'))
+       OR EXISTS (
+            SELECT 1 FROM (
+                SELECT data::jsonb -> 'item' AS card FROM "__workspace__".events
+                UNION ALL
+                SELECT card FROM "__workspace__".idempotency
+                CROSS JOIN LATERAL (SELECT (CASE WHEN starts_with(result, 'hosted:') THEN substr(result, 8)
+                                                ELSE result END)::jsonb AS saved) AS ledger
+                CROSS JOIN LATERAL (VALUES (saved), (saved->'item'), (saved->'payload'),
+                                           (saved#>'{payload,item}')) AS copies(card)
+            ) AS cards
+            WHERE card->>'kind' = 'project' AND starts_with(card->>'id', 'prj_')
+              AND card ?| ARRAY['icon','color']) THEN
+        RAISE EXCEPTION 'project appearance data must be absent';
+    END IF;
+END $$;
+UPDATE "__workspace__".meta SET value='14' WHERE key='postgres_schema';
+UPDATE "__workspace__".meta SET value='51' WHERE key='sqlite_schema';
+COMMIT;
+```
+
 ### Downgrade from version 14 to version 13
 
 Stop all workspace daemons and migration jobs. Keep a verified version 13
