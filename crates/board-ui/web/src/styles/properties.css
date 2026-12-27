@@ -37,7 +37,7 @@
   background: var(--overlay-press);
 }
 
-.prop-btn:focus-visible {
+:is(.prop-btn, .column-label):focus-visible {
   outline: 2px solid var(--line-focus);
   outline-offset: 1px;
 }
@@ -95,7 +95,7 @@
   flex: none;
 }
 
-@media (hover: hover) and (pointer: fine) {
+@media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
   .project-property:not(:hover, :focus-within) .project-open:has(> svg:only-child) {
     opacity: 0;
   }

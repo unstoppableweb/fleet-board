@@ -76,6 +76,7 @@ export function SectionAdd(p: {
 }): JSX.Element {
   return <IconButton size="sm" label={p.adder.open() ? "Close form" : p.label} icon={p.adder.open() ? CloseIcon : PlusIcon}
     ref={(el) => { p.adder.button(el); p.button?.(el); }} testid={p.testid} aria-expanded={p.adder.open()}
+    dismissFromPage={(event, anchor) => p.adder.open() || event.target !== anchor}
     onClick={() => (p.click ?? p.adder.toggle)()} />;
 }
 

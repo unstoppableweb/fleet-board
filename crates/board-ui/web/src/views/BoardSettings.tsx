@@ -25,7 +25,7 @@ import { redactText, tokenTableSettled } from "../safeLinks";
 import { projectTokens, type Projection } from "../tokenProjection";
 import type { Appearance } from "../ui/IconColorPicker";
 import { uid } from "../ui/ids";
-import { FOCUSABLE } from "../ui/layers";
+import { FOCUSABLE, isComposing } from "../ui/layers";
 import { InstructionsText } from "./BoardView";
 import { saveInstructions } from "../store/boardWrites";
 import { lazyPanel } from "./lazy";
@@ -404,7 +404,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
                 }, { signal });
                 opener.addEventListener("blur", ({ relatedTarget }) => { if (!relatedTarget) closePicker(); }, { signal });
                 document.addEventListener("keydown", (event) => {
-                  if (event.defaultPrevented || event.key !== "Escape") return;
+                  if (event.defaultPrevented || event.key !== "Escape" || isComposing(event)) return;
                   event.preventDefault();
                   closePicker();
                   opener.focus();

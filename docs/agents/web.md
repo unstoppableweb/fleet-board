@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 168,127 B**: what a typical task open loads (the first load,
+- **Task content ≤ 168,304 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 168,127 B
-  content cap (168,027 B measured, plus 100 B of room).
+  Count all other files against the 168,304 B
+  content cap (168,204 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -196,7 +196,7 @@ Two growth guards follow:
   `index.html` doesn't reference, so no one surface grows too big.
   `ItemPanel.js` has a temporary 41,984 B limit. The planned split brings it back to 40,960 B.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 392,050 B** (about 382.9 KB) covers all JS and CSS in
+- **Total at most 392,301 B** (about 383.1 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts

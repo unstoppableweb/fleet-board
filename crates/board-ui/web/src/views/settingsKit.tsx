@@ -1,7 +1,7 @@
 // Shared pieces of the board settings page (a lazy chunk with
 // `BoardSettings.tsx` and `SettingsCatalog.tsx`): the section context, the
 // confirmation dialog, the colour field and the swatch.
-import { FIELDS, wrapTab } from "../ui/layers";
+import { FIELDS, isComposing, wrapTab } from "../ui/layers";
 import { createEffect, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import type { Cursor, ItemKind, MethodName, ParamsOf, ResultOf } from "../api/types";
 import type { BoardStore } from "../store/board";
@@ -124,7 +124,7 @@ export function Confirm(props: {
   });
   const can = (): boolean => !props.busy && props.ready !== false && (props.typed === undefined || text().trim().toLowerCase() === props.typed);
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !isComposing(e)) {
       e.preventDefault();
       e.stopPropagation();
       if (!props.busy) props.cancel();

@@ -12,9 +12,15 @@ export function onItemAction(action: ItemActionRequest, id: ItemAction, frozen: 
   }));
 }
 
-export function restoreItemFocus(trigger?: HTMLElement): void {
+export function restoreItemFocus(trigger?: HTMLElement, fallback?: HTMLElement | null): void {
   const at = document.activeElement;
   if (at === document.body || at?.getAttribute("data-testid") === "item-panel") trigger?.focus();
+  if (document.activeElement === document.body) fallback?.focus();
+}
+
+export function afterRowRemoval(add: () => HTMLElement | undefined): () => void {
+  const panel = add()?.closest<HTMLElement>(".item-panel");
+  return () => restoreItemFocus(add(), panel);
 }
 
 /** Dismiss a requested overlay while its chunk loads. The overlay handles dismissal once mounted. */

@@ -101,6 +101,10 @@
   white-space: nowrap;
 }
 
+.subscribers .column-text:has(~ [data-testid="subscribe-toggle"]) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .row-action {
   flex: none;
 }
@@ -119,6 +123,7 @@
     min-height: 44px;
   }
 
+  .column-row > :is(a.pr-chip, a.column-text) { align-self: stretch; align-content: center; }
   .column-row .row-action,
   .subscriber-controls > .prop-row:not([data-unset]),
   .page-gutter .section-head .ui-icon-button {

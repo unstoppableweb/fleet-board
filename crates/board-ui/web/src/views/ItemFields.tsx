@@ -11,7 +11,7 @@
 // chooses "Add field".
 import { createSignal, For, Show, type JSX } from "solid-js";
 import { Button, IconButton } from "../ui/Button";
-import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
+import { afterRowRemoval, onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
 import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
 import { uid } from "../ui/ids";
 import { fieldEntries, fieldKeyError, fieldSetError, fieldValueError, MAX_FIELD_KEY_LEN, MAX_FIELD_VALUE_CHARS } from "../itemFields";
@@ -152,9 +152,10 @@ export function ItemFieldsSection(p: {
   };
 
   const remove = (key: string, value: string): void => {
+    const restore = afterRowRemoval(() => addButton);
     send("remove the field", () => p.controller.unsetField(key, value), () => {
       if (editing()?.key === key) closeEdit();
-      restoreItemFocus(addButton);
+      restore();
     });
   };
 

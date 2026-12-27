@@ -17,7 +17,7 @@ import type { ItemController } from "../store/itemController";
 import { Button } from "../ui/Button";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
-import { keepFocusOnChange, layerContains } from "../ui/layers";
+import { isComposing, keepFocusOnChange, layerContains } from "../ui/layers";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { LabelChip } from "./Card";
 import { loadPropertyMenu } from "./properties";
@@ -454,7 +454,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
               onInput={(e) => setTitle(e.currentTarget.value)}
               onPaste={(e) => onPaste(e)}
               onKeyDown={(e) => {
-                if (e.key === "Escape" && title().trim() === "") {
+                if (e.key === "Escape" && !isComposing(e) && title().trim() === "") {
                   e.preventDefault();
                   e.stopPropagation();
                   closeAdd();

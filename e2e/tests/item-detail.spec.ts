@@ -2835,6 +2835,37 @@ test("a later Relate action supersedes a duplicate editor still loading", async 
   }
 });
 
+test("expanding Labels by keyboard focuses the first newly shown label", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "label-expansion-focus");
+  const labels = Array.from({ length: 7 }, (_, index) => `Label ${index + 1}`);
+  for (const name of labels) await rpc(state, "create_label", { board, name });
+  const { item } = await createTask(state, board, "Capped labels", { labels });
+  await openItem(page, state, board, item.number);
+  const list = itemPanel(page).getByTestId("item-labels");
+  const rows = list.locator(".column-label");
+  await expect(rows).toHaveCount(5);
+  await list.locator("..").getByRole("button", { name: "Show 2 more" }).press("Enter");
+  await expect(rows).toHaveCount(7);
+  await expect(rows.nth(5)).toBeFocused();
+});
+
+test("removing the last pull request by keyboard keeps Escape in the panel", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "last-pr-keyboard");
+  const { item } = await createTask(state, board, "One pull request", { pull_requests: ["flight/release#1"] });
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const remove = panel.getByTestId("pr-remove");
+  await remove.focus();
+  await expect(remove).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(panel.getByTestId("pr-entry")).toHaveCount(0);
+  await expect(panel).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+});
+
 test("focus returns to the panel when a live update removes the last pull request", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "last-reference-focus");
@@ -3086,7 +3117,7 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (168,127 B cap)").toBeLessThanOrEqual(168_127);
+  expect(content, "task content, gzipped (168,304 B cap)").toBeLessThanOrEqual(168_304);
   expect(itemPanelChunk, "ItemPanel chunk must be measured").toBeGreaterThan(0);
   expect(itemPanelChunk, "ItemPanel chunk, gzipped").toBeLessThanOrEqual(41_984);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);

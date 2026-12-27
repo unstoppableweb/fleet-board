@@ -3,6 +3,7 @@
 import { boardMark } from "./BoardMark";
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { errorCode } from "../api/client";
+import { isComposing } from "../ui/layers";
 import type { ActivityKind, Agent, BoardSummary, EventEnvelope, ItemKind, Rpc, StatusCategory } from "../api/types";
 import { describeEvent, withoutSubscriberPairs, type Described, type Part } from "../history";
 import { ACTIVITY_FILTERS, ActivityFeed, eventItemId, itemLink } from "../store/activity";
@@ -307,7 +308,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
 
   return (
     <aside class="panel" id="activity-panel" data-testid="activity-panel" aria-labelledby="activity-title" onKeyDown={(e) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (e.key !== "Escape" || e.defaultPrevented || isComposing(e)) return;
       e.preventDefault();
       e.stopPropagation();
       close();

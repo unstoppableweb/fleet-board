@@ -1272,7 +1272,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const removeSubscriber = (id: string): void => {
     void save("subscribers", id === props.self ? "unsubscribe from this item" : "remove a subscriber", (version) => controller.removeSubscribers([id], version)).then((ok) => {
       if (ok && id === props.self) setJoinLevel("status");
-      restoreItemFocus(id === props.self ? subscribeButton : buttons.subscriber);
+      restoreItemFocus(id === props.self && subscribers().length ? subscribeButton : buttons.subscriber,
+        fields?.closest<HTMLElement>(".item-panel"));
     });
   };
   const subscribe = (): void => {
@@ -1439,7 +1440,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               {b.children}
             </button>
           );
-          return b.kind === "subscriber" ? <Tooltip label={b.label}>{button}</Tooltip> : button;
+          return b.kind === "subscriber" ? <Tooltip label={b.label} dismissFromPage={(event, anchor) => b.unset || event.target !== anchor}>{button}</Tooltip> : button;
         })()}
       </Show>
       <Show when={b.kind === "status" || b.kind === "owner" || b.kind === "priority" || b.kind === "estimate"}>
@@ -1520,7 +1521,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       <section class="item-section">
         <h3>Labels <Show when={labels().length > 0}><span class="muted">{labels().length}</span></Show></h3>
         <div class="labels property-labels" data-testid="item-labels">
-          <For each={labelRows.shown()}>{(label) => <span class="column-label" onPointerOver={(e) => {
+          <For each={labelRows.shown()}>{(label) => <span class="column-label" tabindex="-1" onPointerOver={(e) => {
             const text = e.currentTarget.querySelector<HTMLElement>(".label-text");
             if (text) text.title = text.scrollWidth > text.clientWidth ? redactText(label.name) : "";
           }}><LabelChip label={label} /></span>}</For>
