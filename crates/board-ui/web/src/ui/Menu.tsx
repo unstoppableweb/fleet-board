@@ -190,7 +190,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   const fetchRows = (q: string, mine: number): void => {
     const source = props.items;
     if (typeof source !== "function" || mine !== asking) return;
-    source(props.searchLabel ? redactText(q) : q).then(
+    source(redactText(q)).then(
       (items) => mine === asking && setAsked({ state: "ready", items, answeredFor: q }),
       () => mine === asking && setAsked((prev) => ({ ...prev, state: "error" })),
     );
