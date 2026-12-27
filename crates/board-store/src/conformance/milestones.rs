@@ -1085,13 +1085,17 @@ pub async fn run_milestone_set_contract(store: Arc<dyn Store>) -> CaseResult {
 
 #[doc(hidden)]
 pub async fn milestone_assignment_and_delete_contract(store: Arc<dyn Store>) -> CaseResult {
-    Box::pin(milestone_assignment_and_delete_contract_for(store, None)).await
+    Box::pin(milestone_assignment_and_delete_contract_for(
+        store, None, "item",
+    ))
+    .await
 }
 
 #[doc(hidden)]
 pub async fn milestone_assignment_and_delete_contract_for(
     store: Arc<dyn Store>,
     expected_noop_status_category: Option<StatusCategory>,
+    expected_send_message_missing: &'static str,
 ) -> CaseResult {
     if !store.supports_milestones() {
         return Ok(());
@@ -2264,6 +2268,33 @@ pub async fn milestone_assignment_and_delete_contract_for(
     assert!(del_replay.replayed);
     assert_eq!(del_replay.value, m2.id);
 
+    let msg_key = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: IdempotencyKey::parse("ms-send-msg-hosted")?,
+            method: "send_message".into(),
+            fingerprint: Fingerprint::from_bytes([24; 32]),
+        }),
+        ..member.clone()
+    };
+    let make_msg = || -> Result<crate::SendMessage, StoreError> {
+        Ok(crate::SendMessage {
+            recipients: vec![owner_id],
+            subject: None,
+            body: board_core::MessageBody::parse("about task")?,
+            reference: Some(board_core::MessageRef {
+                board: Some(board),
+                item: Some(ItemId::Task(t1)),
+                ..board_core::MessageRef::default()
+            }),
+            urgent: false,
+        })
+    };
+    run(member_id, "send_message", Target::Global, async {
+        crate::write_scope::record_item(ItemRef::Id(ItemId::Task(t1)), ItemId::Task(t1));
+        store.send_message(&msg_key, make_msg()?).await
+    })
+    .await?;
+
     // After membership removal, both replays are refused.
     store.set_admin_grants_only(false);
     let b_hidden = make_board(&store, "ms-hidden-proj", 88).await?.board.id;
@@ -2286,6 +2317,20 @@ pub async fn milestone_assignment_and_delete_contract_for(
         .remove_member(&owner, board, AgentLookup::Id(member_id), false)
         .await?;
     store.set_admin_grants_only(true);
+    let repeated_msg = run(
+        member_id,
+        "send_message",
+        Target::Global,
+        store.send_message(&msg_key, make_msg()?),
+    )
+    .await;
+    assert!(
+        matches!(
+            repeated_msg,
+            Err(StoreError::NotFound { what }) if what == expected_send_message_missing
+        ),
+        "got {repeated_msg:?}"
+    );
     assert!(matches!(
         run(
             member_id,

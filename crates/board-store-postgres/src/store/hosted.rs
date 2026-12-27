@@ -405,7 +405,7 @@ fn bind_item(
         return Err(item_missing());
     }
     if let ItemRef::Number(board, _) | ItemRef::Key(board, _) = item {
-        bind(c, member, board, false, proof).map_err(|e| hidden_as("item", e))?;
+        bind(c, member, board, false, proof)?;
     }
     let row = c.row(
         "SELECT board_id FROM @.items WHERE id=$1",
@@ -722,9 +722,17 @@ pub(crate) fn replay(
     let method: &str = col(&row, 0)?;
     let matched =
         method == scope.method && col::<&str>(&row, 1)? == identity.fingerprint.to_string();
-    let what = match scope.target {
-        Target::Board(_) | Target::AdminBoard(_) => "board",
-        _ => "item",
+    let what = if matches!(
+        method,
+        "create_project_milestone"
+            | "rename_project_milestone"
+            | "reorder_project_milestones"
+            | "delete_project_milestone"
+            | "set_task_milestone"
+    ) {
+        "item"
+    } else {
+        "board"
     };
     // The first write freed the alias that a matched retry names. The retry
     // checks the boards of the saved proof and does not resolve the alias.

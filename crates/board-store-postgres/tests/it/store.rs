@@ -266,6 +266,7 @@ mod items {
             Box::pin(conformance::milestone_assignment_and_delete_contract_for(
                 store,
                 Some(board_core::StatusCategory::Active),
+                "board",
             ))
         })
     }
