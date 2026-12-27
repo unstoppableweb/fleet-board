@@ -2243,6 +2243,36 @@ test("property search sends a normalized query", async ({ page }) => {
   await expect.poll(() => edited).toEqual([true]);
 });
 
+test("related task search follows the shared input rule", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "related-query");
+  const { item } = await createTask(state, board, "Plan the release");
+  await page.route("**/api/v1/rpc", (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method === "find_items" && params.title?.startsWith("Review ")) {
+      return route.fulfill({ json: { ok: true, result: { items: [] } } });
+    }
+    return route.fallback();
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  await pickItemAction(page, "action-relate");
+  const field = page.getByTestId("relate-input");
+  const [request] = await Promise.all([
+    page.waitForRequest((r) => {
+      if (!r.url().endsWith("/api/v1/rpc")) return false;
+      const { method, params } = r.postDataJSON();
+      return method === "find_items" && params.title?.startsWith("Review ");
+    }),
+    field.evaluate((node: HTMLInputElement, text) => {
+      node.focus();
+      node.setRangeText(text);
+      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
+    }, `Review ${["bat", seededBody(0x29d1)].join("_")} today`),
+  ]);
+  expect(request.postDataJSON().params.title === "Review bat_… today").toBe(true);
+});
+
 test("label creation rejects pasted input that fails the query check", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "label-query-check");
