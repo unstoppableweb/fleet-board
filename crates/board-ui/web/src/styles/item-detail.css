@@ -100,7 +100,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.subscribers .column-text:has(~ [data-testid="subscribe-toggle"]) { white-space: normal; overflow-wrap: anywhere; }
+.subscribers [data-self] > .column-text { white-space: normal; overflow-wrap: anywhere; }
 
 .row-action {
   flex: none;

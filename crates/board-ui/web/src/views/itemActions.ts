@@ -12,21 +12,14 @@ export function onItemAction(action: ItemActionRequest, id: ItemAction, frozen: 
   }));
 }
 
-const removalFocus = new WeakSet<HTMLElement>();
-export const passRemovalEscape = (anchor?: HTMLElement): boolean => anchor !== undefined && removalFocus.has(anchor);
-
-export function restoreItemFocus(trigger?: HTMLElement, removalPanel?: HTMLElement | null): void {
+export function restoreItemFocus(trigger?: HTMLElement, fallback?: HTMLElement | null): void {
   const at = document.activeElement;
   if (at === document.body || at?.getAttribute("data-testid") === "item-panel") trigger?.focus();
-  if (removalPanel && trigger && at !== trigger && document.activeElement === trigger) {
-    removalFocus.add(trigger);
-    trigger.addEventListener("blur", () => removalFocus.delete(trigger), { once: true });
-  }
-  if (document.activeElement === document.body) removalPanel?.focus();
+  if (document.activeElement === document.body) fallback?.focus();
 }
 
 export function afterRowRemoval(add: () => HTMLElement | undefined): () => void {
-  const panel = add()?.closest<HTMLElement>(".item-panel");
+  const panel = add()?.closest<HTMLElement>(".item-panel") ?? document.activeElement?.closest<HTMLElement>(".item-panel");
   return () => restoreItemFocus(add(), panel);
 }
 

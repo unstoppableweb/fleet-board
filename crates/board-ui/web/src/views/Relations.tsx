@@ -21,7 +21,7 @@ import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { capped } from "./capped";
 import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
-import { dismissPending, onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
+import { afterRowRemoval, dismissPending, onItemAction, type ItemActionRequest } from "./itemActions";
 import type { BoardSlugs } from "./boardSlugs";
 import { TaskReference } from "./TaskReference";
 import { knownBoard } from "./BoardPicker";
@@ -267,6 +267,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   };
 
   const unrelate = (item: RelatedItem): void => {
+    const restore = afterRowRemoval(() => relateButton);
     setRelateError(null);
     let refused: string | null = null;
     void p
@@ -283,7 +284,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
       })
       .then((ok) => {
         if (ok && refused !== null) setRelateError(refused);
-        restoreItemFocus(relateButton?.isConnected ? relateButton : section?.closest<HTMLElement>(".item-panel") ?? undefined);
+        restore();
       });
   };
 

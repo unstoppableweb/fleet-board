@@ -75,12 +75,11 @@ export interface IconButtonProps extends Common {
   /** The action's name: the accessible name and the tooltip (Close, More actions). */
   label: string;
   icon: () => JSX.Element;
-  passEscape?: (anchor?: HTMLElement) => boolean;
 }
 
 export function IconButton(props: IconButtonProps): JSX.Element {
   return (
-    <Tooltip label={props.label} shortcut={props.shortcut} passEscape={props.passEscape}>
+    <Tooltip label={props.label} shortcut={props.shortcut}>
       <button
         ref={props.ref}
         id={props.id}

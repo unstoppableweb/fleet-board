@@ -83,11 +83,11 @@ export function ItemFieldsSection(p: {
   const valueOf = (key: string): string => fields()?.[key] ?? "";
 
   /** Runs a field write; an inline refusal keeps the form open, anything else is the panel's notice. */
-  const send = (what: string, run: () => Promise<void>, done: () => void): void => {
+  const send = (what: string, run: () => Promise<void>, done: () => void): Promise<void> | undefined => {
     if (busy() || frozen()) return;
     setInvalid(null);
     let refused: string | null = null;
-    void p
+    return p
       .write(what, setBusy, async () => {
         try {
           await run();
@@ -153,10 +153,9 @@ export function ItemFieldsSection(p: {
 
   const remove = (key: string, value: string): void => {
     const restore = afterRowRemoval(() => addButton);
-    send("remove the field", () => p.controller.unsetField(key, value), () => {
+    void send("remove the field", () => p.controller.unsetField(key, value), () => {
       if (editing()?.key === key) closeEdit();
-      restore();
-    });
+    })?.then(restore);
   };
 
   return (

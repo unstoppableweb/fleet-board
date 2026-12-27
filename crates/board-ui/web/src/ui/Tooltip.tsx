@@ -15,7 +15,7 @@ import { HiddenDialog, useLayer } from "./layers";
 import { keyLabel, shortcutKey } from "./shortcuts";
 import "./tooltip.css";
 
-export function Tooltip(props: { label: string; shortcut?: string; testid?: string; dismissFromPage?: (event: KeyboardEvent, anchor: HTMLElement | undefined) => boolean; passEscape?: (anchor?: HTMLElement) => boolean; children: JSX.Element }): JSX.Element {
+export function Tooltip(props: { label: string; shortcut?: string; testid?: string; dismissFromPage?: (event: KeyboardEvent, anchor: HTMLElement | undefined) => boolean; children: JSX.Element }): JSX.Element {
   const id = uid("tooltip");
   const descId = `${id}-description`;
   // A child of the layer the control sits in: the pointer can rest on the tooltip, and a
@@ -27,6 +27,7 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
   let timer = 0;
   let target: HTMLElement | undefined;
   let tip: HTMLDivElement | undefined;
+  const resolved = resolve(() => props.children);
   const show = (delay: number): void => {
     clearTimeout(timer);
     if (hidden?.()) return;
@@ -34,7 +35,8 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
       if (hidden?.()) return;
       setShown(true);
       queueMicrotask(() => {
-        if (shown() && target && tip) setPos(place(target.getBoundingClientRect(), tip.getBoundingClientRect(), { width: innerWidth, height: innerHeight }, "bottom-center"));
+        if (!shown() || target === undefined || tip === undefined) return;
+        setPos(place(target.getBoundingClientRect(), tip.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight }, "bottom-center"));
       });
     }, delay);
   };
@@ -52,7 +54,7 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
   const onKey = (e: KeyboardEvent): void => {
     if (e.key !== "Escape" || !shown()) return;
     // An unrelated editor or overlay owns its own key.
-    if (!props.dismissFromPage?.(e, target) && !props.passEscape?.(target)) e.stopPropagation();
+    if (!props.dismissFromPage?.(e, target)) e.stopPropagation();
     hide();
   };
   createEffect(() => {
@@ -60,12 +62,13 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
     document.addEventListener("keydown", onKey, true);
     onCleanup(() => document.removeEventListener("keydown", onKey, true));
   });
-  const el = resolve(() => props.children)();
+  const el = resolved();
+  const shortcutText = (): string => (props.shortcut === undefined ? "" : keyLabel(shortcutKey(props.shortcut)));
   // What the tooltip adds to the control's name: its text unless that is the name, and the shortcut.
   const description = (): string => {
     if (!(el instanceof HTMLElement)) return "";
     const name = (el.getAttribute("aria-label") ?? el.textContent ?? "").trim();
-    return [props.label.trim() === name ? "" : props.label, props.shortcut === undefined ? "" : keyLabel(shortcutKey(props.shortcut))].filter(Boolean).join(" ");
+    return [props.label.trim() === name ? "" : props.label, shortcutText()].filter(Boolean).join(" ");
   };
   if (el instanceof HTMLElement) {
     target = el;
