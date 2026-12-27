@@ -1,9 +1,11 @@
 // The inbox panel (list, open/read, mark all read): its own chunk, loaded
 // the first time the inbox opens (`App.tsx`); the button, its badge and the
 // inbox's state stay in the first load (`Inbox.tsx`).
+import { boardMark } from "./BoardMark";
+import { useBoardInventory } from "./BoardPicker";
 import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
-import type { Message, MessageSummary, Topic } from "../api/types";
+import type { BoardSummary, Message, MessageSummary, Topic } from "../api/types";
 import { inboxDetails } from "../store/inboxDetails";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { ago } from "../time";
@@ -35,13 +37,13 @@ function topicName(message: MessageSummary): string {
   return message.kind === "direct" ? "Message" : TOPIC.unknown;
 }
 
-function InboxSubject(props: { message: MessageSummary; activeBoard?: string }): JSX.Element {
+function InboxSubject(props: { message: MessageSummary; activeBoard?: string; board?: BoardSummary | null }): JSX.Element {
   const split = createMemo(() => inboxSubject(props.message));
   return (
-    <span class="inbox-subject" title={split().subject}>
+    <span class="inbox-subject" title={split().ref && split().ref?.slug !== props.activeBoard && props.board === null ? split().text : split().subject}>
       <Show when={split().ref}>{(ref) =>
         <span class="inbox-subject-ref">
-          <Show when={ref().slug !== props.activeBoard}><span>{ref().slug}</span></Show>
+          <Show when={ref().slug !== props.activeBoard && props.board !== null}>{props.board && boardMark(props.board)}<span>{ref().slug}</span></Show>
           {ref().number}
         </span>
       }</Show>
@@ -53,7 +55,8 @@ function InboxSubject(props: { message: MessageSummary; activeBoard?: string }):
 /** The inbox panel; same placement as the board's instructions panel. */
 export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null; activeBoard?: string }): JSX.Element {
   const controller = props.inbox.controller;
-  const { senderName, markAllRead } = inboxDetails(controller);
+  const board = useBoardInventory();
+  const { senderName, markAllRead, deniedBoards } = inboxDetails(controller);
   const store = controller.store;
   const [selected, setSelected] = createSignal<string | null>(null);
   const [now, setNow] = createSignal(Date.now());
@@ -187,7 +190,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
                                 {ago(message.created_at, now())}
                               </time>
                             </span>
-                            <InboxSubject message={message} activeBoard={props.activeBoard} />
+                            <InboxSubject message={message} activeBoard={props.activeBoard} board={deniedBoards.has(message.ref?.board ?? "") ? null : board().get(message.ref?.board ?? "")} />
                           </button>
                         </li>
                       )}

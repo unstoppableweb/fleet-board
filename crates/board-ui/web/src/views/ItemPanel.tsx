@@ -92,7 +92,7 @@ export interface ItemPanelProps {
   routeSlug?: string;
   waitingSlug?: string;
   slug: () => string;
-  board: () => BoardSummary | null;
+  board: () => Pick<BoardSummary, "id" | "slug" | "name" | "icon" | "color"> | null;
   /** The board view's kind (links to related items stay in it). */
   kind: "task" | "project";
   rpc: Rpc;
@@ -720,8 +720,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
         }
       >
         <PageHeader
-          slug={props.slug()}
-          board={props.board()}
+          slug={blocked() ? "" : props.slug()}
+          board={blocked() ? null : props.board()}
           addressBoard={props.addressBoard}
           boardHref={boardHash(addressBoard(), props.kind)}
           blocked={blocked()}
@@ -782,6 +782,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
         </Show>
         <HiddenDialog.Provider value={blocked}>{<Switch>
           <Match when={!card() && !hidden() && !loadFailed()}>
+            <Show when={props.board()}>{(board) => <span class="prop-row" data-testid="item-board">{boardMark(board())}<span>{redactText(board().name)}</span></span>}</Show>
             <p class="muted">Loading…</p>
           </Match>
           <Match when={card()}>

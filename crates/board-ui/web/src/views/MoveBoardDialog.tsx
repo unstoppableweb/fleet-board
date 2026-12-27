@@ -14,6 +14,7 @@
 // Select, TextArea, Notice and Button. Focus stays inside (Tab wraps; a
 // Select's menu is its own layer), Escape closes it (not while the move is in
 // flight; an open menu closes first), and focus goes back to what opened it.
+import { boardMark } from "./BoardMark";
 import { HiddenDialog, wrapTab } from "../ui/Popover";
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { errorCode, isApiError, newIdempotencyKey } from "../api/client";
@@ -400,7 +401,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
             {(t) => (
               <ul class="move-board-preview" data-testid="move-board-preview" aria-label="What the move does">
                 <li data-testid="move-board-ref">
-                  Becomes <strong>{t().board.slug}#…</strong>; its number is assigned when it moves, and {props.itemRef()} keeps opening it.
+                  Becomes {boardMark(t().board)} <strong>{t().board.slug}#…</strong>; its number is assigned when it moves, and {props.itemRef()} keeps opening it.
                 </li>
                 <li data-testid="move-board-status-preview" data-refusal={statusRefused() !== undefined ? "true" : undefined}>
                   <Show

@@ -29,7 +29,7 @@ export function EntityIcon(props: {
 }): JSX.Element {
   const color = () => {
     const input = props.color;
-    return typeof input === "string" && input.length === 7 && /^#[0-9a-f]{6}$/i.test(input) ? input : preset(props.fallback);
+    return typeof input === "string" && /^#[0-9a-f]{6}$/i.test(input) ? input : preset(props.fallback);
   };
   const paths = () => {
     const index = iconNames.indexOf(props.icon ?? "");

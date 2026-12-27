@@ -1,6 +1,6 @@
 import { anySignal, isApiError } from "../api/client";
 import { kindOfId, type ItemDetail, type Message, type MessageId, type MessageRef } from "../api/types";
-import { boardHash, itemHash } from "../route";
+import { boardHash, itemHash, parseRoute } from "../route";
 import type { InboxController } from "./inboxController";
 
 /** The board link of a message's `ref`. */
@@ -23,6 +23,7 @@ export function inboxDetails(controller: InboxController) {
 
 function createDetails(controller: InboxController) {
   const names = new Map<string, string | undefined>();
+  const deniedBoards = new Set<string>();
 
   function senderName(sender: string): string | undefined {
     if (sender === "system") return sender;
@@ -66,13 +67,14 @@ function createDetails(controller: InboxController) {
     try {
       slug = (await controller.call("get_board", { board: home }, request)).board.slug;
       title = found?.title;
-    } catch {
+    } catch (error) {
       // Keep the link by board ID when the board lookup fails.
+      if (!stale() && isApiError(error) && (error.code === "not_found" || error.code === "forbidden")) deniedBoards.add(home);
     }
     // The item's detail panel, over its board's view of its kind.
     if (stale()) return null;
-    if (found) return { href: itemHash(slug, kind, found.number), label: `${slug}#${found.number}`, title };
-    return { href: boardHash(slug, kind), label: slug };
+    const addr = typeof location !== "undefined" && slug && parseRoute(location.hash)?.slug === slug ? slug : home;
+    return found ? { href: itemHash(addr, kind, found.number), label: `${slug}#${found.number}`, title } : { href: boardHash(addr, kind), label: slug };
   }
 
   /** The full message, once `open` has read it. */
@@ -111,7 +113,7 @@ function createDetails(controller: InboxController) {
     controller.store.markRead(result.ids, controller.now());
   }
 
-  return { senderName, refLink, message, open, markAllRead };
+  return { senderName, refLink, message, open, markAllRead, deniedBoards };
 }
 
 function isMissingOrDenied(error: unknown): boolean {

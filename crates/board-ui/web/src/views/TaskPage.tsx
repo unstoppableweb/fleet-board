@@ -96,7 +96,7 @@ type ActionProps = {
 export interface PageHeaderProps {
   /** The board's slug (the first crumb). */
   slug: string;
-  board: BoardSummary | null;
+  board: Pick<BoardSummary, "id" | "slug" | "name" | "icon" | "color"> | null;
   addressBoard?: string;
   /** The board view's address (the first crumb's link). */
   boardHref: string;

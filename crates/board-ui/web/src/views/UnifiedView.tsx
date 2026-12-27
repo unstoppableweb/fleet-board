@@ -1,3 +1,4 @@
+import { boardMark } from "./BoardMark";
 import { CARD_CONTROL } from "../dnd/targets";
 // The unified view (`#/unified`, owner request): every board's tasks that the
 // viewer can read (every board `list_boards` returns) in six status-category
@@ -226,6 +227,7 @@ export async function loadFavoritesView() {
 
 /** One board in the view: its controller, store bridge and card context. */
 export interface Entry extends UnifiedBoard {
+  board: () => BoardSummary | undefined;
   controller: BoardController;
   view: View;
   ctx: BoardCtx;
@@ -304,7 +306,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
 
   const byId = new Entries<Entry>(getOwner());
   const boardSlug = Object.assign((id: string, field: "slug" | "name" = "slug"): string | undefined => byId.get(id)?.[field], {
-    identity: (id: string) => knownBoard(props.client.rpc, id),
+    identity: (id: string) => byId.get(id)?.board() ?? (byId.get(id) ? undefined : knownBoard(props.client.rpc, id)),
   });
   const [entries, setEntries] = createSignal<Entry[]>([]);
   const makeEntry = (summary: BoardSummary, order: number): Entry => {
@@ -328,6 +330,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       controller,
       view,
       ctx: undefined as unknown as BoardCtx,
+      board: () => visible(entry) ? controller.store.board() ?? summary : undefined,
     };
     let lastSlug = summary.slug;
     const slug = createMemo(() => {
@@ -354,10 +357,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       notify,
       boardChip: {
         slug,
-        name: () => {
-          view.board();
-          return controller.store.board()?.name ?? summary.name;
-        },
+        name: () => entry.board()?.name ?? "",
+        mark: () => boardMark(entry.board()),
       },
       statusNote: (card) => {
         view.board();
@@ -1095,7 +1096,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         // loaded) opens it on its own board.
         open: () => {
           if (entry !== undefined) openItem(entry, card.number);
-          else setHash(itemHash(slug, kind, card.number));
+          else setHash(itemHash(card.board_id, kind, card.number));
         },
       };
     };
@@ -1473,7 +1474,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       </Show>
       <Show when={unavailableBoards().length > 0}>
         <div class="notice" role="status" data-testid="unified-unavailable">
-          Boards unavailable: {redactText(unavailableBoards().join(", "))}. {boardMembershipGuidance("", false)}
+          Some boards are unavailable. {boardMembershipGuidance("", false)}
         </div>
       </Show>
       <Show when={loading() > 0}>
@@ -1522,13 +1523,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               entry.view.labels();
               return entry.store.label(id);
             }}
-            board={(card) => {
-              const entry = byId.get(card.board_id);
-              if (entry === undefined) return undefined;
-              entry.view.board();
-              const b = entry.store.board();
-              return { slug: b?.slug ?? entry.slug, name: b?.name ?? entry.name };
-            }}
+            board={(card) => byId.get(card.board_id)?.board()}
             status={(card) => {
               const entry = byId.get(card.board_id);
               if (entry === undefined) return undefined;

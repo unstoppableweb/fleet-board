@@ -23,6 +23,7 @@ import { allowsBoardSelfJoin, hasAttachments, hasDependencies, hasSubscriptionLe
 import { waitingEntry, type Identity } from "../session";
 import type { BoardController } from "../store/controller";
 import { ItemPanel } from "./BoardView";
+import type { BoardSlugs } from "./boardSlugs";
 import { allBoards } from "./BoardPicker";
 import type { View } from "./bridge";
 import type { PageWalk } from "./itemOpener";
@@ -399,7 +400,7 @@ export interface MultiBoardItemPanelProps<E extends BoardEntry> {
   addressBoard?: string;
   waitingSlug?: string;
   slug: () => string;
-  boardSlug: (id: string, field?: "slug" | "name") => string | undefined;
+  boardSlug: BoardSlugs;
   rpc?: Rpc;
   agents: Accessor<Agent[] | undefined>;
   presence: PresenceUi | null;
@@ -443,7 +444,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       addressBoard={props.addressBoard}
       waitingSlug={props.waitingSlug}
       slug={props.slug}
-      board={() => (props.entry.view.board(), store.board())}
+      board={() => (props.entry.view.board(), store.boardUnavailable || store.boardDeleted ? null : store.board() ?? (store.reloading ? props.boardSlug.identity?.(props.entry.id) ?? null : null))}
       estimateScale={() => {
         props.entry.view.board();
         return store.board()?.estimate_scale;

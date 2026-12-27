@@ -1,4 +1,4 @@
-import { createComputed, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX, type Resource } from "solid-js";
+import { createComputed, createMemo, createResource, createSignal, For, onCleanup, Show, useContext, type JSX, type Resource } from "solid-js";
 import { reloadOnAccessEnd } from "../accessEnd";
 import { errorCode, isApiError, type ApiClient } from "../api/client";
 import type { BoardId, BoardSummary, Rpc } from "../api/types";
@@ -11,6 +11,7 @@ import type { Identity } from "../session";
 import { EntityIcon } from "../ui/EntityIcon";
 import { AllTasksIcon } from "../ui/icons";
 import { Topbar } from "./Topbar";
+import { Navigation } from "./Navigation";
 
 const MAX_PAGES = 20;
 
@@ -140,6 +141,8 @@ export function boardResource(props: { client: ApiClient; inbox: InboxUi | null;
   }
   return { boards, searchScope: shared.searchScope, resetSearch: shared.resetSearch, reload: () => { if (enabled()) shared.refresh(); } };
 }
+export const useBoardInventory = (nav = useContext(Navigation)!) =>
+  boardRows(boardResource({ client: nav.client, inbox: nav.favoritesInbox, onUnauthorized: () => undefined }).boards).byId;
 
 export function boardRows(boards: Resource<BoardSummary[]>) {
   const list = () => boards.error ? undefined : boards();

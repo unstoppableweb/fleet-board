@@ -172,7 +172,7 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
               <Show when={props.ctx.boardChip} fallback={<span class="ref-slug">{props.ctx.slug()}</span>}>
                 {(chip) => (
                   <span class="board-chip" data-testid="board-chip" title={redactText(chip().name())}>
-                    {chip().slug()}
+                    {chip().mark()} {chip().slug()}
                   </span>
                 )}
               </Show>

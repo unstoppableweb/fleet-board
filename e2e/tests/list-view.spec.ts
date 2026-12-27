@@ -54,8 +54,11 @@ test("unified view switches between board and list, keeps filters, preserves an 
   const toggle = page.getByTestId("board-filter-toggle");
   const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
   await toggle.click();
+  await expect(menu).toContainText("All boards");
+  await page.keyboard.type("unified-list-");
   await menu.locator(`[role="menuitemcheckbox"][data-board="${alpha}"]`).click();
   await menu.locator(`[role="menuitemcheckbox"][data-board="${beta}"]`).click();
+  await page.keyboard.press("Escape");
   await page.keyboard.press("Escape");
 
   await page.getByTestId("board-search").fill("Shared needle");
