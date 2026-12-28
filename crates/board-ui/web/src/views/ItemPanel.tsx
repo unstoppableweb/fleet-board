@@ -849,15 +849,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     when={subTasksOn()}
                     fallback={
                       // No sub-tasks: a light row in the panel's chunk; the block loads on "Add sub-task".
-                      <section class="item-section" aria-labelledby="item-subtasks-head" data-testid="subtasks-section" data-light="">
-                        <div class="section-head">
-                          <h3 id="item-subtasks-head">Sub-tasks</h3>
-                          <span class="spacer" />
-                          <Button size="sm" testid="subtasks-add" disabled={writeFrozen()} onClick={() => setAddingSubTask(true)}>
-                            Add sub-task
-                          </Button>
-                        </div>
-                      </section>
+                      <div class="section-head" data-testid="subtasks-section" data-light="">
+                        <span class="spacer" />
+                        <Button size="sm" testid="subtasks-add" disabled={writeFrozen()} onClick={() => setAddingSubTask(true)}>
+                          Add sub-task
+                        </Button>
+                      </div>
                     }
                   >
                     <SubTasksSection
