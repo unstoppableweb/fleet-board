@@ -12669,12 +12669,113 @@ async fn hosted_writes_by_reference_ignore_changes_to_other_targets() -> TestRes
         assert_eq!(changed, StatusCode::OK);
         assert_eq!(status, StatusCode::OK, "{}: {reply}", request["method"]);
     }
+    let project_id = h
+        .fixture_rpc("get_item", json!({"item":"granted/release"}))
+        .await?["result"]["item"]["id"]
+        .clone();
+    let list_ms = json!({"method":"list_project_milestones","params":{"project":project_id}});
+    let ((status, reply), changed) = at_guard(
+        &h,
+        &gate,
+        h.rpc_as(true, Some(&token), list_ms.clone()),
+        unrelated(false).await?,
+    )
+    .await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "list_project_milestones: {reply}");
+    let ((status, reply), changed) = at_guard(
+        &h,
+        &gate,
+        h.rpc_as(true, Some(&token), list_ms),
+        unrelated(true).await?,
+    )
+    .await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "list_project_milestones delete: {reply}"
+    );
+    assert_eq!(reply["error"]["retryable"], true);
+    assert!(reply.get("result").is_none());
+    let create_ms = json!({
+        "method":"create_project_milestone",
+        "params":{"project":"granted/release","name":"MVP"},
+        "meta":{"idempotency_key":"ms-create-ref"}
+    });
+    let ((status, reply), changed) = at_guard(
+        &h,
+        &gate,
+        h.rpc_as(true, Some(&token), create_ms),
+        unrelated(true).await?,
+    )
+    .await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "create_project_milestone: {reply}");
+    let ms_id = reply["result"]["milestone"]["id"].clone();
+    let create_ms_id = json!({
+        "method":"create_project_milestone",
+        "params":{"project":project_id,"name":"Beta"},
+        "meta":{"idempotency_key":"ms-create-id"}
+    });
+    let first_id = h.fixture_ok(Some(&token), create_ms_id.clone()).await?;
+    let ms2_id = first_id["result"]["milestone"]["id"].clone();
+    for (request, delete, expected_replayed) in [
+        (create_ms_id, true, true),
+        (
+            json!({"method":"rename_project_milestone","params":{"project":project_id,"milestone":ms_id,"name":"MVP Two"}}),
+            false,
+            false,
+        ),
+        (
+            json!({"method":"reorder_project_milestones","params":{"project":project_id,"order":[ms2_id, ms_id]}}),
+            true,
+            false,
+        ),
+        (
+            json!({"method":"delete_project_milestone","params":{"project":project_id,"milestone":ms2_id}}),
+            true,
+            false,
+        ),
+    ] {
+        let ((status, reply), changed) = at_guard(
+            &h,
+            &gate,
+            h.rpc_as(true, Some(&token), request.clone()),
+            unrelated(delete).await?,
+        )
+        .await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "{}: {reply}", request["method"]);
+        assert_eq!(reply["result"]["replayed"], expected_replayed);
+    }
     assert_eq!(gate.first_run_withheld_count(), 0);
     let add = json!({"method":"favorite","params":{"item":"granted#1"}});
     let call = h.rpc_as(true, Some(&token), add);
     let move_target =
         json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"other"}});
     let ((status, reply), changed) = at_guard(&h, &gate, call, move_target).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["details"]["read_first"], true);
+    let ms_task = h
+        .fixture_rpc(
+            "create_item",
+            json!({"kind":"task","board":"granted","title":"Ms Task","project":project_id}),
+        )
+        .await?["result"]["item"]["id"]
+        .clone();
+    let set_ms = json!({
+        "method":"set_task_milestone",
+        "params":{"task":ms_task,"project":project_id,"milestone":ms_id}
+    });
+    let ((status, reply), changed) = at_guard(
+        &h,
+        &gate,
+        h.rpc_as(true, Some(&token), set_ms),
+        reader_grant("remove_member"),
+    )
+    .await?;
     assert_eq!(changed, StatusCode::OK);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply["error"]["details"]["read_first"], true);
