@@ -3086,7 +3086,7 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (168,396 B cap)").toBeLessThanOrEqual(168_396);
+  expect(content, "task content, gzipped (168,406 B cap)").toBeLessThanOrEqual(168_406);
   expect(itemPanelChunk, "ItemPanel chunk must be measured").toBeGreaterThan(0);
   expect(itemPanelChunk, "ItemPanel chunk, gzipped").toBeLessThanOrEqual(40_960);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);

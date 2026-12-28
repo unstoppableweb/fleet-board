@@ -129,8 +129,7 @@ export abstract class GroupedFilterController {
   }
 
   complete(group: string): boolean {
-    return this.loaded && !this.truncated &&
-      !this.pagingGroup(group) && !this.hasMore(group) && this.groupError(group) === undefined;
+    return this.loaded && !this.pagingGroup(group) && !this.hasMore(group) && this.groupError(group) === undefined;
   }
 
   idsFor(group: string): readonly string[] {

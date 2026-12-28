@@ -985,9 +985,10 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     if (listPending()) return true;
     const cat = categoryByName.get(id as Category);
     if (cat?.filterActive()) return !serverFilter?.complete(id);
-    const col = source ? source.group(id) : cat?.server();
-    return col?.next !== undefined || !!col?.failed || !!(source && (source.pages.loading || source.pages.failed || source.pages.truncated)) ||
-      (!!query().trim() && !queryFilter());
+    const group = source?.group(id);
+    return (!!query().trim() && !queryFilter()) || (source
+      ? !!group?.next || !!group?.failed || source.pages.loading || source.pages.failed
+      : !!cat?.hasMore());
   };
   const listGroups: ListGroup[] = categories.map((cat) => ({
     id: cat.category,

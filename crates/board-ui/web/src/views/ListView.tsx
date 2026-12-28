@@ -291,6 +291,7 @@ export default function ListView(props: {
   ctx: BoardCtx;
   viewKey: string;
   statuses: () => readonly Status[];
+  category: StatusCategory | "";
   keepEmpty: (id: string) => boolean;
   onOrder: (order: (() => Iterable<string>) | undefined) => void;
   open: (number: number) => void;
@@ -322,7 +323,8 @@ export default function ListView(props: {
       keepEmpty={(id) => {
         ctx.view.column(id);
         return props.keepEmpty(id) ||
-          (ctx.filterHasMore?.(id) === undefined && (ctx.store.hasMore(id) || ctx.store.pageError(id)));
+          (ctx.filterHasMore?.(id) === undefined && (!props.category || ctx.store.status(id)?.category === props.category) &&
+            (ctx.store.hasMore(id) || ctx.store.pageError(id)));
       }}
       card={(id) => { ctx.view.card(id); return ctx.store.card(id); }}
       label={(id) => { ctx.view.labels(); return ctx.store.label(id); }}
