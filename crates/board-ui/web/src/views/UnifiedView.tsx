@@ -184,8 +184,8 @@ export interface UnifiedViewProps {
   /** Who the session is signed in as (`session.ts`). */
   identity: Identity;
   /** The item whose panel is open over the view, if any. */
-  item: () => { slug: string; number: number } | null;
-  replaceItem: (hash: string) => void;
+  item: () => { slug: string; number: number; boardId?: string } | null;
+  replaceItem: (hash: string, boardId: string) => void;
   inbox: InboxUi | null;
   presence: PresenceUi | null;
   waiting?: WaitingUi | null;
@@ -1187,7 +1187,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   const [alias, setAlias] = createSignal<{ slug: string; id: string }>();
   const [aliasPending, setAliasPending] = createSignal(false);
   watchBoardAlias(
-    listed, createMemo(() => props.item()?.slug),
+    listed, createMemo(() => props.item()?.boardId ?? props.item()?.slug),
     (slug) => bySlugOrAlias(slug) ? undefined : props.client.rpc("get_board", { board: slug }),
     (slug, id) => {
       if (byId.get(id)) setAlias({ slug, id });
@@ -1204,7 +1204,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       held.entry.view.board();
       if (!held.entry.store.boardDeleted) bound = held.entry;
     }
-    const entry = bySlugOrAlias(item.slug, bound);
+    const entry = bySlugOrAlias(item.boardId ?? item.slug, bound);
     if (entry === undefined) return null;
     entry.view.board();
     return !favorites && !selfJoinAllowed && entry.store.boardDeleted ? null : { entry, ...item };
@@ -1328,11 +1328,12 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const current = open();
     if (current === null) return;
     const shown = parseUnifiedRoute(location.hash, scope)?.item;
-    if (shown?.number !== current.number || shown.slug !== current.slug) return;
+    if (shown?.number !== current.number || shown.slug !== current.slug || !visible(current.entry)) return;
+    if (shown.slug === current.entry.id && !current.entry.store.board()) return;
     // The search the address carries wins (Back or Forward to it); typing never re-runs this.
     const q = untrack(() => (location.hash.includes("?") ? hashQuery(location.hash) : query()));
-    const hash = panelHash(shown.slug === current.entry.id ? shown.slug : current.entry.ctx.slug(), current.number, shown, q);
-    if (location.hash !== hash) props.replaceItem(hash);
+    const hash = panelHash(current.entry.ctx.slug(), current.number, shown, q);
+    if (location.hash !== hash) props.replaceItem(hash, current.entry.id);
   });
   const [agentsWanted, setAgentsWanted] = createSignal(false);
   createEffect(() => {

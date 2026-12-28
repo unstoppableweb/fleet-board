@@ -53,7 +53,7 @@ function route(hash: string, boardId?: string): {
   board?: Pick<BoardRoute, "slug" | "kind"> & { id?: string };
   item: number | null;
   settings: string | null;
-  unifiedItem: { slug: string; number: number } | null;
+  unifiedItem: { slug: string; number: number; boardId?: string } | null;
 } {
   const listed = parseListedRoute(hash);
   if (listed !== null) return { view: listed.view, item: null, settings: null, unifiedItem: listed.item ?? null };
@@ -185,7 +185,9 @@ export function App(): JSX.Element {
   const item = createMemo(() => current().item);
   // The board settings page shares the task view's key: opening it keeps the view mounted.
   const settings = createMemo(() => current().settings);
-  const unifiedItem = createMemo(() => current().unifiedItem, null, { equals: sameItem });
+  const unifiedItem = createMemo(() => current().unifiedItem, null, {
+    equals: (a, b) => sameItem(a, b) && a?.boardId === b?.boardId,
+  });
   const { notify, dispose: disposeToast, view: toast } = createToast("alert", true, "forbidden");
   onCleanup(disposeToast);
   /** Where the viewer asked to go while drafts were unsaved: the unsaved-changes question is open. */
@@ -719,9 +721,11 @@ export function App(): JSX.Element {
                   const View = view === "mine" || view === "unified" ? UnifiedView : FavoritesView;
                   return View({
                     ...shared, scope: view,
-                    replaceItem(hash) {
+                    replaceItem(hash, boardId) {
                       replaceAddress(history.state, location.search + hash);
-                      setCurrent(route(hash));
+                      const next = route(hash);
+                      if (next.unifiedItem) next.unifiedItem.boardId = boardId;
+                      setCurrent(next);
                     },
                   });
                 }}

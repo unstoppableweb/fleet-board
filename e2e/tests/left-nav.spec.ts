@@ -719,7 +719,7 @@ test("My tasks opens an owned task on another board and returns to the same scop
   await page.getByTestId("clear-filters").click();
   await expect(page.getByTestId("unified")).toHaveAttribute("data-boards", "1");
   await card.locator(".card-title").click();
-  await expect(page).toHaveURL(new RegExp(`#/mine/b/${item.board_id}/i/${item.number}$`));
+  await expect(page).toHaveURL(new RegExp(`#/mine/b/${second}/i/${item.number}$`));
   await expect(page.getByTestId("item-panel")).toHaveAttribute("data-layout", "page");
   await expect(nav).toBeVisible();
   await expect(nav.locator(`[data-slug="${second}"]`)).toHaveAttribute("data-current", "");
