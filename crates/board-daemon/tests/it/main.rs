@@ -3,6 +3,7 @@
 
 mod attachments;
 mod history;
+mod milestones;
 mod redaction;
 mod retry;
 mod startup_handoff;

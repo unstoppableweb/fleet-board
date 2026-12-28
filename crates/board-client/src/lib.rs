@@ -2829,6 +2829,124 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn board_events_skip_unknown_kinds_and_advance_last_event_id() {
+        use board_core::{EventTag, Seq};
+        use tokio::io::AsyncWriteExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let client = test_client(
+            home.path(),
+            home.path().join("board-unknown.sock"),
+            Duration::from_secs(2),
+        );
+        let listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        let board_id = BoardId::new();
+        let start = Cursor::start(client.welcome.store_id);
+        let unknown_only = Cursor {
+            seq: Seq(10),
+            tag: EventTag(10),
+            ..start
+        };
+        let unknown_then_known = Cursor {
+            seq: Seq(11),
+            tag: EventTag(11),
+            ..start
+        };
+        let known = Cursor {
+            seq: Seq(12),
+            tag: EventTag(12),
+            ..start
+        };
+        let done = Cursor {
+            seq: Seq(13),
+            tag: EventTag(13),
+            ..start
+        };
+        let make_envelope =
+            |cursor: Cursor, kind: &str, data: serde_json::Value| board_protocol::EventEnvelope {
+                cursor,
+                seq: cursor.seq,
+                at: Timestamp(123),
+                actor: None,
+                actor_name: "local-admin".to_owned(),
+                actor_parent: None,
+                via: None,
+                board: Some(board_id),
+                item: None,
+                kind: kind.to_owned(),
+                data,
+                surface: None,
+                client_session: None,
+                redacted: false,
+            };
+        let frame_unknown_only = board_protocol::sse::format_event(&make_envelope(
+            unknown_only,
+            "future_board_event",
+            serde_json::json!({"future": true}),
+        ));
+        let mut frame_mixed = board_protocol::sse::format_event(&make_envelope(
+            unknown_then_known,
+            "future_board_event_two",
+            serde_json::json!({"future": 2}),
+        ));
+        frame_mixed.push_str(&board_protocol::sse::format_event(&make_envelope(
+            known,
+            "board_deleted",
+            serde_json::json!({"board_id": board_id}),
+        )));
+        let frame_done = format!(
+            "event: reset\ndata: {}\n\n",
+            serde_json::json!({"cursor": done})
+        );
+
+        let server = tokio::spawn(async move {
+            for (expected_after, payload) in [
+                (start, frame_unknown_only),
+                (unknown_only, frame_mixed),
+                (known, frame_done),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (headers, _) = request_with_body(&mut socket).await;
+                let headers_text = String::from_utf8_lossy(&headers).to_ascii_lowercase();
+                assert!(
+                    headers_text.contains(&format!("last-event-id: {expected_after}\r\n")),
+                    "expected last-event-id {expected_after}, got: {headers_text}"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(payload.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut stream = std::pin::pin!(client.events(Vec::new(), None, Some(start)));
+        let first = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match first {
+            ClientEvent::Event(envelope) => {
+                assert_eq!(envelope.cursor, known);
+                assert_eq!(envelope.kind, "board_deleted");
+            }
+            other => panic!("expected known board event, got {other:?}"),
+        }
+        let second = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, ClientEvent::Reset { cursor: done });
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inbox_presence_stream_emits_resync_on_connect_and_reconnect() {
         use tokio::io::AsyncWriteExt as _;
 

@@ -188,6 +188,12 @@ impl RequestBody {
                 visit(FieldPath::new("name"), params.name.as_str());
                 optional(visit, FieldPath::new("description"), params.description.as_deref());
             }
+            Self::CreateProjectMilestone(params) => {
+                visit(FieldPath::new("name"), params.name.as_str());
+            }
+            Self::RenameProjectMilestone(params) => {
+                visit(FieldPath::new("name"), params.name.as_str());
+            }
             Self::UpdateLabel(params) => {
                 optional(
                     visit,
@@ -332,6 +338,9 @@ impl RequestBody {
             | Self::ReorderStatuses(_)
             | Self::DeleteStatus(_)
             | Self::DeleteLabel(_)
+            | Self::ReorderProjectMilestones(_)
+            | Self::DeleteProjectMilestone(_)
+            | Self::SetTaskMilestone(_)
             | Self::RelateItems(_)
             | Self::UnrelateItems(_)
             | Self::ReactivateWait(_)
@@ -366,6 +375,7 @@ impl RequestBody {
             | Self::ListMembers(_)
             | Self::ListStatuses(_)
             | Self::ListLabels(_)
+            | Self::ListProjectMilestones(_)
             | Self::GetItem(_)
             | Self::ResolveItems(_)
             | Self::ListFavorites(_)
@@ -538,6 +548,11 @@ impl RequestBody {
             | Self::ReorderStatuses(_)
             | Self::DeleteStatus(_)
             | Self::DeleteLabel(_)
+            | Self::CreateProjectMilestone(_)
+            | Self::RenameProjectMilestone(_)
+            | Self::ReorderProjectMilestones(_)
+            | Self::DeleteProjectMilestone(_)
+            | Self::SetTaskMilestone(_)
             | Self::RelateItems(_)
             | Self::UnrelateItems(_)
             | Self::ReactivateWait(_)
@@ -570,6 +585,7 @@ impl RequestBody {
             | Self::ListMembers(_)
             | Self::ListStatuses(_)
             | Self::ListLabels(_)
+            | Self::ListProjectMilestones(_)
             | Self::GetItem(_)
             | Self::ResolveItems(_)
             | Self::ListFavorites(_)

@@ -9,8 +9,9 @@ use board_core::{
     EventBody, EventKind, EventTag, HandOffReason, Harness, IdempotencyKey, Instructions,
     ItemBoardPosition, ItemCard, ItemChange, ItemDetail, ItemId, ItemKey, ItemKind, ItemRef,
     ItemSnapshot, Label, LabelAppliesTo, LabelId, LabelName, LabelRef, LabelSnapshot, Link,
-    LinkKind, LinkTarget, MentionListItem, MovePolicy, MoveReason, Page, PageToken, Presence,
-    PresenceRev, PresenceState, Priority, ProjectId, Rank, RelatedItem, Relation,
+    LinkKind, LinkTarget, MentionListItem, MilestoneCounts, MilestoneId, MilestoneName,
+    MilestoneRef, MilestoneRow, MovePolicy, MoveReason, Page, PageToken, Presence, PresenceRev,
+    PresenceState, Priority, ProjectId, ProjectMilestone, Rank, RelatedItem, Relation,
     RelationChangeReason, RelationKind, RelationRecord, RelationRecordKind, Seq, Status,
     StatusCategory, StatusId, StatusName, StatusRef, StatusRole, StatusSnapshot, StoreId, TaskId,
     Timestamp, WaitingQuestion, WaitingSnapshot,
@@ -40,6 +41,38 @@ fn board_id() -> BoardId {
 
 fn label_id() -> LabelId {
     "lbl_00000000000000000000000000".parse().unwrap()
+}
+
+fn milestone_id() -> MilestoneId {
+    "mil_00000000000000000000000000".parse().unwrap()
+}
+
+fn second_milestone_id() -> MilestoneId {
+    "mil_00000000000000000000000004".parse().unwrap()
+}
+
+fn milestone_name() -> MilestoneName {
+    MilestoneName::parse("MVP").unwrap()
+}
+
+fn project_milestone() -> ProjectMilestone {
+    ProjectMilestone {
+        id: milestone_id(),
+        project_id: project_id(),
+        name: milestone_name(),
+        position: 1,
+    }
+}
+
+fn milestone_row() -> MilestoneRow {
+    MilestoneRow {
+        milestone: project_milestone(),
+        counts: MilestoneCounts {
+            scope: 3,
+            started: 1,
+            completed: 1,
+        },
+    }
 }
 
 fn project_id() -> ProjectId {
@@ -1453,6 +1486,46 @@ fn requests() -> Vec<Request> {
                 },
             },
         })),
+        request(RequestBody::ListProjectMilestones(
+            ListProjectMilestonesParams {
+                project: item_ref(),
+            },
+        )),
+        request(RequestBody::CreateProjectMilestone(
+            CreateProjectMilestoneParams {
+                project: item_ref(),
+                name: milestone_name(),
+            },
+        )),
+        request(RequestBody::RenameProjectMilestone(
+            RenameProjectMilestoneParams {
+                project: item_ref(),
+                milestone: milestone_id(),
+                name: MilestoneName::parse("Fast Follow").unwrap(),
+            },
+        )),
+        request(RequestBody::ReorderProjectMilestones(
+            ReorderProjectMilestonesParams {
+                project: item_ref(),
+                order: vec![second_milestone_id(), milestone_id()],
+                if_order: Some(vec![milestone_id(), second_milestone_id()]),
+            },
+        )),
+        request(RequestBody::DeleteProjectMilestone(
+            DeleteProjectMilestoneParams {
+                project: item_ref(),
+                milestone: milestone_id(),
+                detach: true,
+            },
+        )),
+        request(RequestBody::SetTaskMilestone(SetTaskMilestoneParams {
+            task: item_ref(),
+            project: ItemRef::Id(ItemId::Project(project_id())),
+            milestone: Some(milestone_id()),
+            if_version: Some(5),
+            if_status: Some(status_ref()),
+            if_owner: Some(Some(agent_ref())),
+        })),
     ]
 }
 
@@ -2007,6 +2080,25 @@ fn event_envelopes() -> Vec<EventEnvelope> {
             page_id: "wpg_00000000000000000000000000".parse().unwrap(),
             revision: 2,
         },
+        EventBody::ProjectMilestoneCreated {
+            project_id: project_id(),
+            milestone: project_milestone(),
+        },
+        EventBody::ProjectMilestoneRenamed {
+            project_id: project_id(),
+            milestone: ProjectMilestone {
+                name: MilestoneName::parse("Fast Follow").unwrap(),
+                ..project_milestone()
+            },
+        },
+        EventBody::ProjectMilestonesReordered {
+            project_id: project_id(),
+            order: vec![second_milestone_id(), milestone_id()],
+        },
+        EventBody::ProjectMilestoneDeleted {
+            project_id: project_id(),
+            milestone_id: milestone_id(),
+        },
     ];
     bodies
         .into_iter()
@@ -2071,6 +2163,10 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     | EventKind::ReactionRemoved
                     | EventKind::AttachmentAdded
                     | EventKind::AttachmentRemoved => Some(ItemId::Task(task_id())),
+                    EventKind::ProjectMilestoneCreated
+                    | EventKind::ProjectMilestoneRenamed
+                    | EventKind::ProjectMilestonesReordered
+                    | EventKind::ProjectMilestoneDeleted => Some(ItemId::Project(project_id())),
                     _ => None,
                 },
                 // One kind shows the comment-history redaction marker in the goldens.
@@ -3408,6 +3504,92 @@ fn results() -> Vec<(String, Value)> {
             })
             .unwrap(),
         ),
+        (
+            "list_project_milestones",
+            serde_json::to_value(ProjectMilestonesResult {
+                milestones: vec![milestone_row()],
+                unassigned: MilestoneCounts {
+                    scope: 2,
+                    started: 1,
+                    completed: 0,
+                },
+                cursor: cursor(),
+            })
+            .unwrap(),
+        ),
+        (
+            "create_project_milestone",
+            serde_json::to_value(ProjectMilestoneWritten {
+                milestone: project_milestone(),
+                cursor: cursor(),
+                inbox_cursor: None,
+                replayed: false,
+            })
+            .unwrap(),
+        ),
+        (
+            "rename_project_milestone",
+            serde_json::to_value(ProjectMilestoneWritten {
+                milestone: ProjectMilestone {
+                    name: MilestoneName::parse("Fast Follow").unwrap(),
+                    ..project_milestone()
+                },
+                cursor: cursor(),
+                inbox_cursor: None,
+                replayed: false,
+            })
+            .unwrap(),
+        ),
+        (
+            "reorder_project_milestones",
+            serde_json::to_value(ProjectMilestonesWritten {
+                milestones: vec![
+                    ProjectMilestone {
+                        id: second_milestone_id(),
+                        position: 1,
+                        ..project_milestone()
+                    },
+                    ProjectMilestone {
+                        position: 2,
+                        ..project_milestone()
+                    },
+                ],
+                cursor: cursor(),
+                inbox_cursor: None,
+                replayed: false,
+            })
+            .unwrap(),
+        ),
+        (
+            "delete_project_milestone",
+            serde_json::to_value(ProjectMilestoneDeleted {
+                milestone_id: milestone_id(),
+                cursor: cursor(),
+                inbox_cursor: None,
+                replayed: false,
+            })
+            .unwrap(),
+        ),
+        (
+            "set_task_milestone",
+            serde_json::to_value(ItemWritten {
+                item: ItemCard {
+                    milestone: Some(Box::new(MilestoneRef {
+                        id: milestone_id(),
+                        name: milestone_name(),
+                    })),
+                    ..item_card()
+                },
+                created: false,
+                cursor: cursor(),
+                replayed: false,
+                inbox_cursor: None,
+                mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
+                cleared_relation: None,
+            })
+            .unwrap(),
+        ),
     ]);
     result_values
         .into_iter()
@@ -3544,6 +3726,19 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
             },
         ),
         ("has_tasks", ConflictReason::HasTasks { count: 4 }),
+        (
+            "milestone_in_use",
+            ConflictReason::MilestoneInUse { count: 2 },
+        ),
+        (
+            "milestone_limit",
+            ConflictReason::MilestoneLimit { limit: 64 },
+        ),
+        (
+            "milestone_order_changed",
+            ConflictReason::MilestoneOrderChanged,
+        ),
+        ("task_project_changed", ConflictReason::TaskProjectChanged),
         (
             "quota_exceeded",
             ConflictReason::QuotaExceeded {
@@ -4486,6 +4681,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::WAIT_MULTI,
         feature::TASK_WAIT_MISSED,
         feature::ITEM_RESOLVE_REFS,
+        feature::PROJECT_MILESTONES,
     ] {
         assert!(manifest.has_feature(value));
     }
@@ -4555,6 +4751,11 @@ fn request_mutation_classification_is_consistent() {
         "create_label",
         "update_label",
         "delete_label",
+        "create_project_milestone",
+        "rename_project_milestone",
+        "reorder_project_milestones",
+        "delete_project_milestone",
+        "set_task_milestone",
         "create_item",
         "favorite",
         "unfavorite",
@@ -5296,4 +5497,183 @@ fn board_appearance_patch_preserves_null_and_normalizes_color() {
         let parsed: UpdateBoardParams = serde_json::from_value(input).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), expected);
     }
+}
+
+#[test]
+fn milestone_wire_forward_compatibility_and_stored_text() {
+    #[derive(serde::Deserialize)]
+    struct CardWithoutMilestone {
+        id: ItemId,
+        project_id: Option<ProjectId>,
+    }
+    let with_milestone = ItemCard {
+        milestone: Some(Box::new(MilestoneRef {
+            id: milestone_id(),
+            name: milestone_name(),
+        })),
+        ..item_card()
+    };
+    let wire = serde_json::to_value(&with_milestone).unwrap();
+    assert_eq!(
+        wire["milestone"],
+        json!({"id": milestone_id(), "name": "MVP"})
+    );
+    let card_without_milestone: CardWithoutMilestone =
+        serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(card_without_milestone.id, with_milestone.id);
+    assert_eq!(card_without_milestone.project_id, Some(project_id()));
+    let mut without_milestone = wire;
+    without_milestone
+        .as_object_mut()
+        .unwrap()
+        .remove("milestone");
+    let decoded: ItemCard = serde_json::from_value(without_milestone).unwrap();
+    assert_eq!(decoded.milestone, None);
+    assert!(
+        serde_json::to_value(decoded)
+            .unwrap()
+            .get("milestone")
+            .is_none()
+    );
+
+    let change = ItemChange::MilestoneId {
+        from: Some(milestone_id()),
+        to: None,
+    };
+    let encoded = round_trip(&change);
+    assert_eq!(
+        encoded,
+        json!({"field": "milestone_id", "from": milestone_id(), "to": null})
+    );
+    let unknown_change: ItemChange = serde_json::from_value(json!({
+        "field": "future_milestone",
+        "from": milestone_id(),
+        "to": null
+    }))
+    .unwrap();
+    assert_eq!(unknown_change, ItemChange::Unknown);
+
+    let unknown_conflict: ApiError = serde_json::from_value(json!({
+        "code": "conflict",
+        "message": "milestone is assigned to 2 tasks",
+        "retryable": false,
+        "details": {"reason": "future_milestone_in_use", "count": 2}
+    }))
+    .unwrap();
+    assert_eq!(
+        unknown_conflict.conflict_reason(),
+        Some(ConflictReason::Unknown)
+    );
+    assert_eq!(unknown_conflict.message, "milestone is assigned to 2 tasks");
+
+    let mut create = RequestBody::CreateProjectMilestone(CreateProjectMilestoneParams {
+        project: item_ref(),
+        name: milestone_name(),
+    });
+    assert!(create.check_stored_text_limits().is_ok());
+    let mut visited = Vec::new();
+    create.visit_stored_text(&mut |path, text| visited.push((path.to_string(), text.to_owned())));
+    assert_eq!(visited, vec![("name".to_owned(), "MVP".to_owned())]);
+
+    let mut rename = RequestBody::RenameProjectMilestone(RenameProjectMilestoneParams {
+        project: item_ref(),
+        milestone: milestone_id(),
+        name: MilestoneName::parse("Release").unwrap(),
+    });
+    assert!(rename.check_stored_text_limits().is_ok());
+    visited.clear();
+    rename.visit_stored_text(&mut |path, text| visited.push((path.to_string(), text.to_owned())));
+    assert_eq!(visited, vec![("name".to_owned(), "Release".to_owned())]);
+
+    for mut body in [
+        RequestBody::ListProjectMilestones(ListProjectMilestonesParams {
+            project: item_ref(),
+        }),
+        RequestBody::ReorderProjectMilestones(ReorderProjectMilestonesParams {
+            project: item_ref(),
+            order: vec![milestone_id()],
+            if_order: None,
+        }),
+        RequestBody::DeleteProjectMilestone(DeleteProjectMilestoneParams {
+            project: item_ref(),
+            milestone: milestone_id(),
+            detach: false,
+        }),
+        RequestBody::SetTaskMilestone(SetTaskMilestoneParams {
+            task: item_ref(),
+            project: ItemRef::Id(ItemId::Project(project_id())),
+            milestone: None,
+            if_version: None,
+            if_status: None,
+            if_owner: None,
+        }),
+    ] {
+        assert!(body.check_stored_text_limits().is_ok());
+        visited.clear();
+        body.visit_stored_text(&mut |path, text| visited.push((path.to_string(), text.to_owned())));
+        assert!(visited.is_empty(), "{}", body.name());
+    }
+
+    let delete_default: Request = serde_json::from_value(json!({
+        "method": "delete_project_milestone",
+        "params": {"project": "web#42", "milestone": milestone_id()}
+    }))
+    .unwrap();
+    let delete_false: Request = serde_json::from_value(json!({
+        "method": "delete_project_milestone",
+        "params": {"project": "web#42", "milestone": milestone_id(), "detach": false}
+    }))
+    .unwrap();
+    let delete_detach: Request = serde_json::from_value(json!({
+        "method": "delete_project_milestone",
+        "params": {"project": "web#42", "milestone": milestone_id(), "detach": true}
+    }))
+    .unwrap();
+    assert_eq!(delete_default.fingerprint(), delete_false.fingerprint());
+    assert_ne!(delete_default.fingerprint(), delete_detach.fingerprint());
+    assert!(
+        serde_json::to_value(&delete_default).unwrap()["params"]
+            .get("detach")
+            .is_none()
+    );
+    assert_eq!(
+        serde_json::to_value(&delete_detach).unwrap()["params"]["detach"],
+        true
+    );
+
+    let max = board_core::limits::MAX_PROJECT_MILESTONES;
+    let exact: Vec<MilestoneId> = (0..max).map(|_| milestone_id()).collect();
+    let over: Vec<MilestoneId> = (0..=max).map(|_| milestone_id()).collect();
+    let ok_order: Request = serde_json::from_value(json!({
+        "method": "reorder_project_milestones",
+        "params": {"project": "web#42", "order": exact, "if_order": exact}
+    }))
+    .unwrap();
+    assert_eq!(ok_order.body.name(), "reorder_project_milestones");
+    let null_if_order: Request = serde_json::from_value(json!({
+        "method": "reorder_project_milestones",
+        "params": {"project": "web#42", "order": [milestone_id()], "if_order": null}
+    }))
+    .unwrap();
+    assert!(matches!(
+        null_if_order.body,
+        RequestBody::ReorderProjectMilestones(ReorderProjectMilestonesParams {
+            if_order: None,
+            ..
+        })
+    ));
+    assert!(
+        serde_json::from_value::<Request>(json!({
+            "method": "reorder_project_milestones",
+            "params": {"project": "web#42", "order": over}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<Request>(json!({
+            "method": "reorder_project_milestones",
+            "params": {"project": "web#42", "order": [milestone_id()], "if_order": over}
+        }))
+        .is_err()
+    );
 }

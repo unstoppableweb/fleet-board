@@ -2071,6 +2071,50 @@ methods, the filter and the private event.
   Each read shares the `query_items` permit pool and page budget, including
   the `query_busy` and `query_budget` errors.
 
+### Project milestones
+
+`project.milestones` announces the six milestone RPC methods, the four catalog
+event kinds (`project_milestone_created`, `project_milestone_renamed`,
+`project_milestones_reordered`, `project_milestone_deleted`), the four conflict
+reasons (`milestone_in_use`, `milestone_limit`, `milestone_order_changed`,
+`task_project_changed`), `ItemChange::MilestoneId` (`field: "milestone_id"`), and
+the optional `ItemCard.milestone: {id, name}` field on protocol version 4. A
+store without `supports_milestones()` omits the feature, methods, event kinds
+and conflict reasons, and returns `unsupported` on direct calls. SQLite and
+PostgreSQL both serve all six methods.
+
+- `list_project_milestones {project: ItemRef}` returns
+  `{milestones: MilestoneRow[], unassigned: MilestoneCounts, cursor}` in
+  `(position, id)` order with exact `{scope, started, completed}` task counts.
+  Each read shares the `query_items` permit pool and page budget, including
+  the `query_busy` and `query_budget` errors.
+- `create_project_milestone {project: ItemRef, name}` and
+  `rename_project_milestone {project: ItemRef, milestone: MilestoneId, name}`
+  check `name` with `visit_stored_text` (1 to 80 trimmed chars, unique per
+  project by ASCII fold, cap 64 per project) and return
+  `{milestone, cursor, inbox_cursor?, replayed}`.
+- `reorder_project_milestones {project: ItemRef, order: MilestoneId[], if_order?: MilestoneId[]}`
+  takes the full permutation (mismatch on `if_order` is
+  `conflict/milestone_order_changed`) and returns
+  `{milestones, cursor, inbox_cursor?, replayed}`.
+- `delete_project_milestone {project: ItemRef, milestone: MilestoneId, detach?: bool}`
+  refuses with `conflict/milestone_in_use {count}` when tasks hold the
+  milestone and `detach` is false; with `detach: true` it clears each task's
+  milestone in ID order (one `item_updated` per task) and then deletes the row,
+  returning `{milestone_id, cursor, inbox_cursor?, replayed}`.
+- `set_task_milestone {task: ItemRef, project: ItemRef, milestone?: MilestoneId, if_version?, if_status?, if_owner?}`
+  uses hosted `Target::Relation(task, project)`, refuses with
+  `conflict/task_project_changed` when the task is not in `project`, and
+  returns `ItemWritten`.
+- **Milestone names at delete and at move.** Deleting a milestone retains its
+  name in stored events, like labels. Deleting a project or board redacts every
+  milestone name associated with that project, whether or not its milestone row
+  exists, from stored events and stored keyed results. Leaving a project
+  (`update_item`, project delete with `detach`, or `move_item_board`) clears
+  `milestone_id` atomically; `ItemChange::MilestoneId` carries only IDs
+  (`from`, `to`), so a cross-board move event never discloses a source
+  milestone name on the destination board.
+
 ### Wiki write transport
 
 The `wiki.write` feature announces `POST /api/v1/wiki/write` on both listeners.
