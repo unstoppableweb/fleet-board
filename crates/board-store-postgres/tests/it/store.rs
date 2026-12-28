@@ -40,6 +40,7 @@ cases! {
     wiki_revision_expiry_contract, wiki_revision_rollback_contract, wiki_board_delete_expiry_contract,
     hosted_event_scan_continuation_contract, concurrent_event_order_contract, idempotent_board_replay_contract,
     slug_conflicts_digests_and_statuses,
+    hosted_refusal_returns_membership_query_error,
     workspaces_are_isolated, two_writers_keep_one_event_order,
     writer_recovers_after_plan_invalidation_and_reconnect,
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
