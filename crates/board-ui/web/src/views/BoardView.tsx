@@ -75,7 +75,20 @@ export function InstructionsText(props: { text: string; refs?: TaskRefScope }): 
 import type { PendingDrop } from "./DropMessage";
 export type { PendingDrop } from "./DropMessage";
 
-export const LazyDropMessage = lazyPanel(() => import("./prompts").then((m) => m.DropMessage), "the move message", undefined, undefined, (props) => props.cancel);
+export const LazyDropMessage = lazyPanel(
+  () => import("./prompts").then((m) => m.DropMessage),
+  "the move message",
+  undefined,
+  undefined,
+  (props) => {
+    const task = props.drop.task;
+    return {
+      cancel: props.cancel,
+      get hidden() { return props.hidden; },
+      restoreFocus: () => queueMicrotask(() => document.querySelector<HTMLElement>(`[data-task="${CSS.escape(task)}"]`)?.focus()),
+    };
+  },
+);
 
 export function BoardView(props: {
   slug: string;
