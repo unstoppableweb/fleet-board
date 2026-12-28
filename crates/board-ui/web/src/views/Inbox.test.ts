@@ -61,6 +61,7 @@ function mount(rpc: ApiClient["rpc"], accessSignals = true) {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.stubGlobal("location", { reload: vi.fn() });
   vi.stubGlobal("sessionStorage", {});
   setAccessEndView(closePage);
 });
@@ -69,6 +70,7 @@ afterEach(() => {
   for (const dispose of disposers.splice(0)) dispose();
   setHostedRpc();
   vi.clearAllMocks();
+  vi.clearAllTimers();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
