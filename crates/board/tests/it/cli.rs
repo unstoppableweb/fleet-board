@@ -12585,7 +12585,8 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
     }
 
     let padded_id = format!(" {missing_id} ");
-    let hidden_usage_cases: Vec<(Vec<&str>, &str)> = vec![
+    let fixed_milestone_parse_error = "invalid arguments; values are not shown when `milestone` is one of them. See `board --help`.";
+    let parser_refusal_cases: Vec<(Vec<&str>, &str)> = vec![
         (
             vec![
                 "milestone",
@@ -12653,51 +12654,6 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
                 "--private-scoped-flag",
             ],
             "--private-scoped-flag",
-        ),
-        (
-            vec!["milestone", "list", "bad-secret-project-ref"],
-            "bad-secret-project-ref",
-        ),
-        (
-            vec![
-                "task",
-                "milestone",
-                "bad-secret-task-ref",
-                "none",
-                "--project",
-                &project,
-            ],
-            "bad-secret-task-ref",
-        ),
-        (
-            vec![
-                "task",
-                "milestone",
-                &task,
-                "none",
-                "--project",
-                "bad-secret-proj-ref",
-            ],
-            "bad-secret-proj-ref",
-        ),
-        (
-            vec!["milestone", "rename", &project, &padded_id, "--name", "Ok"],
-            &missing_id,
-        ),
-        (
-            vec!["milestone", "delete", &project, &padded_id, "--yes"],
-            &missing_id,
-        ),
-        (
-            vec![
-                "task",
-                "milestone",
-                &task,
-                &padded_id,
-                "--project",
-                &project,
-            ],
-            &missing_id,
         ),
         (
             vec!["task", "help", "milestone", "secret-task-help"],
@@ -12795,8 +12751,91 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
             vec!["help", "task", "--", "milestone", "secret-dd-help-task-mid"],
             "secret-dd-help-task-mid",
         ),
+        (
+            vec!["--home", "--board", "milestone", "task", "show", "#42"],
+            "#42",
+        ),
+        (
+            vec!["-b", "milestone", "task", "show", "--unknown-flag"],
+            "--unknown-flag",
+        ),
+        (
+            vec!["view", "milestone", "--unknown-flag"],
+            "--unknown-flag",
+        ),
     ];
-    for (args, secret) in &hidden_usage_cases {
+    for (args, secret) in &parser_refusal_cases {
+        for json_flag in [false, true] {
+            let mut full = Vec::new();
+            if json_flag {
+                full.push("--json");
+            }
+            full.extend_from_slice(args);
+            let out = board.output(&full, 64)?;
+            let stdout = String::from_utf8(out.stdout)?;
+            let stderr = String::from_utf8(out.stderr)?;
+            assert!(
+                stdout.is_empty() && !stdout.contains(secret),
+                "refused value leaked to stdout (json={json_flag}): {stdout}"
+            );
+            assert!(
+                !stderr.contains(secret),
+                "refused value leaked to stderr (json={json_flag}): {stderr}"
+            );
+            let err: Value = serde_json::from_str(&stderr)?;
+            assert_eq!(err["error"]["code"], "invalid_request");
+            assert_eq!(err["error"]["message"], fixed_milestone_parse_error);
+        }
+    }
+
+    let post_parse_refusal_cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["milestone", "list", "bad-secret-project-ref"],
+            "bad-secret-project-ref",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                "bad-secret-task-ref",
+                "none",
+                "--project",
+                &project,
+            ],
+            "bad-secret-task-ref",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                "none",
+                "--project",
+                "bad-secret-proj-ref",
+            ],
+            "bad-secret-proj-ref",
+        ),
+        (
+            vec!["milestone", "rename", &project, &padded_id, "--name", "Ok"],
+            &missing_id,
+        ),
+        (
+            vec!["milestone", "delete", &project, &padded_id, "--yes"],
+            &missing_id,
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                &padded_id,
+                "--project",
+                &project,
+            ],
+            &missing_id,
+        ),
+    ];
+    for (args, secret) in &post_parse_refusal_cases {
         for json_flag in [false, true] {
             let mut full = Vec::new();
             if json_flag {
@@ -12817,19 +12856,6 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
             let err: Value = serde_json::from_str(&stderr)?;
             assert_eq!(err["error"]["code"], "invalid_request");
         }
-    }
-
-    for args in [
-        vec!["-b", "milestone", "task", "show", "--unknown-flag"],
-        vec!["view", "milestone", "--unknown-flag"],
-    ] {
-        let out = board.output(&args, 64)?;
-        let stderr = String::from_utf8(out.stderr)?;
-        assert!(
-            !stderr.contains("invalid milestone arguments")
-                && !stderr.contains("invalid task milestone arguments"),
-            "non-milestone command misclassified: {stderr}"
-        );
     }
 
     let posts = Arc::new(AtomicUsize::new(0));

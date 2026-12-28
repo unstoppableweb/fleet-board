@@ -211,29 +211,20 @@ async fn main() -> ExitCode {
             error.exit()
         }
         Err(error) => {
-            let parsed_fallback = Cli::command().ignore_errors(true).try_get_matches().ok();
-            let wiki_args = args::wiki_invocation()
-                || parsed_fallback
-                    .as_ref()
-                    .is_some_and(|matches| matches.subcommand_name() == Some("wiki"));
-            let milestone_message = args::milestone_invocation().or_else(|| {
-                let matches = parsed_fallback.as_ref()?;
-                match matches.subcommand() {
-                    Some(("milestone", _)) => {
-                        Some("invalid milestone arguments. See `board milestone --help`.")
-                    }
-                    Some(("task", sub)) if sub.subcommand_name() == Some("milestone") => {
-                        Some("invalid task milestone arguments. See `board task milestone --help`.")
-                    }
-                    _ => None,
-                }
-            });
-            let message = if wiki_args {
-                "invalid wiki arguments. See `board wiki --help`.".to_owned()
-            } else if let Some(fixed) = milestone_message {
-                fixed.to_owned()
+            let message = if std::env::args_os().skip(1).any(|arg| arg == "milestone") {
+                "invalid arguments; values are not shown when `milestone` is one of them. See `board --help`."
+                    .to_owned()
             } else {
-                error.to_string()
+                let wiki_args = args::wiki_invocation()
+                    || Cli::command()
+                        .ignore_errors(true)
+                        .try_get_matches()
+                        .is_ok_and(|matches| matches.subcommand_name() == Some("wiki"));
+                if wiki_args {
+                    "invalid wiki arguments. See `board wiki --help`.".to_owned()
+                } else {
+                    error.to_string()
+                }
             };
             // Escape terminal controls in both modes (the same JSON value).
             eprintln!(

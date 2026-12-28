@@ -122,45 +122,6 @@ pub(crate) fn wiki_invocation() -> bool {
     false
 }
 
-pub(crate) fn milestone_invocation() -> Option<&'static str> {
-    let mut args = std::env::args_os().skip(1);
-    let mut saw_task = false;
-    let mut saw_help = false;
-    let mut after_dd = false;
-    while let Some(arg) = args.next() {
-        let bytes = arg.as_encoded_bytes();
-        if !after_dd {
-            match bytes {
-                b"--home" | b"--as" | b"--board" | b"-b" | b"--idempotency-key" => {
-                    args.next();
-                    continue;
-                }
-                b"--" if saw_help => {
-                    after_dd = true;
-                    continue;
-                }
-                b"--" => return None,
-                [b'-', _, ..] => continue,
-                _ => {}
-            }
-        }
-        match bytes {
-            b"milestone" if saw_task => {
-                return Some(
-                    "invalid task milestone arguments. See `board task milestone --help`.",
-                );
-            }
-            b"milestone" => {
-                return Some("invalid milestone arguments. See `board milestone --help`.");
-            }
-            b"task" if !saw_task => saw_task = true,
-            b"help" => saw_help = true,
-            _ => return None,
-        }
-    }
-    None
-}
-
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Control the board daemon.
