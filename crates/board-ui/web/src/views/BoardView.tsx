@@ -76,7 +76,7 @@ import type { PendingDrop } from "./DropMessage";
 export type { PendingDrop } from "./DropMessage";
 
 export const LazyDropMessage = lazyPanel(
-  () => import("./prompts").then((m) => m.DropMessage),
+  () => import("./DropMessage").then((m) => m.DropMessage),
   "the move message",
   undefined,
   undefined,
