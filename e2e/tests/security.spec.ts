@@ -3312,6 +3312,14 @@ test("unified board names and list row links redact token-shaped text", async ({
   }
 });
 
+test("board filter module failures show a generic notice", async ({ page }) => {
+  const state = readState();
+  await page.route("**/assets/boardFilter-*.js", (route) => route.abort());
+  await openBoard(page, state, await createBoard(state, "filter-module"));
+  await page.getByTestId("board-search").fill("needle");
+  await expect(page.getByTestId("toast")).toHaveText("Could not load server filter");
+});
+
 test("unified list server-mode filter notices redact token-shaped error messages", async ({ browser }) => {
   const state = readState();
   const prefix = ["b", "a", "t", "_"].join("");

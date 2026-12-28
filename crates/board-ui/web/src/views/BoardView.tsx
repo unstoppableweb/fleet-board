@@ -248,9 +248,9 @@ export function BoardView(props: {
       if (viewDisposed) ctrl.dispose();
       else boardFilter = ctrl;
       return ctrl;
-    }).catch((err: unknown) => {
+    }).catch(() => {
       boardFilterLoad = null;
-      if (!viewDisposed) notify(err instanceof Error ? err.message : "Could not load server filter");
+      if (!viewDisposed) notify("Could not load server filter");
       return null;
     });
     return boardFilterLoad;
