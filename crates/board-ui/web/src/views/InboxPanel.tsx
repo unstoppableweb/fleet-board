@@ -39,11 +39,12 @@ function topicName(message: MessageSummary): string {
 
 function InboxSubject(props: { message: MessageSummary; activeBoard?: string; board?: BoardSummary | null }): JSX.Element {
   const split = createMemo(() => inboxSubject(props.message));
+  const sameBoard = () => props.activeBoard !== undefined && props.message.ref?.board === props.activeBoard;
   return (
-    <span class="inbox-subject" title={split().ref && split().ref?.slug !== props.activeBoard && props.board === null ? split().text : split().subject}>
+    <span class="inbox-subject" title={split().ref && !sameBoard() && props.board === null ? split().text : split().subject}>
       <Show when={split().ref}>{(ref) =>
         <span class="inbox-subject-ref">
-          <Show when={ref().slug !== props.activeBoard && props.board !== null}>{props.board && boardMark(props.board)}<span>{ref().slug}</span></Show>
+          <Show when={!sameBoard() && props.board !== null}>{props.board && boardMark(props.board)}<span>{ref().slug}</span></Show>
           {ref().number}
         </span>
       }</Show>

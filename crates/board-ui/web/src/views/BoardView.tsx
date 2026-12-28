@@ -593,7 +593,7 @@ export function BoardView(props: {
   // Follow a rename: requests already use the board's id; keep the address
   // bar's slug current without re-routing (replaceState fires no hashchange).
   const slugsSeen = new Set([props.slug]);
-  createEffect(() => {
+  const rewriteBoardAddress = (idOnly = false): void => {
     const current = board();
     const item = props.item();
     if (deleted() || !current) return;
@@ -607,9 +607,10 @@ export function BoardView(props: {
     // never overwritten. `parseRoute` ignores the search.
     slugsSeen.add(slug);
     const shown = parseRoute(location.hash);
+    if (idOnly && shown?.slug !== id) return;
     // A project page's tab (`…/activity`, `/tasks`) stays in the address too.
     const path = open !== null ? settingsHash(slug, open) : item === null ? boardHash(slug, kind) : itemHash(slug, kind, item, shown?.tab, shown?.attachment);
-    const same = shown !== null && slugsSeen.has(shown.slug) && shown.kind === kind && (shown.settings ?? null) === open && (shown.item ?? null) === item;
+    const same = shown !== null && (shown.slug === id || slugsSeen.has(shown.slug)) && shown.kind === kind && (shown.settings ?? null) === open && (shown.item ?? null) === item;
     if (same) {
       // A route change (Back, Forward, a link) brings the search its address
       // carries; an address without one (a panel's link to another item) keeps
@@ -622,7 +623,12 @@ export function BoardView(props: {
     // The address names the board's slug now (a rename, or an old slug that
     // resolved to it): routing to it keeps this view mounted.
     props.onSlug?.(slug, id);
-  });
+  };
+  createEffect(() => rewriteBoardAddress());
+  // A link to the item already open can change just the address.
+  const onBoardHash = (): void => rewriteBoardAddress(true);
+  window.addEventListener("hashchange", onBoardHash);
+  onCleanup(() => window.removeEventListener("hashchange", onBoardHash));
 
   // A filter naming a deleted label or project falls back to showing everything.
   createEffect(() => {
@@ -1286,7 +1292,7 @@ export function BoardView(props: {
             features={props.client.manifest?.features}
             titleSearch={hasTitleSearch(props.client.manifest)}
             attachmentQuota={props.client.manifest?.limits?.attachment_board_quota_bytes}
-            relocate={(to, number, toSlug) => followItem(itemHash(toSlug ?? boardSlug(to) ?? to, "task", number))}
+            relocate={(to, number) => followItem(itemHash(to, "task", number))}
             onMoved={(fn) => controller.onMoved(fn)}
             attachments={attachmentTransport}
             join={join}

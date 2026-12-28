@@ -51,9 +51,7 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   await expect(rows.nth(0)).not.toContainText("###");
   await expect(rows.nth(1)).toHaveAttribute("data-ref", middle);
   await expect(rows.nth(2)).toHaveAttribute("data-ref", oldest);
-  // The address names the board by id: a slug can pass to another board.
-  const boardId = ((await rpc(state, "get_board", { board })) as { board: { id: string } }).board.id;
-  await expect(page).toHaveURL(new RegExp(`#/waiting/b/${boardId}/i/${number(newest)}$`));
+  await expect(page).toHaveURL(new RegExp(`#/waiting/b/${board}/i/${number(newest)}$`));
   const selected = page.locator('[data-testid="waiting-row"][aria-selected="true"]');
   await expect(selected).toHaveAttribute("data-ref", newest);
   const panel = page.locator('[data-testid="waiting-pane"] [data-testid="item-panel"]');

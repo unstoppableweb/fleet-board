@@ -190,7 +190,7 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
                     const name = () => redactText(board()?.name ?? "");
                     return (
                       <li>
-                        <a class="board-item" href={boardHash(slug(), "task")} data-slug={slug()}>
+                        <a class="board-item" href={boardHash(id, "task")} data-slug={slug()}>
                           <span class="entity-label">
                             <EntityIcon icon={board()?.icon} color={board()?.color} fallback={id} />
                             <span class="board-item-name" title={name()}>{name()}</span>

@@ -184,8 +184,8 @@ export interface UnifiedViewProps {
   /** Who the session is signed in as (`session.ts`). */
   identity: Identity;
   /** The item whose panel is open over the view, if any. */
-  item: () => { slug: string; number: number } | null;
-  replaceItem: (hash: string) => void;
+  item: () => { slug: string; number: number; boardId?: string } | null;
+  replaceItem: (hash: string, boardId: string) => void;
   inbox: InboxUi | null;
   presence: PresenceUi | null;
   waiting?: WaitingUi | null;
@@ -380,7 +380,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const live = listed();
     const resolved = alias();
     return (
-      live.find((entry) => entry.ctx.slug() === slug) ??
+      byId.get(slug) ?? live.find((entry) => entry.ctx.slug() === slug) ??
       held ??
       live.find((entry) => entry.slug === slug) ??
       entries().find((entry) => entry.ctx.slug() === slug || entry.slug === slug) ??
@@ -1058,7 +1058,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       key,
       go: () => {
         openedItem = id === undefined ? null : { key, id };
-        setHash(unifiedRowHref(entry.ctx.slug(), number, query(), base));
+        setHash(unifiedRowHref(entry.id, number, query(), base));
       },
     };
   };
@@ -1187,7 +1187,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   const [alias, setAlias] = createSignal<{ slug: string; id: string }>();
   const [aliasPending, setAliasPending] = createSignal(false);
   watchBoardAlias(
-    listed, createMemo(() => props.item()?.slug),
+    listed, createMemo(() => props.item()?.boardId ?? props.item()?.slug),
     (slug) => bySlugOrAlias(slug) ? undefined : props.client.rpc("get_board", { board: slug }),
     (slug, id) => {
       if (byId.get(id)) setAlias({ slug, id });
@@ -1204,7 +1204,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       held.entry.view.board();
       if (!held.entry.store.boardDeleted) bound = held.entry;
     }
-    const entry = bySlugOrAlias(item.slug, bound);
+    const entry = bySlugOrAlias(item.boardId ?? item.slug, bound);
     if (entry === undefined) return null;
     entry.view.board();
     return !favorites && !selfJoinAllowed && entry.store.boardDeleted ? null : { entry, ...item };
@@ -1328,11 +1328,12 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const current = open();
     if (current === null) return;
     const shown = parseUnifiedRoute(location.hash, scope)?.item;
-    if (shown?.number !== current.number || shown.slug !== current.slug) return;
+    if (shown?.number !== current.number || shown.slug !== current.slug || !visible(current.entry)) return;
+    if (shown.slug === current.entry.id && !current.entry.store.board()) return;
     // The search the address carries wins (Back or Forward to it); typing never re-runs this.
     const q = untrack(() => (location.hash.includes("?") ? hashQuery(location.hash) : query()));
     const hash = panelHash(current.entry.ctx.slug(), current.number, shown, q);
-    if (location.hash !== hash) props.replaceItem(hash);
+    if (location.hash !== hash) props.replaceItem(hash, current.entry.id);
   });
   const [agentsWanted, setAgentsWanted] = createSignal(false);
   createEffect(() => {
@@ -1532,7 +1533,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               if (st === undefined) return undefined;
               return { name: st.name, color: st.color && HEX.test(st.color) ? st.color : undefined, note: statusNote(entry.store, card) };
             }}
-            href={(card) => unifiedRowHref(byId.get(card.board_id)?.ctx.slug() ?? card.board_id, card.number, query(), base)}
+            href={(card) => unifiedRowHref(card.board_id, card.number, query(), base)}
             open={(card) => {
               const entry = byId.get(card.board_id);
               if (entry !== undefined) openItem(entry, card.number, card.id);
@@ -1624,13 +1625,13 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               agents={agents}
               presence={props.presence}
               notify={notify}
-              relocate={(to, number, toSlug) => {
+              relocate={(to, number) => {
                 // Its board's panel here when the view has that board, else the board view (a board it does not list).
                 const known = boardSlug(to);
                 if (favorites) {
                   const shown = parseUnifiedRoute(location.hash, scope)?.item;
-                  relocate(panelHash(known ?? toSlug ?? to, number, shown, hashQuery(location.hash)));
-                } else relocate(known !== undefined ? unifiedItemHash(known, number, base) : itemHash(toSlug ?? to, kind, number));
+                  relocate(panelHash(to, number, shown, hashQuery(location.hash)));
+                } else relocate(known !== undefined ? unifiedItemHash(to, number, base) : itemHash(to, kind, number));
               }}
               close={panel?.close ?? closeItem}
               layout={opener.layout()}

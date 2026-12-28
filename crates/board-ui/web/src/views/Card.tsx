@@ -67,7 +67,7 @@ function DuplicateChip(props: { card: ItemCard; ctx: BoardCtx }): JSX.Element {
       {(of) => {
         const other = (): string | undefined => (of().board_id === props.card.board_id ? undefined : (props.ctx.boardSlug(of().board_id) ?? of().board_id));
         return (
-          <a class="duplicate-chip" data-testid="duplicate-chip" data-of={of().id} href={itemHash(other() === undefined ? props.ctx.slug() : of().board_id, "task", of().number)} title="Closed as a duplicate: open the canonical task">
+          <a class="duplicate-chip" data-testid="duplicate-chip" data-of={of().id} href={itemHash(of().board_id, "task", of().number)} title="Closed as a duplicate: open the canonical task">
             Duplicate of {other() ?? ""}#{of().number}
           </a>
         );

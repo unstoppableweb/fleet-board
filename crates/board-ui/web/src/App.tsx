@@ -53,7 +53,7 @@ function route(hash: string, boardId?: string): {
   board?: Pick<BoardRoute, "slug" | "kind"> & { id?: string };
   item: number | null;
   settings: string | null;
-  unifiedItem: { slug: string; number: number } | null;
+  unifiedItem: { slug: string; number: number; boardId?: string } | null;
 } {
   const listed = parseListedRoute(hash);
   if (listed !== null) return { view: listed.view, item: null, settings: null, unifiedItem: listed.item ?? null };
@@ -185,7 +185,9 @@ export function App(): JSX.Element {
   const item = createMemo(() => current().item);
   // The board settings page shares the task view's key: opening it keeps the view mounted.
   const settings = createMemo(() => current().settings);
-  const unifiedItem = createMemo(() => current().unifiedItem, null, { equals: sameItem });
+  const unifiedItem = createMemo(() => current().unifiedItem, null, {
+    equals: (a, b) => sameItem(a, b) && a?.boardId === b?.boardId,
+  });
   const { notify, dispose: disposeToast, view: toast } = createToast("alert", true, "forbidden");
   onCleanup(disposeToast);
   /** Where the viewer asked to go while drafts were unsaved: the unsaved-changes question is open. */
@@ -448,7 +450,8 @@ export function App(): JSX.Element {
   const [renamed, setRenamed] = createSignal<string>();
   const resolveRoute = (hash: string): Route => {
     const next = route(hash);
-    if (next.view === renamed()) next.view = current().view;
+    const board = current().board;
+    if (next.view === renamed() || (next.board && next.board.kind === board?.kind && next.board.slug === board.id)) next.view = current().view;
     return next;
   };
   const isCurrent = (hash: string) => sameRoute(resolveRoute(hash), current());
@@ -698,7 +701,15 @@ export function App(): JSX.Element {
           const canList = (view: string | null): view is Exclude<ListedView, "waiting"> =>
             view === "unified" || !!c.agent && (view === "mine" ||
               (view === "favorites" || view === "favorites/projects") && !!inbox && hasFavoritesView(c.manifest));
-          const shared = { client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized };
+          const shared = {
+            client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized,
+            replaceItem(hash: string, boardId: string) {
+              replaceAddress(history.state, location.search + hash);
+              const next = route(hash);
+              if (next.unifiedItem) next.unifiedItem.boardId = boardId;
+              setCurrent(next);
+            },
+          };
           const picker = () => BoardPicker(shared);
           return (
             <Show when={inbox?.ready() ?? true} fallback={<Connecting retry={inbox?.retryBoardCheck()} />}>
@@ -718,15 +729,11 @@ export function App(): JSX.Element {
                   const View = view === "mine" || view === "unified" ? UnifiedView : FavoritesView;
                   return View({
                     ...shared, scope: view,
-                    replaceItem(hash) {
-                      replaceAddress(history.state, location.search + hash);
-                      setCurrent(route(hash));
-                    },
                   });
                 }}
               </Show>
               <Show when={inbox}>{(i) => <Show when={i().open()}>
-                <InboxPanel inbox={i()} presence={presence} activeBoard={current().board && (renamed()?.split(" ")[1] ?? current().board?.slug)} />
+                <InboxPanel inbox={i()} presence={presence} activeBoard={current().board?.id} />
               </Show>}</Show>
             </Shell>
             </Show>

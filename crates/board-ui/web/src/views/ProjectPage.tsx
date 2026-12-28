@@ -83,7 +83,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   if (source !== "favorites/projects" && route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
     createEffect(() => {
       const path = source === "favorites" && unified
-        ? withAttachment(favoritePath(unified.slug), unified.attachment ?? null)
+        ? withAttachment(favoritePath(props.slug()), unified.attachment ?? null)
         : panelItemHash(props, "project", props.number, route?.tab, route?.attachment ?? unified?.attachment);
       relocate(withQuery(path, hashQuery(location.hash)));
     });
@@ -104,7 +104,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     }
     const source = favorite();
     const path = source
-      ? withAttachment(favoritePath(source.slug) + (next ? `/${next}` : ""), source.attachment ?? null)
+      ? withAttachment(favoritePath(props.slug()) + (next ? `/${next}` : ""), source.attachment ?? null)
       : panelItemHash(props, "project", props.number, next, parseRoute(location.hash)?.attachment);
     const hash = withQuery(path, hashQuery(location.hash));
     if (!replace) setHash(hash);
@@ -634,7 +634,7 @@ function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; actors: 
       <span>{activityVerb(p.event.kind)}</span>
       <Show when={item()?.gone ? undefined : item()} fallback={<span class="muted">{item()?.gone ? "a deleted task" : "a task"}</span>}>
         {(task) => {
-          const link = createMemo(() => itemLink(task(), p.boardId, p.slug(), boardLabel, p.addressBoard));
+          const link = createMemo(() => itemLink(task(), p.boardId, boardLabel));
           const name = createMemo(() => redactText(link().label));
           return <a href={link().href} aria-label={name()} title={name()}>#{task().number}</a>;
         }}

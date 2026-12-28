@@ -142,7 +142,7 @@ export default function LeftNav(props: {
                       </button>
                       <ul id={`nav-${id}`} aria-label={label()} hidden={!active(id)}>
                         <For each={active(id) ? destinations : []}>{(target) => (
-                          <li><a class="nav-row" data-nav-board={id} href={target === "settings" ? settingsHash(slug()) : boardHash(slug(), target)}
+                          <li><a class="nav-row" data-nav-board={id} href={target === "settings" ? settingsHash(id) : boardHash(id, target)}
                             data-testid={target === "settings" && current() === id ? "board-settings-open" : undefined}
                             aria-current={id === current() && kind() === target ? "page" : undefined}>
                             {target === "task" ? <><TasksIcon />Tasks</> : target === "project" ? <><ProjectsIcon />Projects</> : <><GearIcon />Settings</>}
