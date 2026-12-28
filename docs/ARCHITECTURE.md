@@ -387,8 +387,10 @@ messages and enforces ownership.
   upload reserves the item's watch before the body transfer, from the item
   that its own admission resolves (the request resolves its reference one
   time), and checks the returned item id. A card also watches its parent,
-  project and duplicate target. A related id that does not parse gives the
-  wider check. An ambiguous scope keeps the wider check. Each
+  project and duplicate target, except `Target::Relation` writes
+  (`relate_items`, `unrelate_items`, `mark_duplicate` and
+  `set_task_milestone`), which keep the wider check. A related id that does
+  not parse gives the wider check. An ambiguous scope keeps the wider check. Each
   request holds up to 64 distinct keys plus two fallback watches for
   all grants and all items. Keys beyond that bound use the fallback. An
   item move or delete on a board that the agent does not read adds no key.
@@ -1902,7 +1904,9 @@ unauthenticated local-administrator Unix socket.
   `too_many_attachments` (with `limit`), `duplicate_chain` (with the
   canonical to use instead), `duplicate_status`, `too_many_relations` (with
   `limit`), `mark_duplicate_required` (with the role status),
-  `wait_context_other_item`.
+  `wait_context_other_item`, `milestone_in_use` (with `count`),
+  `milestone_limit` (with `limit`), `milestone_order_changed`,
+  `task_project_changed`.
   The reasons are `board_core::ConflictReason` (a leaf enum: an unknown
   reason reads as `unknown`).
 - A member who is not an admin receives `forbidden` with
@@ -1951,6 +1955,7 @@ unauthenticated local-administrator Unix socket.
 | Boards | `create_board`, `list_boards` (optional `member` filter, feature `board.list_member_filter`), `get_board` (former `aliases`), `update_board` (incl. `instructions`, `move_policy` and `estimate_scale`), `release_board_alias` (feature `board.alias_release`), `delete_board`, `join_board`, `leave_board`, `add_member`, `remove_member`, `list_members`, `set_member_role`, `watch_board`, `unwatch_board`, `list_board_watches` |
 | Statuses | `list_statuses`, `create_status`, `update_status`, `reorder_statuses`, `delete_status` (each with `kind: task \| project`) |
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
+| Milestones | `list_project_milestones`, `create_project_milestone`, `rename_project_milestone`, `reorder_project_milestones`, `delete_project_milestone`, `set_task_milestone` (feature `project.milestones`) |
 | Items | `create_item`, `get_item`, `resolve_items` (a batch of item references to their current display data, feature `item.resolve_refs`; see below), `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | Favorites | `favorite`, `unfavorite`, `list_favorites` (feature `favorites.v1`; the authenticated agent's task and project IDs) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
@@ -2105,7 +2110,8 @@ PostgreSQL both serve all six methods.
 - `set_task_milestone {task: ItemRef, project: ItemRef, milestone?: MilestoneId, if_version?, if_status?, if_owner?}`
   uses hosted `Target::Relation(task, project)`, refuses with
   `conflict/task_project_changed` when the task is not in `project`, and
-  returns `ItemWritten`.
+  returns `ItemWritten`. An absent `milestone` value clears the milestone,
+  like `set_owner`.
 - **Milestone names at delete and at move.** Deleting a milestone retains its
   name in stored events, like labels. Deleting a project or board redacts every
   milestone name associated with that project, whether or not its milestone row
@@ -2874,6 +2880,10 @@ loaded on the first hover or focus of a badge, so a task opens without it.
 | `owner_activity` | `item_id`, `owner`, `at` | liveness: the owner's `owner_active_at` moved without a version bump (a heartbeat or the owner's comment); notifies no one and is not part of item history or activity feeds |
 | `label_created`, `label_updated` | `label` | payload |
 | `label_deleted` | `label_id` | payload; preceded by one `item_updated { fields: [labels] }` per item that carried it |
+| `project_milestone_created` | `project_id`, `milestone` (`{id, project_id, name, position}`) | payload; item-scoped to the project |
+| `project_milestone_renamed` | `project_id`, `milestone` (`{id, project_id, name, position}` with the new name) | payload; item-scoped to the project |
+| `project_milestones_reordered` | `project_id`, `order` (`MilestoneId[]` in the final order) | payload; item-scoped to the project |
+| `project_milestone_deleted` | `project_id`, `milestone_id` | payload; item-scoped to the project; with `detach: true`, preceded by one `item_updated { fields: [milestone], changes: [{field: "milestone_id", from, to: null}] }` per task in ID order |
 
 **Attachment events** are item-scoped and follow the counter rules below: an
 effective add or removal sets the card's `attachment_count` without bumping

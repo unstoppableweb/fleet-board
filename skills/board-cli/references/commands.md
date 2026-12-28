@@ -196,6 +196,7 @@ board task update <t> [--title T] [--description D|-] [--priority P] [--estimate
 board task delete <t> [--cascade] --yes [--if-owner A|--if-unowned]
 board task move <t> <status> [--message M|-] [--top|--bottom|--before T|--after T] [--if-version V] [--if-status S] [--if-owner A|--if-unowned]
 board task move-board <t> --to <board> [--status S] [--project P] [--message M|-] [--if-version V] [--if-owner A|--if-unowned] [--idempotency-key K]
+board task milestone <t> <id|none> --project <p> [--if-version V]
 board task claim <t> [--owner A] [--to S] [--message M|-] [--steal] [--reopen] [--if-version V] [--if-status S] [--if-owner A|--if-unowned]
 board task next [--mine|--owner A] [--from S]... [--to S] [--project P] [--label L]... [--min-priority P] [--message M|-] [--reopen]
 board task release <t> [--to S] [--message M|-] [--if-version V] [--if-status S] [--steal] [--if-owner A|--if-unowned]
@@ -318,6 +319,21 @@ board label delete <l> --yes
 ```
 
 Labels belong to the default board. Name matching is case-insensitive; names cannot contain commas. A group is another label's name or ID, one level deep. Applying a second label from the same group replaces the first. `--applies-to` defaults to any. `--no-group` makes a label independent; clear flags remove optional metadata. Delete removes the label from every item and ungroups its children.
+
+## Milestones
+
+```bash
+board milestone list <project>
+board milestone create <project> --name <name>
+board milestone rename <project> <milestone> --name <name>
+board milestone reorder <project> --order <ids> [--if-order <ids>]
+board milestone delete <project> <milestone> --yes [--detach]
+board task milestone <task> <id|none> --project <project> [--if-version N]
+```
+
+Milestones belong to one project (at most 64 per project, names 1 to 80 characters after trimming, unique within the project ignoring ASCII case). Every milestone command requires manifest feature `project.milestones`; a daemon without the feature answers `unsupported` (exit 1). Locally, every registered agent can list milestones, and writes require board membership (`conflict/not_a_member`, exit 8). On a hosted daemon, reads and writes require board access (`not_found`, exit 5).
+
+`milestone list` prints each milestone in display order with its live task counts (`completed/scope done, started started, pct%`) followed by the unassigned bucket. `milestone reorder` takes a comma-separated list of all milestone IDs (`mil_...`, or an empty string `""` for a project with no milestones); pass `--if-order` to require the current order (`conflict/milestone_order_changed`, exit 4). `milestone delete --yes` refuses when tasks still reference the milestone (`conflict/milestone_in_use`, exit 4, with `details.count`); add `--detach` to clear those tasks first in the same transaction. `task milestone` sets a task's milestone or clears it with `none` while requiring the task to belong to `--project` (`conflict/task_project_changed`, exit 4). Every write accepts `--idempotency-key`. When a write answers `unavailable` with `details.read_first: true` or `snapshot_required`, the CLI prints the daemon's error and returns without retrying; read the current state before a new write.
 
 ## Comments, views and events
 

@@ -8890,6 +8890,8 @@ enum ProxyMode {
     /// older than the feature does.
     NoCommentIfVersion,
     NoBoardAppearance,
+    NoProjectMilestones(Arc<AtomicUsize>),
+    MilestoneWriteError(&'static str, Value, Arc<AtomicUsize>),
     /// Removes the `list.newest_first` feature from the hello.
     NoNewestFirst,
     /// Removes `activity.filters` from the request connection's hello.
@@ -9017,6 +9019,8 @@ impl TestProxy {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
             ProxyMode::NoBoardAppearance => "run/no-board-appearance.sock",
+            ProxyMode::NoProjectMilestones(_) => "run/no-project-milestones.sock",
+            ProxyMode::MilestoneWriteError(..) => "run/milestone-write-error.sock",
             ProxyMode::NoNewestFirst => "run/no-newest-first.sock",
             ProxyMode::NoActivityFilters(_) => "run/no-activity-filters.sock",
             ProxyMode::HostedActivity(_) => "run/hosted-activity.sock",
@@ -9341,6 +9345,36 @@ fn proxy(
                 }
             }
         }
+        if let ProxyMode::NoProjectMilestones(posts) = mode
+            && head.starts_with(b"POST ")
+        {
+            posts.fetch_add(1, Ordering::SeqCst);
+        }
+        if let ProxyMode::MilestoneWriteError(status_line, error_body, calls) = mode
+            && head.starts_with(b"POST ")
+        {
+            let length = request_line
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap_or_default();
+            body.resize(length, 0);
+            client.read_exact(&mut body)?;
+            calls.fetch_add(1, Ordering::SeqCst);
+            return reply_with(
+                &mut client,
+                format!(
+                    "HTTP/1.1 {status_line}\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n"
+                )
+                .as_bytes(),
+                &serde_json::to_vec(error_body)?,
+            );
+        }
         if matches!(mode, ProxyMode::UnknownCreate) && head.starts_with(b"POST ") {
             let length = request_line
                 .lines()
@@ -9478,11 +9512,13 @@ fn proxy(
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
         ProxyMode::NoBoardAppearance => Some(board_protocol::feature::BOARD_APPEARANCE),
+        ProxyMode::NoProjectMilestones(_) => Some(board_protocol::feature::PROJECT_MILESTONES),
         ProxyMode::NoNewestFirst => Some("list.newest_first"),
         ProxyMode::NoActivityFilters(hellos) => (hellos.fetch_add(1, Ordering::SeqCst) > 0)
             .then_some(board_protocol::feature::ACTIVITY_FILTERS),
         ProxyMode::HostedActivity(_) => Some(board_protocol::feature::ACTIVITY_FILTERS),
-        ProxyMode::FutureField
+        ProxyMode::MilestoneWriteError(..)
+        | ProxyMode::FutureField
         | ProxyMode::BrokenParseFilter(_)
         | ProxyMode::ResetFirstEvents
         | ProxyMode::WaitReplayReset(..)
@@ -12172,5 +12208,498 @@ fn inbox_hook_session_guard_is_silent_for_unselected_and_human() -> Result<()> {
         String::from_utf8_lossy(&delivered.stdout).contains("human notice"),
         "expected human message to stay unacknowledged after session refusal"
     );
+    Ok(())
+}
+
+#[test]
+fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    board.json(&["board", "create", "mil", "--name", "Milestones"])?;
+    let outsider_out = board.cli().with_identity(
+        &["--json", "agent", "register", "outsider", "--no-save"],
+        None,
+        None,
+        0,
+    )?;
+    let outsider_token = serde_json::from_slice::<Value>(&outsider_out.stdout)?["token"]
+        .as_str()
+        .context("outsider token")?
+        .to_owned();
+
+    let project = board.json(&["-b", "mil", "project", "create", "Release"])?["item"]["id"]
+        .as_str()
+        .context("project id")?
+        .to_owned();
+    let other_project = board.json(&["-b", "mil", "project", "create", "Other"])?["item"]["id"]
+        .as_str()
+        .context("other project id")?
+        .to_owned();
+    let task_val = board.json(&["-b", "mil", "task", "create", "Ship", "--project", &project])?;
+    let task = task_val["item"]["id"]
+        .as_str()
+        .context("task id")?
+        .to_owned();
+    let task_ver = task_val["item"]["version"].as_u64().context("version")?;
+
+    let empty_list = board.json(&["milestone", "list", &project])?;
+    assert_eq!(empty_list["milestones"], json!([]));
+    assert_eq!(empty_list["unassigned"]["scope"], 1);
+    assert_eq!(empty_list["unassigned"]["completed"], 0);
+    let empty_reorder = board.json(&["milestone", "reorder", &project, "--order", ""])?;
+    assert_eq!(empty_reorder["milestones"], json!([]));
+
+    let key = "mil-cli-create-1";
+    let created = board.json(&[
+        "--idempotency-key",
+        key,
+        "milestone",
+        "create",
+        &project,
+        "--name",
+        "Alpha",
+    ])?;
+    assert_eq!(created["replayed"], false);
+    let m1 = created["milestone"]["id"]
+        .as_str()
+        .context("m1 id")?
+        .to_owned();
+    assert_eq!(created["milestone"]["name"], "Alpha");
+    let replayed = board.json(&[
+        "--idempotency-key",
+        key,
+        "milestone",
+        "create",
+        &project,
+        "--name",
+        "Alpha",
+    ])?;
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["milestone"]["id"], m1);
+
+    let m2_out = board.output(&["milestone", "create", &project, "--name", "Beta"], 0)?;
+    let m2_human = String::from_utf8(m2_out.stdout)?;
+    assert!(m2_human.contains("Beta"), "{m2_human}");
+    let m2 = m2_human
+        .split_whitespace()
+        .next()
+        .context("m2 id")?
+        .to_owned();
+
+    let renamed = board.json(&["milestone", "rename", &project, &m1, "--name", "Alpha v2"])?;
+    assert_eq!(renamed["milestone"]["name"], "Alpha v2");
+
+    let order_pair = format!("{m2},{m1}");
+    let stale_if = format!("{m2},{m1}");
+    let stale_reorder = board.output(
+        &[
+            "--json",
+            "milestone",
+            "reorder",
+            &project,
+            "--order",
+            &order_pair,
+            "--if-order",
+            &stale_if,
+        ],
+        4,
+    )?;
+    let stale_err: Value = serde_json::from_slice(&stale_reorder.stderr)?;
+    assert_eq!(stale_err["error"]["code"], "conflict");
+    assert_eq!(
+        stale_err["error"]["details"]["reason"],
+        "milestone_order_changed"
+    );
+
+    let current_if = format!("{m1},{m2}");
+    let reordered = board.json(&[
+        "milestone",
+        "reorder",
+        &project,
+        "--order",
+        &order_pair,
+        "--if-order",
+        &current_if,
+    ])?;
+    assert_eq!(reordered["milestones"][0]["id"], m2);
+    assert_eq!(reordered["milestones"][1]["id"], m1);
+
+    let stale_ver = board.output(
+        &[
+            "--json",
+            "task",
+            "milestone",
+            &task,
+            &m1,
+            "--project",
+            &project,
+            "--if-version",
+            &(task_ver + 5).to_string(),
+        ],
+        4,
+    )?;
+    let stale_ver_err: Value = serde_json::from_slice(&stale_ver.stderr)?;
+    assert_eq!(
+        stale_ver_err["error"]["details"]["reason"],
+        "version_mismatch"
+    );
+
+    let wrong_proj = board.output(
+        &[
+            "--json",
+            "task",
+            "milestone",
+            &task,
+            &m1,
+            "--project",
+            &other_project,
+        ],
+        4,
+    )?;
+    let wrong_proj_err: Value = serde_json::from_slice(&wrong_proj.stderr)?;
+    assert_eq!(
+        wrong_proj_err["error"]["details"]["reason"],
+        "task_project_changed"
+    );
+
+    let assigned = board.json(&[
+        "task",
+        "milestone",
+        &task,
+        &m1,
+        "--project",
+        &project,
+        "--if-version",
+        &task_ver.to_string(),
+    ])?;
+    assert_eq!(assigned["item"]["milestone"]["id"], m1);
+    assert_eq!(assigned["item"]["milestone"]["name"], "Alpha v2");
+
+    let listed = board.json(&["milestone", "list", &project])?;
+    assert_eq!(listed["milestones"][0]["milestone"]["id"], m2);
+    assert_eq!(listed["milestones"][0]["counts"]["scope"], 0);
+    assert_eq!(listed["milestones"][1]["milestone"]["id"], m1);
+    assert_eq!(listed["milestones"][1]["counts"]["scope"], 1);
+    assert_eq!(listed["unassigned"]["scope"], 0);
+
+    let listed_human =
+        String::from_utf8(board.output(&["milestone", "list", &project], 0)?.stdout)?;
+    assert!(
+        listed_human.contains("Alpha v2 (0/1 done, 0 started, 0%)"),
+        "{listed_human}"
+    );
+    assert!(
+        listed_human.contains("No milestone (0/0 done, 0 started, 0%)"),
+        "{listed_human}"
+    );
+
+    let in_use = board.output(
+        &["--json", "milestone", "delete", &project, &m1, "--yes"],
+        4,
+    )?;
+    let in_use_err: Value = serde_json::from_slice(&in_use.stderr)?;
+    assert_eq!(in_use_err["error"]["details"]["reason"], "milestone_in_use");
+    assert_eq!(in_use_err["error"]["details"]["count"], 1);
+
+    let detached = board.json(&["milestone", "delete", &project, &m1, "--yes", "--detach"])?;
+    assert_eq!(detached["milestone_id"], m1);
+    let after_detach = board.json(&["task", "show", &task])?;
+    assert!(after_detach["item"].get("milestone").is_none());
+
+    let set_m2 = board.output(&["task", "milestone", &task, &m2, "--project", &project], 0)?;
+    assert!(
+        String::from_utf8(set_m2.stdout)?.contains("Beta"),
+        "expected milestone name in human output"
+    );
+    let cleared = board.json(&["task", "milestone", &task, "none", "--project", &project])?;
+    assert!(cleared["item"].get("milestone").is_none());
+    let cleared_human = String::from_utf8(
+        board
+            .output(
+                &["task", "milestone", &task, "none", "--project", &project],
+                0,
+            )?
+            .stdout,
+    )?;
+    assert!(cleared_human.contains("No milestone"), "{cleared_human}");
+
+    let del_human = String::from_utf8(
+        board
+            .output(&["milestone", "delete", &project, &m2, "--yes"], 0)?
+            .stdout,
+    )?;
+    assert!(del_human.contains(&format!("deleted {m2}")), "{del_human}");
+
+    let nonmember = board.cli().with_identity(
+        &[
+            "--json",
+            "milestone",
+            "create",
+            &project,
+            "--name",
+            "Blocked",
+        ],
+        None,
+        Some(outsider_token.as_str()),
+        8,
+    )?;
+    let nonmember_err: Value = serde_json::from_slice(&nonmember.stderr)?;
+    assert_eq!(nonmember_err["error"]["details"]["reason"], "not_a_member");
+
+    let missing_id = board_core::MilestoneId::new().to_string();
+    let missing = board.output(
+        &[
+            "--json",
+            "milestone",
+            "rename",
+            &project,
+            &missing_id,
+            "--name",
+            "Ghost",
+        ],
+        5,
+    )?;
+    let missing_err: Value = serde_json::from_slice(&missing.stderr)?;
+    assert_eq!(missing_err["error"]["code"], "not_found");
+
+    let over_limit = (0..=board_core::limits::MAX_PROJECT_MILESTONES)
+        .map(|_| board_core::MilestoneId::new().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let empty_seg = format!("{m1},,{m2}");
+    for usage_args in [
+        vec!["milestone", "delete", &project, &m1],
+        vec!["task", "milestone", &task, "none"],
+        vec![
+            "task",
+            "milestone",
+            &task,
+            "not_an_id",
+            "--project",
+            &project,
+        ],
+        vec!["milestone", "reorder", &project, "--order", &empty_seg],
+        vec!["milestone", "reorder", &project, "--order", &over_limit],
+        vec!["milestone", "list", &task],
+    ] {
+        board.output(&usage_args, 64)?;
+    }
+
+    let long_name = format!("secret-name-{}", "x".repeat(80));
+    let ctrl_name = "secret-line-1\nsecret-line-2";
+    let bad_id = "secret-bad-milestone-id";
+    let bad_order = "secret-bad-order-id";
+    let bad_if_order = "secret-bad-if-order-id";
+    let bad_target = "secret-bad-target-id";
+    let redacted_cases: Vec<(Vec<&str>, &str, &str)> = vec![
+        (
+            vec!["milestone", "create", &project, "--name", &long_name],
+            &long_name,
+            "milestone name",
+        ),
+        (
+            vec!["milestone", "create", &project, "--name", ctrl_name],
+            "secret-line-2",
+            "milestone name",
+        ),
+        (
+            vec![
+                "milestone",
+                "rename",
+                &project,
+                &missing_id,
+                "--name",
+                &long_name,
+            ],
+            &long_name,
+            "milestone name",
+        ),
+        (
+            vec!["milestone", "rename", &project, bad_id, "--name", "Ok"],
+            bad_id,
+            "milestone_id",
+        ),
+        (
+            vec!["milestone", "delete", &project, bad_id, "--yes"],
+            bad_id,
+            "milestone_id",
+        ),
+        (
+            vec!["milestone", "reorder", &project, "--order", bad_order],
+            bad_order,
+            "milestone_id",
+        ),
+        (
+            vec![
+                "milestone",
+                "reorder",
+                &project,
+                "--order",
+                "",
+                "--if-order",
+                bad_if_order,
+            ],
+            bad_if_order,
+            "milestone_id",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                bad_target,
+                "--project",
+                &project,
+            ],
+            bad_target,
+            "milestone_id",
+        ),
+    ];
+    for (args, secret, field) in &redacted_cases {
+        for json_flag in [false, true] {
+            let mut full = Vec::new();
+            if json_flag {
+                full.push("--json");
+            }
+            full.extend_from_slice(args);
+            let out = board.output(&full, 64)?;
+            let stderr = String::from_utf8(out.stderr)?;
+            assert!(
+                !stderr.contains(secret),
+                "refused value leaked to stderr (json={json_flag}): {stderr}"
+            );
+            let err: Value = serde_json::from_str(&stderr)?;
+            assert_eq!(err["error"]["code"], "invalid_request");
+            assert!(
+                err["error"]["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains(field)),
+                "expected field {field} in error: {stderr}"
+            );
+        }
+    }
+
+    let posts = Arc::new(AtomicUsize::new(0));
+    {
+        let _proxy = TestProxy::start(
+            board.home.path(),
+            ProxyMode::NoProjectMilestones(Arc::clone(&posts)),
+        )?;
+        for args in [
+            vec!["--json", "milestone", "list", &project],
+            vec!["--json", "milestone", "create", &project, "--name", "Old"],
+            vec![
+                "--json",
+                "milestone",
+                "rename",
+                &project,
+                &missing_id,
+                "--name",
+                "Old",
+            ],
+            vec!["--json", "milestone", "reorder", &project, "--order", ""],
+            vec![
+                "--json",
+                "milestone",
+                "delete",
+                &project,
+                &missing_id,
+                "--yes",
+            ],
+            vec![
+                "--json",
+                "task",
+                "milestone",
+                &task,
+                "none",
+                "--project",
+                &project,
+            ],
+        ] {
+            let out = board.output(&args, 1)?;
+            let err: Value = serde_json::from_slice(&out.stderr)?;
+            assert_eq!(err["error"]["code"], "unsupported");
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+    }
+
+    let read_first_msg = "Read the current state before sending a new write.";
+    let read_first_body = json!({
+        "ok": false,
+        "error": {
+            "code": "unavailable",
+            "message": read_first_msg,
+            "details": {"read_first": true},
+            "retryable": false
+        }
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    {
+        let _proxy = TestProxy::start(
+            board.home.path(),
+            ProxyMode::MilestoneWriteError(
+                "503 Service Unavailable",
+                read_first_body,
+                Arc::clone(&calls),
+            ),
+        )?;
+        let out_json = board.output(
+            &[
+                "--json",
+                "--idempotency-key",
+                "mil-rf-1",
+                "milestone",
+                "create",
+                &project,
+                "--name",
+                "RF",
+            ],
+            1,
+        )?;
+        let err_json: Value = serde_json::from_slice(&out_json.stderr)?;
+        assert_eq!(err_json["error"]["code"], "unavailable");
+        assert_eq!(err_json["error"]["message"], read_first_msg);
+        assert_eq!(err_json["error"]["details"]["read_first"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let out_human = board.output(&["milestone", "create", &project, "--name", "RF"], 1)?;
+        let err_human: Value = serde_json::from_slice(&out_human.stderr)?;
+        assert_eq!(err_human["error"]["message"], read_first_msg);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    let snap_msg = "Read the current state before sending a new write.";
+    let snap_body = json!({
+        "ok": false,
+        "error": {
+            "code": "snapshot_required",
+            "message": snap_msg,
+            "retryable": false
+        }
+    });
+    let snap_calls = Arc::new(AtomicUsize::new(0));
+    {
+        let _proxy = TestProxy::start(
+            board.home.path(),
+            ProxyMode::MilestoneWriteError("410 Gone", snap_body, Arc::clone(&snap_calls)),
+        )?;
+        let out = board.output(
+            &[
+                "--json",
+                "task",
+                "milestone",
+                &task,
+                "none",
+                "--project",
+                &project,
+            ],
+            1,
+        )?;
+        let err: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(err["error"]["code"], "snapshot_required");
+        assert_eq!(err["error"]["message"], snap_msg);
+        assert_eq!(snap_calls.load(Ordering::SeqCst), 1);
+    }
+
     Ok(())
 }
