@@ -80,7 +80,7 @@ export function wrapTab(event: KeyboardEvent, dialog: HTMLElement, selector = FO
   const last = candidates.findLast(visible);
   const active = document.activeElement;
   if (!first || !last) event.preventDefault();
-  else if (!dialog.contains(active) || (event.shiftKey ? active === first || active === dialog : active === last)) {
+  else if (event.shiftKey ? active === first || active === dialog : active === last) {
     event.preventDefault();
     (event.shiftKey ? last : first).focus();
   }
