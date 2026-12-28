@@ -211,15 +211,20 @@ async fn main() -> ExitCode {
             error.exit()
         }
         Err(error) => {
-            let wiki_args = args::wiki_invocation()
-                || Cli::command()
-                    .ignore_errors(true)
-                    .try_get_matches()
-                    .is_ok_and(|matches| matches.subcommand_name() == Some("wiki"));
-            let message = if wiki_args {
-                "invalid wiki arguments. See `board wiki --help`.".to_owned()
+            let message = if std::env::args_os().skip(1).any(|arg| arg == "milestone") {
+                "invalid arguments; values are not shown when `milestone` is one of them. See `board --help`."
+                    .to_owned()
             } else {
-                error.to_string()
+                let wiki_args = args::wiki_invocation()
+                    || Cli::command()
+                        .ignore_errors(true)
+                        .try_get_matches()
+                        .is_ok_and(|matches| matches.subcommand_name() == Some("wiki"));
+                if wiki_args {
+                    "invalid wiki arguments. See `board wiki --help`.".to_owned()
+                } else {
+                    error.to_string()
+                }
             };
             // Escape terminal controls in both modes (the same JSON value).
             eprintln!(
@@ -2839,15 +2844,14 @@ fn require_project_milestones(client: &Client) -> Result<()> {
 }
 
 fn parse_milestone_id(raw: &str) -> Result<MilestoneId, CoreError> {
-    raw.trim().parse::<MilestoneId>()
+    raw.parse::<MilestoneId>()
 }
 
 fn parse_milestone_target(raw: &str) -> Result<Option<MilestoneId>, CoreError> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("none") {
+    if raw.trim().eq_ignore_ascii_case("none") {
         Ok(None)
     } else {
-        trimmed.parse::<MilestoneId>().map(Some)
+        raw.parse::<MilestoneId>().map(Some)
     }
 }
 

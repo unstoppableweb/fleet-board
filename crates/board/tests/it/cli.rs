@@ -12413,6 +12413,10 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
     );
     let cleared = board.json(&["task", "milestone", &task, "none", "--project", &project])?;
     assert!(cleared["item"].get("milestone").is_none());
+    board.output(&["task", "milestone", &task, &m2, "--project", &project], 0)?;
+    let cleared_padded =
+        board.json(&["task", "milestone", &task, " none ", "--project", &project])?;
+    assert!(cleared_padded["item"].get("milestone").is_none());
     let cleared_human = String::from_utf8(
         board
             .output(
@@ -12563,7 +12567,12 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
             }
             full.extend_from_slice(args);
             let out = board.output(&full, 64)?;
+            let stdout = String::from_utf8(out.stdout)?;
             let stderr = String::from_utf8(out.stderr)?;
+            assert!(
+                !stdout.contains(secret),
+                "refused value leaked to stdout (json={json_flag}): {stdout}"
+            );
             assert!(
                 !stderr.contains(secret),
                 "refused value leaked to stderr (json={json_flag}): {stderr}"
@@ -12576,6 +12585,280 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
                     .is_some_and(|msg| msg.contains(field)),
                 "expected field {field} in error: {stderr}"
             );
+        }
+    }
+
+    let padded_id = format!(" {missing_id} ");
+    let fixed_milestone_parse_error = "invalid arguments; values are not shown when `milestone` is one of them. See `board --help`.";
+    let parser_refusal_cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec![
+                "milestone",
+                "reorder",
+                &project,
+                "--order",
+                "--private-order",
+            ],
+            "--private-order",
+        ),
+        (
+            vec!["milestone", "create", &project, "--name", "--private-name"],
+            "--private-name",
+        ),
+        (
+            vec![
+                "milestone",
+                "rename",
+                &project,
+                &missing_id,
+                "--name",
+                "--private-rename",
+            ],
+            "--private-rename",
+        ),
+        (
+            vec![
+                "milestone",
+                "delete",
+                &project,
+                "--private-delete-id",
+                "--yes",
+            ],
+            "--private-delete-id",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                "--private-target",
+                "--project",
+                &project,
+            ],
+            "--private-target",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                "none",
+                "--project",
+                "--private-project",
+            ],
+            "--private-project",
+        ),
+        (
+            vec![
+                "task",
+                "-b",
+                "mil",
+                "milestone",
+                &task,
+                "--private-scoped-flag",
+            ],
+            "--private-scoped-flag",
+        ),
+        (
+            vec!["task", "help", "milestone", "secret-task-help"],
+            "secret-task-help",
+        ),
+        (
+            vec!["help", "milestone", "secret-help-top"],
+            "secret-help-top",
+        ),
+        (
+            vec!["help", "task", "milestone", "secret-help-task"],
+            "secret-help-task",
+        ),
+        (
+            vec!["help", "help", "milestone", "secret-help-twice"],
+            "secret-help-twice",
+        ),
+        (
+            vec![
+                "task",
+                "help",
+                "help",
+                "milestone",
+                "secret-task-help-twice",
+            ],
+            "secret-task-help-twice",
+        ),
+        (
+            vec!["help", "task", "help", "milestone", "secret-help-task-help"],
+            "secret-help-task-help",
+        ),
+        (
+            vec!["help", "--json", "milestone", "secret-help-global-flag"],
+            "secret-help-global-flag",
+        ),
+        (
+            vec![
+                "help",
+                "-b",
+                "mil",
+                "task",
+                "--as",
+                "alice",
+                "milestone",
+                "secret-help-global-vals",
+            ],
+            "secret-help-global-vals",
+        ),
+        (
+            vec![
+                "task",
+                "--board=mil",
+                "help",
+                "--home=custom-home",
+                "milestone",
+                "secret-eq-flags",
+            ],
+            "secret-eq-flags",
+        ),
+        (
+            vec![
+                "task",
+                "-bmil",
+                "help",
+                "-b=mil",
+                "milestone",
+                "secret-short-clusters",
+            ],
+            "secret-short-clusters",
+        ),
+        (
+            vec![
+                "-bh",
+                "milestone",
+                "create",
+                &project,
+                "--name",
+                "--secret-short-bh",
+            ],
+            "--secret-short-bh",
+        ),
+        (
+            vec!["help", "--", "milestone", "secret-dd-help"],
+            "secret-dd-help",
+        ),
+        (
+            vec!["task", "help", "--", "milestone", "secret-dd-task-help"],
+            "secret-dd-task-help",
+        ),
+        (
+            vec!["help", "--", "task", "milestone", "secret-dd-help-task"],
+            "secret-dd-help-task",
+        ),
+        (
+            vec!["help", "task", "--", "milestone", "secret-dd-help-task-mid"],
+            "secret-dd-help-task-mid",
+        ),
+        (
+            vec!["--home", "--board", "milestone", "task", "show", "#42"],
+            "#42",
+        ),
+        (
+            vec!["-b", "milestone", "task", "show", "--unknown-flag"],
+            "--unknown-flag",
+        ),
+        (
+            vec!["view", "milestone", "--unknown-flag"],
+            "--unknown-flag",
+        ),
+    ];
+    for (args, secret) in &parser_refusal_cases {
+        for json_flag in [false, true] {
+            let mut full = Vec::new();
+            if json_flag {
+                full.push("--json");
+            }
+            full.extend_from_slice(args);
+            let out = board.output(&full, 64)?;
+            let stdout = String::from_utf8(out.stdout)?;
+            let stderr = String::from_utf8(out.stderr)?;
+            assert!(
+                stdout.is_empty() && !stdout.contains(secret),
+                "refused value leaked to stdout (json={json_flag}): {stdout}"
+            );
+            assert!(
+                !stderr.contains(secret),
+                "refused value leaked to stderr (json={json_flag}): {stderr}"
+            );
+            let err: Value = serde_json::from_str(&stderr)?;
+            assert_eq!(err["error"]["code"], "invalid_request");
+            assert_eq!(err["error"]["message"], fixed_milestone_parse_error);
+        }
+    }
+
+    let post_parse_refusal_cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["milestone", "list", "bad-secret-project-ref"],
+            "bad-secret-project-ref",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                "bad-secret-task-ref",
+                "none",
+                "--project",
+                &project,
+            ],
+            "bad-secret-task-ref",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                "none",
+                "--project",
+                "bad-secret-proj-ref",
+            ],
+            "bad-secret-proj-ref",
+        ),
+        (
+            vec!["milestone", "rename", &project, &padded_id, "--name", "Ok"],
+            &missing_id,
+        ),
+        (
+            vec!["milestone", "delete", &project, &padded_id, "--yes"],
+            &missing_id,
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                &padded_id,
+                "--project",
+                &project,
+            ],
+            &missing_id,
+        ),
+    ];
+    for (args, secret) in &post_parse_refusal_cases {
+        for json_flag in [false, true] {
+            let mut full = Vec::new();
+            if json_flag {
+                full.push("--json");
+            }
+            full.extend_from_slice(args);
+            let out = board.output(&full, 64)?;
+            let stdout = String::from_utf8(out.stdout)?;
+            let stderr = String::from_utf8(out.stderr)?;
+            assert!(
+                stdout.is_empty() && !stdout.contains(secret),
+                "refused value leaked to stdout (json={json_flag}): {stdout}"
+            );
+            assert!(
+                !stderr.contains(secret),
+                "refused value leaked to stderr (json={json_flag}): {stderr}"
+            );
+            let err: Value = serde_json::from_str(&stderr)?;
+            assert_eq!(err["error"]["code"], "invalid_request");
         }
     }
 

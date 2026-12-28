@@ -5780,7 +5780,7 @@ fn decoder_reads_milestone_payloads() {
         board_id: BoardId,
         kind: ItemKind,
         number: u64,
-        title: board_core::ItemTitle,
+        title: String,
         status_id: StatusId,
         rank: Rank,
         version: u64,
@@ -5908,7 +5908,7 @@ fn decoder_reads_milestone_payloads() {
         assert_eq!(frozen_card.board_id, card.board_id);
         assert_eq!(frozen_card.kind, ItemKind::Task);
         assert_eq!(frozen_card.number, card.number);
-        assert_eq!(frozen_card.title, card.title);
+        assert_eq!(frozen_card.title, card.title.as_str());
         assert_eq!(frozen_card.status_id, card.status_id);
         assert_eq!(frozen_card.rank, card.rank);
         assert_eq!(frozen_card.version, card.version);
