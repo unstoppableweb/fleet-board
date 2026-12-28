@@ -98,9 +98,11 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
 
   // ---- Reading the children --------------------------------------------
   let reading = 0;
+  const [readPending, setReadPending] = createSignal(false);
   const read = async (): Promise<void> => {
     if (p.blocked()) return;
     const ticket = (reading += 1);
+    setReadPending(true);
     try {
       const found: ItemCard[] = [];
       let after: string | undefined;
@@ -118,11 +120,14 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
     } catch {
       if (!alive || ticket !== reading) return;
       setState("failed");
+    } finally {
+      if (alive && ticket === reading) setReadPending(false);
     }
   };
   createEffect(on(p.blocked, (blocked) => {
     if (blocked) {
       reading += 1;
+      setReadPending(false);
       setRows([]);
       setState("loading");
     } else void read();
@@ -368,9 +373,14 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
 
   const showSection = () => rows().length > 0 || state() !== "loaded" || adding();
   let section!: HTMLDivElement;
+  const focusAfterRemoval = () => addButton?.disabled ? section.closest<HTMLElement>("#item-panel") ?? undefined : addButton;
   keepFocusOnChange(() => [showSection(), rows()], (element) =>
     section?.contains(element) === true && !element.closest('[data-testid="subtasks-error"]'),
-    () => addButton?.disabled ? section.closest<HTMLElement>("#item-panel") ?? undefined : addButton);
+    focusAfterRemoval);
+  keepFocusOnChange(state, (element) =>
+    (state() === "loaded" || state() === "truncated") &&
+    section.contains(element) && !!element.closest('[data-testid="subtasks-error"]'),
+    () => alive && !p.blocked() ? section.querySelector<HTMLElement>(".sub-task-link") ?? focusAfterRemoval() : undefined);
   return (
     <div ref={section} class="sub-tasks" classList={{ "item-section": showSection() }} role={showSection() ? "region" : undefined}
       aria-labelledby={showSection() ? "item-subtasks-head" : undefined} data-testid="subtasks-section" data-done={done()} data-total={total()}>
@@ -410,7 +420,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
         <Show when={state() === "failed"}>
           <p class="notice error" role="alert" data-testid="subtasks-error">
             Could not read the sub-tasks.{" "}
-            <Button variant="link" size="sm" onClick={() => void read()}>
+            <Button variant="link" size="sm" busy={readPending()} onClick={() => void read()}>
               Retry
             </Button>
           </p>
