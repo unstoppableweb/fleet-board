@@ -17,28 +17,17 @@ export function Column(props: { status: Status; ctx: BoardCtx; canCreate: boolea
   const ids = (): readonly string[] => ctx.ids(id());
   const length = (): number => ids().length;
   const noun = (): string => (ctx.kind === "project" ? "projects" : "tasks");
-  const total = (): number => {
+  const column = (): string => {
     ctx.view.column(id());
-    return ctx.store.total(id());
+    return id();
   };
+  const total = (): number => ctx.store.total(column());
   const serverTotal = (): number | undefined => ctx.filterTotal?.(id());
   const shown = (): number => serverTotal() ?? length();
-  const more = (): boolean => {
-    ctx.view.column(id());
-    if (ctx.filterHasMore !== undefined) {
-      const serverMore = ctx.filterHasMore(id());
-      if (serverMore !== undefined) return serverMore;
-    }
-    return ctx.store.hasMore(id());
-  };
-  const failed = (): boolean => {
-    ctx.view.column(id());
-    return ctx.store.pageError(id()) || ctx.filterGroupError?.(id()) !== undefined;
-  };
-  const stale = (): boolean => {
-    ctx.view.column(id());
-    return ctx.store.isStale(id());
-  };
+  const filterMore = () => ctx.filterHasMore?.(id());
+  const more = () => filterMore() ?? ctx.store.hasMore(column());
+  const failed = () => filterMore() === undefined ? ctx.store.pageError(column()) : ctx.filterGroupError?.(id()) !== undefined;
+  const stale = () => filterMore() === undefined && ctx.store.isStale(column());
   const range = createMemo(() => {
     const n = length();
     const r = row();
@@ -72,9 +61,8 @@ export function Column(props: { status: Status; ctx: BoardCtx; canCreate: boolea
   // on every column notice cannot turn a failing request into a loop.
   createEffect(() => {
     const { end } = range();
-    ctx.view.column(id());
     if (!more() || end + PREFETCH < length()) return;
-    if (ctx.filterHasMore?.(id()) !== undefined) {
+    if (filterMore() !== undefined) {
       // Server-filter paging: load the next slice of the filtered group.
       ctx.loadMoreFiltered?.(id());
     } else if (!ctx.store.isLoading(id())) {
@@ -155,7 +143,7 @@ export function Column(props: { status: Status; ctx: BoardCtx; canCreate: boolea
                 <span class="column-error" role="alert" data-testid="page-error">
                   Could not load more {noun()}.{" "}
                   <button type="button" class="retry" onClick={() => {
-                    if (ctx.filterGroupError?.(id()) !== undefined) ctx.loadMoreFiltered?.(id(), true);
+                    if (filterMore() !== undefined) ctx.loadMoreFiltered?.(id(), true);
                     else void ctx.controller.loadMore(id(), true);
                   }}>
                     Retry
