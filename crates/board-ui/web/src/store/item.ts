@@ -73,6 +73,7 @@ import { cursorSeq, cursorStoreId, isCategoryOnly, type ClearedRelation, type Co
 import { isDeparture, readChanges } from "../history";
 import { readList, readRelation } from "../relations";
 import { cardOf } from "./board";
+import { MilestoneMap } from "./milestoneNames";
 import { ThreadSet, type PendingReply } from "./threads";
 
 /** Live comments or events held while their list is still paging (more is absurd for one item). */
@@ -335,8 +336,7 @@ export class ItemStore {
   private filesCountSeq = -1;
   /** As of which seq the card's `owner_active_at` is known (-1: none). */
   private activitySeq = -1;
-  private milestoneSeq = -1;
-  private milestoneState = new Map<string, { name: string | null; seq: number }>();
+  private readonly milestones = new MilestoneMap();
   private currentDeleted = false;
   readonly comments = new PagedList<Comment>((c) => c.id, before);
   readonly history = new PagedList<EventEnvelope>((e) => String(e.seq), (a, b) => a.seq < b.seq);
@@ -429,11 +429,8 @@ export class ItemStore {
     this.filesCountSeq = cursorSeq(cursor);
     this.activitySeq = cursorSeq(cursor);
     this.depCountSeq = this.activitySeq;
-    this.milestoneSeq = this.activitySeq;
-    this.milestoneState.clear();
-    if (this.currentCard.milestone !== undefined) {
-      this.milestoneState.set(this.currentCard.milestone.id, { name: this.currentCard.milestone.name, seq: this.milestoneSeq });
-    }
+    this.milestones.clear();
+    this.milestones.observe(this.currentCard, this.activitySeq);
     this.comments.reset();
     this.history.reset();
     this.attachments.reset();
@@ -475,9 +472,9 @@ export class ItemStore {
    * when the caller knows them exactly (an `if_version` description edit
    * on the held text); otherwise the text is marked stale for a re-pull.
    */
-  applyWritten(card: ItemCard, text?: { description: string; links: readonly Link[]; base: number }): void {
+  applyWritten(card: ItemCard, text?: { description: string; links: readonly Link[]; base: number }, seq?: number): void {
     if (this.currentDeleted) return;
-    this.mergeCard(cardOf(card));
+    this.mergeCard(cardOf(card), seq);
     if (text !== undefined && text.base === this.textVersion && card.version > this.textVersion) {
       this.text = text.description;
       this.currentLinks = [...text.links];
@@ -751,34 +748,9 @@ export class ItemStore {
     } else if (event.kind === "owner_activity") {
       const owner = isRecord(data.owner) ? data.owner.id : undefined;
       if (typeof owner === "string" && typeof data.at === "number") this.applyActivity(owner, data.at, event.seq);
-    } else if (event.kind === "project_milestone_created" || event.kind === "project_milestone_renamed") {
-      const milestone = isRecord(data.milestone) ? data.milestone : undefined;
-      const id = milestone && typeof milestone.id === "string" ? milestone.id : undefined;
-      const name = milestone && typeof milestone.name === "string" ? milestone.name : undefined;
-      if (id !== undefined && name !== undefined) {
-        const prev = this.milestoneState.get(id);
-        if (prev === undefined || event.seq >= prev.seq) {
-          this.milestoneState.set(id, { name, seq: event.seq });
-          if (event.kind === "project_milestone_renamed" && this.currentCard?.milestone?.id === id && event.seq >= this.milestoneSeq) {
-            this.milestoneSeq = event.seq;
-            if (this.currentCard.milestone.name !== name) {
-              this.currentCard = { ...this.currentCard, milestone: { id, name } };
-            }
-          }
-        }
-      }
-    } else if (event.kind === "project_milestone_deleted") {
-      const id = typeof data.milestone_id === "string" ? data.milestone_id : undefined;
-      if (id !== undefined) {
-        const prev = this.milestoneState.get(id);
-        if (prev === undefined || event.seq >= prev.seq) {
-          this.milestoneState.set(id, { name: null, seq: event.seq });
-          if (this.currentCard?.milestone?.id === id && event.seq >= this.milestoneSeq) {
-            this.milestoneSeq = event.seq;
-            const { milestone: _gone, ...rest } = this.currentCard;
-            this.currentCard = rest;
-          }
-        }
+    } else if (event.kind === "project_milestone_created" || event.kind === "project_milestone_renamed" || event.kind === "project_milestone_deleted") {
+      if (this.milestones.applyEvent(event) !== undefined && this.currentCard !== null) {
+        this.currentCard = this.milestones.applyTo(this.currentCard);
       }
     } else if (event.kind === "item_deleted") {
       this.currentDeleted = true;
@@ -917,7 +889,7 @@ export class ItemStore {
     const sameOwner = held !== null && card.owner !== undefined && held.owner?.id === card.owner.id;
     if (held === null || card.version > held.version) {
       // Counters are not part of the version: keep the freshest count.
-      let next = this.reconcileMilestone(card, seq);
+      let next = this.milestones.reconcile(card, seq).card;
       if (sameOwner && held?.owner_active_at !== undefined) {
         const keep = seq === undefined ? (card.owner_active_at ?? 0) < held.owner_active_at : this.activitySeq > seq;
         if (keep) next = { ...next, owner_active_at: held.owner_active_at };
@@ -925,22 +897,12 @@ export class ItemStore {
       this.currentCard = next;
       if (seq !== undefined) {
         this.activitySeq = Math.max(this.activitySeq, seq);
-        this.milestoneSeq = Math.max(this.milestoneSeq, seq);
       }
       if (this.countSeq < 0) this.count = card.comment_count;
       return;
     }
-    if (seq !== undefined && card.milestone !== undefined && held.milestone?.id === card.milestone.id) {
-      const known = this.milestoneState.get(card.milestone.id);
-      if (known === undefined || seq > known.seq) {
-        this.milestoneState.set(card.milestone.id, { name: card.milestone.name, seq });
-        if (seq > this.milestoneSeq) {
-          this.milestoneSeq = seq;
-          if (held.milestone.name !== card.milestone.name) {
-            this.currentCard = held = { ...held, milestone: { id: card.milestone.id, name: card.milestone.name } };
-          }
-        }
-      }
+    if (seq !== undefined && this.milestones.observe(card, seq) !== undefined) {
+      this.currentCard = held = this.milestones.applyTo(held);
     }
     if (seq !== undefined && seq > this.activitySeq && sameOwner) {
       this.activitySeq = seq;
@@ -955,23 +917,6 @@ export class ItemStore {
       && (held.owner_active_at === undefined || card.owner_active_at > held.owner_active_at)) {
       this.currentCard = { ...held, owner_active_at: card.owner_active_at };
     }
-  }
-
-  private reconcileMilestone(card: ItemCard, seq?: number): ItemCard {
-    const milestone = card.milestone;
-    if (milestone === undefined) return card;
-    const known = this.milestoneState.get(milestone.id);
-    if (known !== undefined && (known.name === null || (seq !== undefined && known.seq > seq))) {
-      if (known.name === null) {
-        const { milestone: _gone, ...rest } = card;
-        return rest;
-      }
-      return known.name === milestone.name ? card : { ...card, milestone: { id: milestone.id, name: known.name } };
-    }
-    if (seq !== undefined && (known === undefined || seq > known.seq)) {
-      this.milestoneState.set(milestone.id, { name: milestone.name, seq });
-    }
-    return card;
   }
 
   /** An `owner_activity` event: applied when newer by seq and about the card's owner. */

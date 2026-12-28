@@ -9,11 +9,12 @@
 // ring follows other sessions live.
 import { createEffect, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
 import { newIdempotencyKey } from "../api/client";
-import type { Agent, AgentRef, EventEnvelope, ItemCard, Label, Priority, Rpc, StatusCategory, StatusId } from "../api/types";
+import { cursorSeq, type Agent, type AgentRef, type Cursor, type EventEnvelope, type ItemCard, type Label, type Priority, type Rpc, type StatusCategory, type StatusId } from "../api/types";
 import { countEdits, registerDraft } from "../navGuard";
 import { redactText } from "../safeLinks";
 import { readSettings, writeSettings } from "../settings";
 import type { ItemController } from "../store/itemController";
+import { MilestoneMap } from "../store/milestoneNames";
 import { Button } from "../ui/Button";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
@@ -97,6 +98,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
   onCleanup(() => (alive = false));
 
   // ---- Reading the children --------------------------------------------
+  const milestones = new MilestoneMap();
   let reading = 0;
   const [readPending, setReadPending] = createSignal(false);
   const read = async (): Promise<void> => {
@@ -110,12 +112,13 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
       for (let page = 0; page < MAX_PAGES; page += 1) {
         const result = await p.rpc("list_items", { board: p.boardId, kind: "task", parent: parentId(), limit: PAGE, ...(after === undefined ? {} : { after }) });
         if (!alive || ticket !== reading || p.blocked()) return;
-        found.push(...result.items);
+        const seq = cursorSeq(result.cursor);
+        for (const card of result.items) found.push(milestones.reconcile(card, seq).card);
         if (result.next === undefined) break;
         after = result.next;
         more = page === MAX_PAGES - 1;
       }
-      setRows(found);
+      setRows(found.map((card) => milestones.applyTo(card)));
       setState(more ? "truncated" : "loaded");
     } catch {
       if (!alive || ticket !== reading) return;
@@ -127,12 +130,16 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
   createEffect(on(p.blocked, (blocked) => {
     if (blocked) {
       reading += 1;
+      milestones.clear();
       setReadPending(false);
       setRows([]);
       setState("loading");
     } else void read();
   }));
-  onCleanup(p.onReload(() => void read()));
+  onCleanup(p.onReload(() => {
+    milestones.clear();
+    void read();
+  }));
   // Another session's change: read again (one read per burst of events).
   let soon: ReturnType<typeof setTimeout> | undefined;
   const readSoon = (): void => {
@@ -142,9 +149,8 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
   onCleanup(() => clearTimeout(soon));
   onCleanup(
     p.tap((event) => {
-      if (event.kind === "project_milestone_renamed" || event.kind === "project_milestone_deleted") {
-        const projectId = isRecord(event.data) && typeof event.data.project_id === "string" ? event.data.project_id : event.item;
-        if (projectId !== undefined && rows().some((row) => row.project_id === projectId)) readSoon();
+      if (event.kind === "project_milestone_created" || event.kind === "project_milestone_renamed" || event.kind === "project_milestone_deleted") {
+        if (milestones.applyEvent(event) !== undefined) setRows((list) => list.map((row) => milestones.applyTo(row)));
         return;
       }
       if (!CHILD_EVENTS.has(event.kind)) return;
@@ -179,14 +185,18 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
   // ---- A row's pickers -------------------------------------------
   /** The row's card as this block holds it (a write's answer, then the next read). */
   const cardOf = (id: string): ItemCard | undefined => rows().find((row) => row.id === id);
-  const keep = (written: ItemCard | void): ItemCard | void => {
-    // Never older than the row held: a late answer cannot undo a newer read's row.
-    if (written !== undefined) setRows((list) => list.map((row) => (row.id === written.id && written.version >= row.version ? written : row)));
-    return written;
+  const keep = (written: ItemCard | void, cursor?: Cursor): ItemCard | void => {
+    if (written === undefined) return written;
+    const { card, updated } = milestones.reconcile(written, cursor === undefined ? undefined : cursorSeq(cursor));
+    setRows((list) => list.map((row) => {
+      const next = row.id === card.id && card.version >= row.version ? card : row;
+      return updated !== undefined ? milestones.applyTo(next) : next;
+    }));
+    return card;
   };
   const update = (id: string, params: Record<string, unknown>, ifVersion: number): Promise<ItemCard> =>
     p.rpc("update_item", { item: id, ...params, if_version: ifVersion }, undefined, { idempotency_key: newIdempotencyKey() }).then((result) => {
-      keep(result.item);
+      keep(result.item, result.cursor);
       return result.item;
     });
   const targets = new Map<string, PropertyTarget>();
@@ -217,13 +227,13 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
       refresh: () => readSoon(),
       write: {
         status: (status: StatusId, ifVersion) =>
-          p.rpc("move_item", { item: id, to: { status }, if_version: ifVersion }, undefined, { idempotency_key: newIdempotencyKey() }).then((result) => keep(result.item)),
+          p.rpc("move_item", { item: id, to: { status }, if_version: ifVersion }, undefined, { idempotency_key: newIdempotencyKey() }).then((result) => keep(result.item, result.cursor)),
         priority: (level: Priority, ifVersion) => update(id, { priority: level }, ifVersion),
         owner: (owner, ifVersion, fresh) => {
           // Guarded by the owner as known (another agent's claim is taken over only in its own panel).
           const known = fresh ?? cardOf(id);
           const shown = known !== undefined && known.version >= ifVersion ? { if_owner: known.owner ? { id: known.owner.id, name: known.owner.name } : null } : {};
-          return p.rpc("set_owner", { item: id, ...(owner ? { owner } : {}), ...shown, if_version: ifVersion }, undefined, { idempotency_key: newIdempotencyKey() }).then((result) => keep(result.item));
+          return p.rpc("set_owner", { item: id, ...(owner ? { owner } : {}), ...shown, if_version: ifVersion }, undefined, { idempotency_key: newIdempotencyKey() }).then((result) => keep(result.item, result.cursor));
         },
         labels: (change, ifVersion) => update(id, { ...(change.add.length ? { add_labels: change.add } : {}), ...(change.remove.length ? { remove_labels: change.remove } : {}), ...(change.createMissing ? { create_missing: true } : {}) }, ifVersion),
         project: (project, ifVersion) => update(id, { project }, ifVersion),

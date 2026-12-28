@@ -64,7 +64,7 @@ export default defineConfig({
             { name: "index", tags: ["$initial"] },
             {
               name: "itemState",
-              test: /[/\\]store[/\\](?:item|itemController|threads)\.ts$/,
+              test: /[/\\]store[/\\](?:item|itemController|threads|milestoneNames)\.ts$/,
               includeDependenciesRecursively: false,
             },
           ],

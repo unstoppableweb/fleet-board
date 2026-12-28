@@ -4363,4 +4363,31 @@ describe("BoardStore milestone reconciliation", () => {
     store.applySnapshot(snapshot(boardA, 5, [{ status: status(todo, 0), items: [t1], total: 1 }]), true);
     expect(store.card(t1.id)?.milestone).toEqual({ id: m1, name: "Alpha" });
   });
+
+  it("propagates a newer milestone name from a page read to off-page held cards", () => {
+    const store = new BoardStore();
+    const t1 = card("tsk_1", todo, "a0", 1, { project_id: projectId, milestone: { id: m1, name: "Alpha" } });
+    const t2 = card("tsk_2", todo, "b0", 1, { project_id: projectId, milestone: { id: m1, name: "Alpha" } });
+    store.applySnapshot(snapshot(boardA, 10, [{ status: status(todo, 0), items: [t1, t2], total: 2 }]));
+
+    store.seedHeldCards(
+      [card(t1.id, todo, "a0", 1, { project_id: projectId, milestone: { id: m1, name: "Alpha 2" } })],
+      cursor(boardA, 15),
+    );
+    expect(store.card(t1.id)?.milestone).toEqual({ id: m1, name: "Alpha 2" });
+    expect(store.card(t2.id)?.milestone).toEqual({ id: m1, name: "Alpha 2" });
+
+    store.applyEvent(event(boardA, 12, "project_milestone_renamed", {
+      project_id: projectId,
+      milestone: { id: m1, project_id: projectId, name: "Alpha 2", position: 0 },
+    }));
+    expect(store.card(t2.id)?.milestone).toEqual({ id: m1, name: "Alpha 2" });
+
+    store.seedHeldCards(
+      [card(t1.id, todo, "a0", 2, { project_id: projectId, milestone: { id: m1, name: "Alpha 3" } })],
+      cursor(boardA, 20),
+    );
+    expect(store.card(t1.id)?.milestone).toEqual({ id: m1, name: "Alpha 3" });
+    expect(store.card(t2.id)?.milestone).toEqual({ id: m1, name: "Alpha 3" });
+  });
 });

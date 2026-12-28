@@ -1175,7 +1175,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   };
   const agentOf = (id: string): AgentRef => agentsById().get(id) ?? { id, name: id };
   const nameOf = (id: string): string => agentLabel(agentOf(id));
-  const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule; subscriber?: string } | null>(null);
+  const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule; subscriber?: string; project?: string } | null>(null);
   const subscribers = (): string[] => card().subscriber_ids ?? [];
   const subscriberRows = capped(() => [...subscribers()].sort((a, b) => Number(b === props.self) - Number(a === props.self)),
     () => menu()?.subscriber);
@@ -1228,10 +1228,10 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     });
   };
   const milestonesEnabled = (): boolean => props.features?.includes(PROJECT_MILESTONES_FEATURE) ?? false;
-  const setMilestone = (id: MilestoneId | null): void => {
+  const setMilestone = (id: MilestoneId | null, expectedProject?: string): void => {
     if (disabled()) return;
-    const projectId = card().project_id;
-    if (!projectId) return;
+    const projectId = expectedProject ?? card().project_id;
+    if (!projectId || card().project_id !== projectId) return closePicker();
     if ((card().milestone?.id ?? null) === id) return closePicker();
     void save("milestone", PANEL_WHAT.milestone, (version) => controller.setMilestone(id, projectId, newIdempotencyKey(), version)).then((ok) => {
       if (ok) closePicker();
@@ -1322,6 +1322,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     if (!anchor || menuBlocked(kind)) return;
     const active = document.activeElement;
     const back = active instanceof HTMLElement && aside()?.contains(active) ? active : anchor;
+    const openProject = kind === "milestone" ? card().project_id : undefined;
     const ticket = (opening += 1);
     setMenu(null);
     const stop = dismissPending(back, () => {
@@ -1332,7 +1333,9 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         stop();
         const at = document.activeElement;
         const stayed = at === active || at === null || at === document.body;
-        if (ticket === opening && stayed && anchor.isConnected && !menuBlocked(kind)) setMenu({ kind, anchor, back, mod, subscriber });
+        if (ticket === opening && stayed && anchor.isConnected && !menuBlocked(kind) && (kind !== "milestone" || card().project_id === openProject)) {
+          setMenu({ kind, anchor, back, mod, subscriber, project: openProject });
+        }
       },
       () => {
         stop();
@@ -1385,7 +1388,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     const open = menu();
     return writeBlocked()
       || (open?.kind === "estimate" && !estimatesOn(scale()))
-      || (open?.kind === "milestone" && (!milestonesEnabled() || !card().project_id))
+      || (open?.kind === "milestone" && (!milestonesEnabled() || !card().project_id || card().project_id !== open.project))
       || (open?.kind === "subscription-level" && (open.subscriber === undefined ? props.self === null || subscribed() || owning() : !subscribers().includes(open.subscriber)));
   };
   keepFocusOnChange(overlayBlocked, (element) => {
@@ -1585,9 +1588,9 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
                 text={card().milestone ? redactText(card().milestone!.name) : (writeBlocked() ? "No milestone" : "Set milestone")}
               />
             </PropButton>
-            <RowError row="milestone" />
           </section>
         </Show>
+        <RowError row="milestone" />
         <Show when={card().parent_id}>
           <section class="item-section"><h3>Parent</h3>
             <div class="column-row">
@@ -1672,6 +1675,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               estimateScale={scale}
               setEstimate={setEstimate}
               setMilestone={setMilestone}
+              tap={props.tap}
+              onReload={props.onReload}
               presence={props.presence ?? null}
             />
           );

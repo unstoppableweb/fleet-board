@@ -597,6 +597,7 @@ export class BoardStore {
         for (const item of column.items) {
           if (this.tombstones.has(item.id)) continue;
           const card = this.patchFromCounterMap(item, this.currentLastSeq, undefined);
+          if (card.milestone !== undefined) this.milestoneState.set(card.milestone.id, { name: card.milestone.name, seq: this.currentLastSeq });
           this.cards.set(card.id, card);
           this.cardCounterSeq.set(card.id, counterSeqs(this.currentLastSeq));
           this.activitySeq.set(card.id, this.currentLastSeq);
@@ -1655,13 +1656,13 @@ export class BoardStore {
     }
     if (previous !== undefined && (allowEqual ? card.version < previous.version : card.version <= previous.version)) {
       this.mergeIncomingCounters(previous, card, sourceSeq, partialCounts);
-      this.mergeMilestoneName(previous, card, sourceSeq);
+      this.reconcileMilestone(card, sourceSeq, false);
       return false;
     }
     const previousSeq = this.cardCounterSeq.get(card.id);
     const patched = this.patchFromCounterMap(card, sourceSeq, previous === undefined ? undefined : { card: previous, seq: previousSeq }, partialCounts);
     this.reconcileActivity(patched, sourceSeq, previous);
-    this.reconcileMilestone(patched, sourceSeq);
+    this.reconcileMilestone(patched, sourceSeq, true);
     const shown = this.priorityShown.get(card.id);
     if (shown !== undefined) {
       shown.base = patched.priority;
@@ -1723,29 +1724,17 @@ export class BoardStore {
     }
   }
 
-  private reconcileMilestone(card: ItemCard, sourceSeq: number): void {
+  private reconcileMilestone(card: ItemCard, sourceSeq: number, rewrite: boolean): void {
     const milestone = card.milestone;
     if (milestone === undefined) return;
     const held = this.milestoneState.get(milestone.id);
     if (held !== undefined && held.seq > sourceSeq) {
+      if (!rewrite) return;
       if (held.name === null) delete card.milestone;
       else card.milestone = { id: milestone.id, name: held.name };
     } else if (held === undefined || sourceSeq > held.seq) {
       this.milestoneState.set(milestone.id, { name: milestone.name, seq: sourceSeq });
-    }
-  }
-
-  private mergeMilestoneName(previous: ItemCard, incoming: ItemCard, sourceSeq: number): void {
-    const milestone = incoming.milestone;
-    if (milestone === undefined) return;
-    const current = this.cards.get(previous.id) ?? previous;
-    if (current.milestone?.id !== milestone.id) return;
-    const held = this.milestoneState.get(milestone.id);
-    if (held !== undefined && held.seq >= sourceSeq) return;
-    this.milestoneState.set(milestone.id, { name: milestone.name, seq: sourceSeq });
-    if (current.milestone.name !== milestone.name) {
-      this.cards.set(current.id, { ...current, milestone: { id: milestone.id, name: milestone.name } });
-      this.changedCards.add(current.id);
+      this.applyMilestoneUpdate(milestone.id, milestone.name);
     }
   }
 

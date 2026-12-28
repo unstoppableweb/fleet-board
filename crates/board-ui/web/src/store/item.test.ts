@@ -3542,4 +3542,41 @@ describe("ItemStore milestone reconciliation", () => {
     expect(s.history.items).toHaveLength(beforeCatalog);
     expect(s.card?.milestone).toEqual({ id: m2, name: "Beta" });
   });
+
+  it("orders setMilestone write answers against milestone rename events by cursor seq", async () => {
+    let call = 0;
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(2, "desc", { project_id: projectId }), cursor: cursor(10) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 10),
+      item_history: () => page([], 10),
+      set_task_milestone: () => {
+        call += 1;
+        if (call === 1) {
+          return { item: card(3, { project_id: projectId, milestone: { id: m1, name: "Beta" } }), created: false, cursor: cursor(15), replayed: false };
+        }
+        return { item: card(4, { project_id: projectId, milestone: { id: m1, name: "Beta" } }), created: false, cursor: cursor(17), replayed: false };
+      },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+
+    await c.setMilestone(m1, projectId, "key-1", 2);
+    expect(c.store.card?.milestone).toEqual({ id: m1, name: "Beta" });
+
+    c.applyEvent(event(12, "project_milestone_renamed", {
+      project_id: projectId,
+      milestone: { id: m1, project_id: projectId, name: "Alpha", position: 0 },
+    }, { item: projectId }));
+    expect(c.store.card?.milestone).toEqual({ id: m1, name: "Beta" });
+
+    c.applyEvent(event(18, "project_milestone_renamed", {
+      project_id: projectId,
+      milestone: { id: m1, project_id: projectId, name: "Gamma", position: 0 },
+    }, { item: projectId }));
+    expect(c.store.card?.milestone).toEqual({ id: m1, name: "Gamma" });
+
+    await c.setMilestone(m1, projectId, "key-2", 3);
+    expect(c.store.card?.milestone).toEqual({ id: m1, name: "Gamma" });
+  });
 });

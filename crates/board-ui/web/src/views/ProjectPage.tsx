@@ -13,7 +13,7 @@
 // gutter), and the panel's comment section is shown before the activity list.
 import { capped } from "./capped";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
-import type { Agent, EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../api/types";
+import { cursorSeq, type Agent, type EventEnvelope, type ItemCard, type Label, type Status, type StatusCategory } from "../api/types";
 import { replaceAddress, setHash } from "../egress";
 import { withoutSubscriberPairs } from "../history";
 import { relocate } from "../navGuard";
@@ -23,6 +23,7 @@ import { ActivityFeed, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../s
 import { ActivityActors } from "../store/activityActors";
 import { agentLabel } from "../store/agents";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
+import { MilestoneMap } from "../store/milestoneNames";
 import { inProjectScope, projectTasksDirty } from "../store/projectTasks";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
@@ -115,6 +116,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   };
 
   // ---- The project's tasks ---------------------------------------------
+  const milestones = new MilestoneMap();
   const [tasks, setTasks] = createSignal<ItemCard[]>([]);
   const [loaded, setLoaded] = createSignal(false);
   const [progressCapped, setCapped] = createSignal(false);
@@ -142,11 +144,12 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       for (let remaining = PROGRESS_CAP; remaining > 0; remaining -= PAGE) {
         const page = await props.rpc("list_items", { board: props.boardId, kind: "task", project: projectId(), limit: Math.min(PAGE, remaining), ...(after === undefined ? {} : { after }) }, abort.signal);
         if (abort.signal.aborted) return;
-        for (const card of page.items) found.set(card.id, card);
+        const seq = cursorSeq(page.cursor);
+        for (const card of page.items) found.set(card.id, milestones.reconcile(card, seq).card);
         after = page.next;
         if (after === undefined) break;
       }
-      setTasks([...found.values()]);
+      setTasks([...found.values()].map((card) => milestones.applyTo(card)));
       setCapped(after !== undefined);
       setFailed(false);
       setLoaded(true);
@@ -205,6 +208,10 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
 
   onCleanup(
     props.tap((event) => {
+      if (event.kind === "project_milestone_created" || event.kind === "project_milestone_renamed" || event.kind === "project_milestone_deleted") {
+        if (milestones.applyEvent(event) !== undefined) setTasks((list) => list.map((row) => milestones.applyTo(row)));
+        return;
+      }
       if (event.item === projectId()) {
         if (event.kind === "comment_deleted" || event.kind === "comment_revisions_purged") p.refreshComments();
         return;
@@ -221,6 +228,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   );
   onCleanup(props.onReload(() => {
     refreshOnLive = false;
+    milestones.clear();
     refreshActivity();
     void read();
   }));
