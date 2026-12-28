@@ -448,7 +448,8 @@ export function App(): JSX.Element {
   const [renamed, setRenamed] = createSignal<string>();
   const resolveRoute = (hash: string): Route => {
     const next = route(hash);
-    if (next.view === renamed()) next.view = current().view;
+    const board = current().board;
+    if (next.view === renamed() || (next.board && next.board.kind === board?.kind && next.board.slug === board.id)) next.view = current().view;
     return next;
   };
   const isCurrent = (hash: string) => sameRoute(resolveRoute(hash), current());
@@ -726,7 +727,7 @@ export function App(): JSX.Element {
                 }}
               </Show>
               <Show when={inbox}>{(i) => <Show when={i().open()}>
-                <InboxPanel inbox={i()} presence={presence} activeBoard={current().board && (renamed()?.split(" ")[1] ?? current().board?.slug)} />
+                <InboxPanel inbox={i()} presence={presence} activeBoard={current().board?.id} />
               </Show>}</Show>
             </Shell>
             </Show>

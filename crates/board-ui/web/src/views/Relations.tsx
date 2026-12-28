@@ -219,7 +219,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const href = (item: { board_id: string; number: number }): string =>
     // Another board by its id, which survives a rename (the board view then
     // shows its current slug); the cached slug is only for the name.
-    itemHash(item.board_id === p.boardId ? (p.addressBoard ?? p.slug()) : item.board_id, "task", item.number);
+    itemHash(item.board_id, "task", item.number);
   const typedName = (typed: TypedTask): string => (typed.number === 0 ? "that task" : typed.board === null ? `#${typed.number}` : `${typed.board}#${typed.number}`);
 
   /** Relates the task in the field, or a picked one (`text`). */

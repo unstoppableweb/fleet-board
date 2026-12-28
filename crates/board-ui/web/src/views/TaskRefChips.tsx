@@ -112,11 +112,10 @@ export function render(scope: TaskRefScope, text: string, mentions: MarkdownMent
   const visible = !project || (previous?.[0] instanceof Element && isVisible(previous[0]));
   const pass = taskRefPass(blocks, (chip) => {
     const { item, ref, title, text } = chip;
-    const board = item.board_id === scope.props.boardId && !scope.props.addressBoard ? item.board_slug : item.board_id;
     const category = item.status_category === "done" ? "closed" : item.status_category;
     const status = /^(backlog|queued|active|review|blocked|closed|duplicate)$/.test(category)
       ? category.charAt(0).toUpperCase() + category.slice(1) : "Unknown status";
-    const href = itemHash(board, item.kind, item.number);
+    const href = itemHash(item.board_id, item.kind, item.number);
     const name = redactText(`${ref}, ${status}: ${title}`);
     const link = (
       <a class="md-ref-chip" href={href} aria-label={name}>

@@ -316,7 +316,7 @@ export default function ListView(props: {
       groups={groups}
       card={(id) => { ctx.view.card(id); return ctx.store.card(id); }}
       label={(id) => { ctx.view.labels(); return ctx.store.label(id); }}
-      href={(card) => itemHash(ctx.slug(), ctx.kind, card.number)}
+      href={(card) => itemHash(card.board_id, ctx.kind, card.number)}
       open={(card) => props.open(card.number)}
       groupOf={(id) => { ctx.view.card(id); return ctx.store.card(id)?.status_id; }}
       onOrder={props.onOrder}

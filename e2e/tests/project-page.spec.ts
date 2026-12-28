@@ -30,7 +30,7 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   expect((await page.getByTestId("burndown").locator("svg").boundingBox())?.height ?? 0).toBeGreaterThan(40);
   const gutter = page.getByTestId("page-gutter");
   await expect(gutter.getByTestId("owner-picker")).toHaveAccessibleName(/^Lead:/);
-  await expect(gutter.getByTestId("item-board")).toHaveAttribute("href", new URL(boardUrl(state, board, "project")).hash);
+  await expect(gutter.getByTestId("item-board")).toHaveAttribute("href", `#/b/${project.item.board_id}/projects`);
   const assignees = page.getByTestId("assignee-row");
   await expect(assignees).toHaveCount(4);
   for (const { agent } of owners.slice(0, 2)) {
@@ -62,7 +62,7 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await expect(commentRow.getByText(`@${owners[1].agent.name}`, { exact: true })).toBeVisible();
   await expect(commentRow.getByText("commented", { exact: true })).toBeVisible();
   const taskLink = commentRow.getByRole("link", { name: `#${first.number} ${first.title}`, exact: true });
-  await expect(taskLink).toHaveAttribute("href", `#/b/${board}/i/${first.number}`);
+  await expect(taskLink).toHaveAttribute("href", `#/b/${first.board_id}/i/${first.number}`);
   await expect(taskLink).toHaveText(`#${first.number}`);
   await expect(commentRow.locator("time")).toBeVisible();
   await expect(commentRow).not.toContainText("Waiting on the store review guidelines.");

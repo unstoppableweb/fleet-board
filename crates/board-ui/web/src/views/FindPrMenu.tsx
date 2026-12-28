@@ -22,6 +22,7 @@ interface BoardRead {
 }
 
 interface FindRow {
+  boardId: string;
   slug: string;
   number: number;
   title: string;
@@ -101,6 +102,7 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
       const board = byBoard.get(item.board_id);
       const display = board && displayStatus(item, board.read, board.fromPage);
       return {
+        boardId: item.board_id,
         slug: board?.read.names?.slug ?? item.board_id,
         number: item.number,
         title: item.title,
@@ -196,8 +198,8 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
           <Show when={result().rows.length > 0} fallback={<p class="muted" data-testid="find-pr-empty">No tasks reference it.</p>}>
             <ul class="find-pr-results" data-testid="find-pr-results">
               <For each={result().rows}>
-                {({ slug, number, title, status, category, color }) => {
-                  const href = itemHash(slug, "task", number);
+                {({ boardId, slug, number, title, status, category, color }) => {
+                  const href = itemHash(boardId, "task", number);
                   const suffix = `#${number}`;
                   const ref = slug + suffix;
                   const statusText = createMemo(() => redactText(status));

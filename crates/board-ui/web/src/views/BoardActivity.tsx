@@ -59,7 +59,7 @@ function ActivityEntry(p: {
   const link = createMemo(() => {
     const found = info();
     if (found === undefined || found.gone) return;
-    if (!p.board) return itemLink(found, p.boardId, p.slug(), boardLabel);
+    if (!p.board) return itemLink(found, p.boardId, boardLabel);
     if (found.board === undefined) return;
     const slug = found.slug ?? (found.board === p.boardId ? p.slug() : p.ctx.boardSlug?.(found.board));
     return {

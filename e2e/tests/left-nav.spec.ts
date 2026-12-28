@@ -301,7 +301,7 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   const alias = uniqueSlug("nav-live");
   await rpc(state, "update_board", { board: second, slug: alias });
   await expect(page).toHaveURL(boardUrl(state, alias));
-  await expect(current).toHaveAttribute("href", `#/b/${alias}`);
+  await expect(current).toHaveAttribute("href", `#/b/${item.board_id}`);
   await current.click();
   await expect(page.getByTestId("nav-open")).toBeFocused();
   const gap = await holdBoardStream(page);
@@ -325,7 +325,7 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await expect(nav.locator(`[data-slug="${alias}"]`)).toHaveCount(0);
   const updated = nav.locator(`[data-testid="nav-board"][data-slug="${renamed}"]`);
   await expect(updated).toHaveText("New board name");
-  await expect(updated.locator("..").getByRole("link", { name: "Tasks" })).toHaveAttribute("href", `#/b/${renamed}`);
+  await expect(updated.locator("..").getByRole("link", { name: "Tasks" })).toHaveAttribute("href", `#/b/${item.board_id}`);
   await rpc(state, "delete_board", { board: renamed });
   await expect(updated).toHaveCount(0);
 
@@ -719,7 +719,7 @@ test("My tasks opens an owned task on another board and returns to the same scop
   await page.getByTestId("clear-filters").click();
   await expect(page.getByTestId("unified")).toHaveAttribute("data-boards", "1");
   await card.locator(".card-title").click();
-  await expect(page).toHaveURL(new RegExp(`#/mine/b/${second}/i/${item.number}$`));
+  await expect(page).toHaveURL(new RegExp(`#/mine/b/${item.board_id}/i/${item.number}$`));
   await expect(page.getByTestId("item-panel")).toHaveAttribute("data-layout", "page");
   await expect(nav).toBeVisible();
   await expect(nav.locator(`[data-slug="${second}"]`)).toHaveAttribute("data-current", "");

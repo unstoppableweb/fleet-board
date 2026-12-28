@@ -1656,7 +1656,7 @@ test("unified: every board's tasks by category, the Board filter, and drags acro
   // Opening a card shows its item panel over the unified view; closing it returns there.
   await column(page, "Queued").locator(`article.card[data-ref="${bRef}"]`).click();
   await expect(page.locator('[data-testid="item-panel"] [data-testid="item-title"]')).toHaveText("Beta work");
-  await expect(page).toHaveURL(new RegExp(`#/unified/b/${beta}/i/${b.item.number}$`));
+  await expect(page).toHaveURL(new RegExp(`#/unified/b/${b.item.board_id}/i/${b.item.number}$`));
   await page.keyboard.press("Escape");
   await expect(page.locator('[data-testid="item-panel"]')).toHaveCount(0);
   await expect(page).toHaveURL(/#\/unified$/);

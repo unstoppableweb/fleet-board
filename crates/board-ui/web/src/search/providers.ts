@@ -10,7 +10,7 @@ import type { ItemCard, ItemKind, PageToken, Status, StatusCategory } from "../a
 import { reloadOnAccessEnd } from "../accessEnd";
 import { hasTitleSearch } from "../features";
 import { setHash } from "../egress";
-import { boardHash, parseRoute, UNIFIED_HASH } from "../route";
+import { boardHash, UNIFIED_HASH } from "../route";
 import { redactText } from "../safeLinks";
 import { cardText, matchCard } from "./cards";
 import { fuzzy, matchPrepared, prepare, type FuzzyQuery, type Span } from "./fuzzy";
@@ -169,7 +169,7 @@ export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: Abor
           detail: name === board.slug ? "Board" : `Board · ${board.slug}`,
           score: found.score,
           ...(exact ? { pinFirst: true } : {}),
-          run: () => setHash(boardHash(typeof location !== "undefined" && board.slug && parseRoute(location.hash)?.slug === board.slug ? board.slug : board.id, "task")),
+          run: () => setHash(boardHash(board.id, "task")),
         });
       }
     }

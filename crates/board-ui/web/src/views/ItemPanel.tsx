@@ -399,7 +399,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const [addingSubTask, setAddingSubTask] = createSignal(false);
   // Once loaded, the block stays: a last child that goes away never drops a title being typed.
   const subTasksOn = createMemo((shown) => shown || hasSubTasks() || addingSubTask(), false);
-  const addressBoard = (): string => props.addressBoard ?? props.slug();
+  const addressBoard = (): string => props.boardId;
   const itemRef = createMemo(() => panelItemRefs(props.slug(), props.number).label);
   /** The full task page rather than the side panel (the peek); `pane` is the page's layout inside a view. */
   const page = (): boolean => props.layout === "page" || props.layout === "pane";
@@ -514,13 +514,13 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     const waiting = props.layout === "pane";
     const route = !waiting && parseRoute(location.hash);
     if (route) {
-      if (route.item === props.number && (route.slug === addressBoard() || route.slug === props.routeSlug) && route.kind === props.kind) return route.attachment ?? null;
+      if (route.item === props.number && (route.slug === addressBoard() || route.slug === props.slug() || route.slug === props.routeSlug) && route.kind === props.kind) return route.attachment ?? null;
       return;
     }
     const listed = parseListedRoute(location.hash);
     if (waiting && listed?.view !== "waiting") return;
     const item = listed?.item;
-    return item?.number === props.number && item.slug === (props.waitingSlug ?? addressBoard()) ? item.attachment ?? null : undefined;
+    return item?.number === props.number && (item.slug === addressBoard() || item.slug === (props.waitingSlug ?? props.slug())) ? item.attachment ?? null : undefined;
   };
   let linked = controller.attachmentsEnabled ? addressedFile() ?? null : null;
   const [request, setRequest] = createSignal(linked ?? "", { equals: false });

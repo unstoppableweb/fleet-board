@@ -1465,7 +1465,7 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   const description = panel.getByTestId("item-description");
   const chip = description.getByRole("link");
   await showsText(chip, `${target} Check <img src=x> bat_\u2026`, "equals", "the reference title redacted");
-  expect(await chip.getAttribute("href") === `#/b/${board}/i/${peer.item.number}`).toBe(true);
+  expect(await chip.getAttribute("href") === `#/b/${peer.item.board_id}/i/${peer.item.number}`).toBe(true);
   expect(await chip.getAttribute("target") === null).toBe(true);
   expect(await description.locator("img, code a, a a").count()).toBe(0);
   await panel.getByTestId("rel-link").hover();
