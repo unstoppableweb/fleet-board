@@ -52,7 +52,7 @@ import { allBoards, boardResource, knownBoard } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { priorityName } from "../ui/Glyph";
 import { StatusGlyph } from "../ui/StatusGlyph";
-import { DropMessage, type PendingDrop } from "./BoardView";
+import { LazyDropMessage, type PendingDrop } from "./BoardView";
 import { readPreference, askForDropMessage, writePreference } from "../settings";
 import { bridge, type View } from "./bridge";
 import { Entries } from "./entries";
@@ -1663,7 +1663,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       </Show>
       <Show when={pendingDrop()}>
         {(pending) => (
-          <DropMessage
+          <LazyDropMessage
             drop={pending().drop}
             readOnly={(pending().entry.view.board(), pending().entry.store.member === false)}
             join={selfJoinAllowed ? async () => {

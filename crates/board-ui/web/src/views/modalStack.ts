@@ -18,3 +18,10 @@ export function enterModal(owner: object): () => void {
 export function isTopModal(owner: object): boolean {
   return stack[stack.length - 1] === owner;
 }
+
+/** Focuses the topmost open modal below a closing prompt when its opener is gone. */
+export function focusUnderlyingModal(closing?: HTMLElement): void {
+  const under = [...document.querySelectorAll<HTMLElement>('[aria-modal="true"]')].filter((el) => el !== closing).at(-1);
+  if (!under || under.contains(document.activeElement)) return;
+  (under.querySelector<HTMLElement>('[data-testid="drop-message-text"]') ?? under).focus({ preventScroll: true });
+}

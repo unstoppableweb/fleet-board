@@ -52,7 +52,7 @@ and light and dark looks in, using only the token roles.
 | `SearchField.tsx` | `SearchField` | a search over what is in view: the search glyph, Clear with a query, the focusing key while empty, Esc clears then leaves ([search](search.md)) |
 | `Notice.tsx` | `Notice` | a state to know while working ([feedback](feedback.md)) |
 | `ConfirmDialog.tsx` | `ConfirmDialog` | every confirmation (focus stays inside: a press on the scrim or the surface never takes it out). Inside a popover it is that popover's child layer (`useLayer` from `layers.tsx`), so pressing it never closes the popover. Optional `actionTestid`, `cancelTestid` and `data` (the dialog's `data-*` state) keep a migrated dialog's test hooks, as the item panel's take-over question does |
-| `Tooltip.tsx` | `Tooltip` | an icon-only control's name and shortcut, or why a control is disabled |
+| `Tooltip.tsx`, `tooltipOverlay.tsx` | `Tooltip` | an icon-only control's name and shortcut, or why a control is disabled; keeps `aria-describedby` on mount and loads the overlay (`tooltipOverlay.tsx`, `place.ts`, `tooltip.css`) on the first hover or keyboard focus intent |
 | `Tabs.tsx` | `Tabs` | peer views in one context |
 | `shortcuts.ts` | `registerShortcut`, `listShortcuts`, `keyLabel`, `shortcutKey`, `isTypingTarget` | the shortcut registry |
 | `icons.tsx`, `ids.ts` | the primitives' line icons; unique ids for ARIA wiring | internal helpers |
