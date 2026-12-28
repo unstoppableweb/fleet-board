@@ -61,8 +61,19 @@ test("unified view switches between board and list, keeps filters, preserves an 
   await page.keyboard.press("Escape");
   await page.keyboard.press("Escape");
 
+  await page.route("**/api/v1/rpc", async (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method !== "query_items") return route.continue();
+    if (params.after) return route.fulfill({ status: 400, json: { ok: false, error: { code: "invalid_filter", message: "Page failed" } } });
+    const response = await route.fetch();
+    const json = await response.json();
+    const queued = json.result.groups.find((group: { key: string }) => group.key === "queued");
+    queued.next = "page-two";
+    await route.fulfill({ response, json });
+  });
   await page.getByTestId("board-search").fill("Shared needle");
   await expect(page).toHaveURL(/#\/unified\?q=Shared\+needle$/);
+  await expect(page.locator('section[data-status="queued"]').getByTestId("page-error")).toBeVisible();
   await page.locator(`article.card[data-ref="${alpha}#${a.item.number}"]`).focus();
   await page.keyboard.press("v");
 
@@ -94,4 +105,10 @@ test("unified view switches between board and list, keeps filters, preserves an 
   await expect(panel).toHaveCount(0);
   await expect(page).toHaveURL(/#\/unified\?q=Shared\+needle$/);
   await expect(betaRow).toBeFocused();
+
+  const loadMore = queued.getByRole("button", { name: "Load more" });
+  await expect(queued.getByRole("button", { name: "Retry" })).toBeVisible();
+  await rpc(state, "update_item", { item: `${beta}#${b.item.number}`, title: "Shared needle updated" });
+  await expect(loadMore).toBeVisible();
+  await expect(queued.getByTestId("page-error")).toHaveCount(0);
 });

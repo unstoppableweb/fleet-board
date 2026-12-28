@@ -746,45 +746,65 @@ describe("UnifiedFilterController", () => {
     ctrl.dispose();
   });
 
-  it("sanitizes background-refresh page errors and clears error on recovery with retained rows", async () => {
+  it.each([false, true])("reconciles group errors with refreshed pages (API error: %s)", async (apiError) => {
     const prefix = ["b", "a", "t", "_"].join("");
     const body = "a7".repeat(26);
     const token = `${prefix}${body}`;
-    let queryCalls = 0;
+    const failure = (message: string): Error => apiError
+      ? new ApiError({ code: "unavailable", message, retryable: false }, 503)
+      : new Error(message);
     let failExtra = false;
     let failRefresh = false;
+    let failQueued = true;
     const { rpc } = makeRpc((method, params) => {
       if (method === "parse_filter") {
         return Promise.resolve({ canonical: "", filter: null, classes: [] });
       }
       const after = (params as { after?: string }).after;
+      if (after === "tok_queued") {
+        return failQueued
+          ? Promise.reject(failure(`Queued page: ${token}`))
+          : Promise.resolve({ items: [card("brd_a", "tsk_4", "st_2", "a1")], cursor: "c2" });
+      }
       if (after) {
         if (failExtra) {
           return Promise.reject(
-            new Error(`Bearer supersecret ${token} https://u:p@example.test/x?k=1\n  at stackFrame (x.ts:9)`),
+            failure(`Active page: Bearer supersecret ${token} https://u:p@example.test/x?k=1\n  at stackFrame (x.ts:9)`),
           );
         }
         return Promise.resolve({ items: [card("brd_a", "tsk_2", "st_1", "a1")], cursor: "c2" });
       }
-      queryCalls += 1;
       if (failRefresh) {
-        return Promise.reject(new Error("Authorization: Basic dXNlcjpwYXNz\n  at transport.ts:12"));
+        return Promise.reject(failure("Refresh: Authorization: Basic dXNlcjpwYXNz\n  at transport.ts:12"));
       }
       return Promise.resolve(groupsPage([
         { key: "active", total: 2, items: [card("brd_a", "tsk_1", "st_1", "a0")], next: "tok_2" },
+        { key: "queued", total: 2, items: [card("brd_a", "tsk_3", "st_2", "a0")], next: "tok_queued" },
       ]));
     });
     const notices: string[] = [];
-    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => undefined, (m) => notices.push(m));
+    let onChange = (): void => {};
+    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => onChange(), (m) => notices.push(m));
+    const refresh = (): Promise<void> => {
+      const changed = new Promise<void>((resolve) => { onChange = resolve; });
+      ctrl.refresh();
+      return changed;
+    };
     await ctrl.setFilter("label:bug", { all_boards: true });
     await ctrl.loadMoreFiltered("active");
     expect(ctrl.idsFor("active")).toEqual(["tsk_1", "tsk_2"]);
+    await ctrl.loadMoreFiltered("queued");
+    expect(ctrl.groupError("queued")).toBe(apiError ? `Queued page: ${prefix}…` : "Could not filter tasks.");
+    failQueued = false;
 
     // Background refresh fails on page 2 fetch: stored groupError must be scrubbed.
     failExtra = true;
-    ctrl.refresh();
-    await vi.waitFor(() => expect(ctrl.groupError("active")).toBeDefined());
+    await refresh();
+    expect(ctrl.groupError("queued")).toBeUndefined();
+    await ctrl.loadMoreFiltered("queued");
+    expect(ctrl.idsFor("queued")).toEqual(["tsk_3", "tsk_4"]);
     const gErr = ctrl.groupError("active")!;
+    expect(gErr).toContain(apiError ? "Active page:" : "Could not filter tasks.");
     expect(gErr).not.toContain(body);
     expect(gErr).not.toContain("supersecret");
     expect(gErr).not.toContain("example.test");
@@ -793,19 +813,19 @@ describe("UnifiedFilterController", () => {
     // Failed top-level background refresh keeps retained rows and scrubs stored/notified error.
     failExtra = false;
     failRefresh = true;
-    ctrl.refresh();
-    await vi.waitFor(() => expect(ctrl.error).not.toBeNull());
+    await refresh();
     expect(ctrl.idsFor("active")).toEqual(["tsk_1"]);
+    expect(ctrl.groupError("active")).toBe(gErr);
+    expect(ctrl.error).toContain(apiError ? "Refresh:" : "Could not filter tasks.");
     expect(ctrl.error).not.toContain("dXNlcjpwYXNz");
     expect(ctrl.error).not.toContain("transport.ts");
     expect(notices[notices.length - 1]).toBe(ctrl.error);
 
     // Retry recovers and clears the error.
     failRefresh = false;
-    const before = queryCalls;
-    ctrl.refresh();
-    await vi.waitFor(() => expect(queryCalls).toBeGreaterThan(before));
-    await vi.waitFor(() => expect(ctrl.error).toBeNull());
+    await refresh();
+    expect(ctrl.error).toBeNull();
+    expect(ctrl.groupError("active")).toBeUndefined();
     expect(ctrl.loaded).toBe(true);
     expect(safeFilterError({ opaque: "secret" })).toBe("Could not filter tasks.");
     // A non-ApiError failure never keeps its own text, only the fixed fallback.

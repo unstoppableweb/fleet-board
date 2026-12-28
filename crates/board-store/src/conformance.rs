@@ -398,6 +398,52 @@ fn item_input(
     })
 }
 
+/// Seeds a plain project and a styled project with a retained create result.
+pub async fn fixture_project_appearance(store: &dyn Store) -> CaseResult<(WriteCtx, ItemId)> {
+    let ctx = context(store, 10).await?;
+    let board = store
+        .create_board(&ctx, board_input("appearance", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    let mut project = item_input(board, None, "Plain", Position::Bottom, None, None)?;
+    project.kind = board_core::ItemKind::Project;
+    store.create_item(&ctx, project.clone(), None).await?;
+    project.title = board_core::ItemTitle::parse("Styled")?;
+    project.appearance.icon = Some("folder".into());
+    project.appearance.color = Some(Color::parse("#112233")?);
+    let keyed = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: IdempotencyKey::parse("styled-project")?,
+            method: "create_item".into(),
+            fingerprint: Fingerprint::from_bytes([3; 32]),
+        }),
+        ..ctx.clone()
+    };
+    let styled = store.create_item(&keyed, project, None).await?;
+    Ok((ctx, styled.value.item.id))
+}
+
+/// Clears both project appearance fields with a normal store update.
+pub async fn clear_fixture_project_appearance(
+    store: &dyn Store,
+    ctx: &WriteCtx,
+    item: ItemId,
+) -> CaseResult {
+    let patch = ItemPatch {
+        appearance: board_core::appearance::ProjectAppearancePatch {
+            icon: Some(None),
+            color: Some(None),
+        },
+        ..ItemPatch::default()
+    };
+    store
+        .update_item(ctx, item, patch, Precondition::default())
+        .await?;
+    Ok(())
+}
+
 async fn make_board(store: &Arc<dyn Store>, slug: &str, now: i64) -> CaseResult<BoardWithStatuses> {
     Ok(store
         .create_board(
