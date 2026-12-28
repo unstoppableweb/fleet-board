@@ -12485,6 +12485,100 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
         board.output(&usage_args, 64)?;
     }
 
+    let long_name = format!("secret-name-{}", "x".repeat(80));
+    let ctrl_name = "secret-line-1\nsecret-line-2";
+    let bad_id = "secret-bad-milestone-id";
+    let bad_order = "secret-bad-order-id";
+    let bad_if_order = "secret-bad-if-order-id";
+    let bad_target = "secret-bad-target-id";
+    let redacted_cases: Vec<(Vec<&str>, &str, &str)> = vec![
+        (
+            vec!["milestone", "create", &project, "--name", &long_name],
+            &long_name,
+            "milestone name",
+        ),
+        (
+            vec!["milestone", "create", &project, "--name", ctrl_name],
+            "secret-line-2",
+            "milestone name",
+        ),
+        (
+            vec![
+                "milestone",
+                "rename",
+                &project,
+                &missing_id,
+                "--name",
+                &long_name,
+            ],
+            &long_name,
+            "milestone name",
+        ),
+        (
+            vec!["milestone", "rename", &project, bad_id, "--name", "Ok"],
+            bad_id,
+            "milestone_id",
+        ),
+        (
+            vec!["milestone", "delete", &project, bad_id, "--yes"],
+            bad_id,
+            "milestone_id",
+        ),
+        (
+            vec!["milestone", "reorder", &project, "--order", bad_order],
+            bad_order,
+            "milestone_id",
+        ),
+        (
+            vec![
+                "milestone",
+                "reorder",
+                &project,
+                "--order",
+                "",
+                "--if-order",
+                bad_if_order,
+            ],
+            bad_if_order,
+            "milestone_id",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                bad_target,
+                "--project",
+                &project,
+            ],
+            bad_target,
+            "milestone_id",
+        ),
+    ];
+    for (args, secret, field) in &redacted_cases {
+        for json_flag in [false, true] {
+            let mut full = Vec::new();
+            if json_flag {
+                full.push("--json");
+            }
+            full.extend_from_slice(args);
+            let out = board.output(&full, 64)?;
+            let stderr = String::from_utf8(out.stderr)?;
+            assert!(
+                !stderr.contains(secret),
+                "refused value leaked to stderr (json={json_flag}): {stderr}"
+            );
+            let err: Value = serde_json::from_str(&stderr)?;
+            assert_eq!(err["error"]["code"], "invalid_request");
+            assert!(
+                err["error"]["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains(field)),
+                "expected field {field} in error: {stderr}"
+            );
+        }
+    }
+
     let posts = Arc::new(AtomicUsize::new(0));
     {
         let _proxy = TestProxy::start(
@@ -12529,7 +12623,7 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
         assert_eq!(posts.load(Ordering::SeqCst), 0);
     }
 
-    let read_first_msg = "a delete committed while the reply was prepared, and the stored result is gone; read the current state before you send this request again";
+    let read_first_msg = "Read the current state before sending a new write.";
     let read_first_body = json!({
         "ok": false,
         "error": {
@@ -12574,7 +12668,7 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    let snap_msg = "snapshot required before retrying this write";
+    let snap_msg = "Read the current state before sending a new write.";
     let snap_body = json!({
         "ok": false,
         "error": {

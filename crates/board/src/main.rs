@@ -25,8 +25,9 @@ use anyhow::{Context as _, Result, bail};
 use board_client::{Client, ClientError, ClientEvent, ConnectOptions, Credential};
 use board_core::{
     AgentKind, AgentLookup, AgentName, AgentRef, BoardRef, BoardWatchLevel, CommentBody,
-    CommentKind, ConflictReason, Description, FieldFilter, Instructions, ItemKind, ItemRef,
-    StatusCategory, StatusMessage, StatusName, WaitAnswer, WaitQuestion, WaitingQuestion,
+    CommentKind, ConflictReason, CoreError, Description, FieldFilter, Instructions, ItemKind,
+    ItemRef, MilestoneId, MilestoneName, StatusCategory, StatusMessage, StatusName, WaitAnswer,
+    WaitQuestion, WaitingQuestion,
 };
 use board_protocol::rpc;
 use board_protocol::rpc::{
@@ -661,6 +662,7 @@ fn notice_enabled(value: Option<&str>, terminal: bool) -> bool {
 
 async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCount) -> Result<u8> {
     attach::validate_command(&cli.command)?;
+    validate_milestone_command(&cli.command)?;
     if let Command::Task {
         command: Task::Item(item),
     } = &cli.command
@@ -1891,7 +1893,7 @@ async fn dispatch(
                         client,
                         CreateProjectMilestoneParams {
                             project: kind_item(app, &project, ItemKind::Project)?,
-                            name,
+                            name: MilestoneName::parse(&name)?,
                         },
                     )
                     .await?,
@@ -1906,8 +1908,8 @@ async fn dispatch(
                         client,
                         RenameProjectMilestoneParams {
                             project: kind_item(app, &project, ItemKind::Project)?,
-                            milestone,
-                            name,
+                            milestone: parse_milestone_id(&milestone)?,
+                            name: MilestoneName::parse(&name)?,
                         },
                     )
                     .await?,
@@ -1922,8 +1924,11 @@ async fn dispatch(
                         client,
                         ReorderProjectMilestonesParams {
                             project: kind_item(app, &project, ItemKind::Project)?,
-                            order: order.0,
-                            if_order: if_order.map(|ids| ids.0),
+                            order: parse_milestone_order("order", &order)?,
+                            if_order: if_order
+                                .as_deref()
+                                .map(|raw| parse_milestone_order("if_order", raw))
+                                .transpose()?,
                         },
                     )
                     .await?,
@@ -1939,7 +1944,7 @@ async fn dispatch(
                         client,
                         DeleteProjectMilestoneParams {
                             project: kind_item(app, &project, ItemKind::Project)?,
-                            milestone,
+                            milestone: parse_milestone_id(&milestone)?,
                             detach,
                         },
                     )
@@ -1967,7 +1972,7 @@ async fn dispatch(
                     SetTaskMilestoneParams {
                         task: kind_item(app, &item, ItemKind::Task)?,
                         project: kind_item(app, &project, ItemKind::Project)?,
-                        milestone: milestone.0,
+                        milestone: parse_milestone_target(&milestone)?,
                         if_version,
                         if_status: None,
                         if_owner: None,
@@ -2831,6 +2836,80 @@ fn require_project_milestones(client: &Client) -> Result<()> {
     } else {
         Err(ClientError::Unsupported("daemon does not support project.milestones".into()).into())
     }
+}
+
+fn parse_milestone_id(raw: &str) -> Result<MilestoneId, CoreError> {
+    raw.trim().parse::<MilestoneId>()
+}
+
+fn parse_milestone_target(raw: &str) -> Result<Option<MilestoneId>, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        Ok(None)
+    } else {
+        trimmed.parse::<MilestoneId>().map(Some)
+    }
+}
+
+fn parse_milestone_order(field: &'static str, raw: &str) -> Result<Vec<MilestoneId>, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(CoreError::invalid(field, "contains an empty id"));
+        }
+        let id = part.parse::<MilestoneId>()?;
+        if ids.len() >= board_core::limits::MAX_PROJECT_MILESTONES {
+            return Err(CoreError::invalid(
+                field,
+                format!(
+                    "must have at most {} ids",
+                    board_core::limits::MAX_PROJECT_MILESTONES
+                ),
+            ));
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn validate_milestone_command(command: &Command) -> Result<()> {
+    match command {
+        Command::Milestone { command } => match command {
+            Milestone::List { .. } => {}
+            Milestone::Create { name, .. } => {
+                MilestoneName::parse(name)?;
+            }
+            Milestone::Rename {
+                milestone, name, ..
+            } => {
+                parse_milestone_id(milestone)?;
+                MilestoneName::parse(name)?;
+            }
+            Milestone::Reorder {
+                order, if_order, ..
+            } => {
+                parse_milestone_order("order", order)?;
+                if let Some(raw) = if_order {
+                    parse_milestone_order("if_order", raw)?;
+                }
+            }
+            Milestone::Delete { milestone, .. } => {
+                parse_milestone_id(milestone)?;
+            }
+        },
+        Command::Task {
+            command: Task::Milestone { milestone, .. },
+        } => {
+            parse_milestone_target(milestone)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn update_task_dependencies(

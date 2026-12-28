@@ -5,8 +5,8 @@ use board_core::{
     ActivityKind, ActivitySince, AgentKind, AgentLookup, AgentName, AgentState, AttachmentId,
     BoardRef, BoardRole, BoardSlug, Color, CommentId, Cursor, DueDate, Estimate, EstimateScale,
     FieldFilter, Harness, IdempotencyKey, ItemKey, ItemSort, ItemTitle, LabelAppliesTo, LabelName,
-    LabelRef, Link, LinkFilter, MilestoneId, MilestoneName, MovePolicy, Priority, PullRequestRef,
-    RepoRef, StatusCategory, StatusName, StatusRef, Timestamp, WaitId, id::WikiPageId,
+    LabelRef, Link, LinkFilter, MovePolicy, Priority, PullRequestRef, RepoRef, StatusCategory,
+    StatusName, StatusRef, Timestamp, WaitId, id::WikiPageId,
 };
 use clap::parser::ValueSource;
 use clap::{
@@ -673,49 +673,6 @@ impl From<EstimateScaleArg> for EstimateScale {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EstimatePatch(pub(crate) Option<Estimate>);
 
-/// Positional milestone target for `task milestone`: an ID, or `none` to clear.
-#[derive(Debug, Clone)]
-pub(crate) struct MilestoneTarget(pub(crate) Option<MilestoneId>);
-
-fn parse_milestone_target(raw: &str) -> Result<MilestoneTarget, board_core::CoreError> {
-    if raw.trim().eq_ignore_ascii_case("none") {
-        Ok(MilestoneTarget(None))
-    } else {
-        raw.trim()
-            .parse::<MilestoneId>()
-            .map(|id| MilestoneTarget(Some(id)))
-    }
-}
-
-/// Comma-separated milestone IDs for `milestone reorder`.
-#[derive(Debug, Clone)]
-pub(crate) struct MilestoneOrder(pub(crate) Vec<MilestoneId>);
-
-fn parse_milestone_order(raw: &str) -> Result<MilestoneOrder, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(MilestoneOrder(Vec::new()));
-    }
-    let mut ids = Vec::new();
-    for part in trimmed.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            return Err("milestone order contains an empty ID".to_owned());
-        }
-        let id = part
-            .parse::<MilestoneId>()
-            .map_err(|error| error.to_string())?;
-        if ids.len() >= board_core::limits::MAX_PROJECT_MILESTONES {
-            return Err(format!(
-                "milestone order has more than {} IDs",
-                board_core::limits::MAX_PROJECT_MILESTONES
-            ));
-        }
-        ids.push(id);
-    }
-    Ok(MilestoneOrder(ids))
-}
-
 fn parse_estimate_patch(raw: &str) -> Result<EstimatePatch, board_core::CoreError> {
     if raw.trim().eq_ignore_ascii_case("none") {
         Ok(EstimatePatch(None))
@@ -960,8 +917,8 @@ pub(crate) enum Task {
     Milestone {
         item: String,
         /// Milestone ID (`mil_...`), or `none` to clear.
-        #[arg(value_name = "ID|none", value_parser = parse_milestone_target)]
-        milestone: MilestoneTarget,
+        #[arg(value_name = "ID|none")]
+        milestone: String,
         /// Project the task and milestone belong to.
         #[arg(long, required = true)]
         project: String,
@@ -1467,29 +1424,29 @@ pub(crate) enum Milestone {
     Create {
         project: String,
         #[arg(long)]
-        name: MilestoneName,
+        name: String,
     },
     /// Rename a milestone in a project.
     Rename {
         project: String,
-        milestone: MilestoneId,
+        milestone: String,
         #[arg(long)]
-        name: MilestoneName,
+        name: String,
     },
     /// Set the display order of a project's milestones.
     Reorder {
         project: String,
         /// Comma-separated milestone IDs in display order.
-        #[arg(long, value_name = "IDS", value_parser = parse_milestone_order)]
-        order: MilestoneOrder,
+        #[arg(long, value_name = "IDS")]
+        order: String,
         /// Require the current milestone order to match these comma-separated IDs.
-        #[arg(long, value_name = "IDS", value_parser = parse_milestone_order)]
-        if_order: Option<MilestoneOrder>,
+        #[arg(long, value_name = "IDS")]
+        if_order: Option<String>,
     },
     /// Delete a milestone from a project.
     Delete {
         project: String,
-        milestone: MilestoneId,
+        milestone: String,
         /// Detach tasks assigned to this milestone instead of refusing when tasks remain.
         #[arg(long)]
         detach: bool,

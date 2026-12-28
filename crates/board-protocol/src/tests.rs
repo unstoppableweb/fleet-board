@@ -5679,12 +5679,53 @@ fn milestone_wire_forward_compatibility_and_stored_text() {
 }
 
 #[test]
-fn frozen_pre_milestone_decoder_reads_real_milestone_payloads() {
+fn decoder_reads_milestone_payloads() {
     #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
     #[serde(rename_all = "snake_case")]
     enum FrozenEventKind {
-        ItemUpdated,
+        WikiPageCreated,
+        WikiPageUpdated,
+        BoardCreated,
+        BoardUpdated,
         BoardDeleted,
+        MemberJoined,
+        MemberLeft,
+        MemberRoleChanged,
+        BoardWatchChanged,
+        StatusCreated,
+        StatusUpdated,
+        StatusesReordered,
+        StatusDeleted,
+        RelationsChanged,
+        ColumnReranked,
+        ItemCreated,
+        ItemUpdated,
+        ItemMoved,
+        ItemBoardChanged,
+        ItemClaimed,
+        ItemReleased,
+        OwnerChanged,
+        OwnerActivity,
+        SubscribersChanged,
+        DescriptionRevisionsPurged,
+        ItemDeleted,
+        ItemCounters,
+        CommentAdded,
+        ThreadResolved,
+        ThreadReopened,
+        CommentEdited,
+        CommentDeleted,
+        CommentRevisionsPurged,
+        ReactionAdded,
+        ReactionRemoved,
+        AttachmentAdded,
+        AttachmentRemoved,
+        LabelCreated,
+        LabelUpdated,
+        LabelDeleted,
+        SettingsChanged,
+        AgentRegistered,
+        AgentUpdated,
         #[serde(other)]
         Unknown,
     }
@@ -5692,22 +5733,44 @@ fn frozen_pre_milestone_decoder_reads_real_milestone_payloads() {
     struct FrozenEventEnvelope {
         cursor: Cursor,
         seq: Seq,
+        at: Timestamp,
+        #[serde(default)]
+        actor: Option<AgentId>,
+        #[serde(default)]
+        actor_name: String,
+        #[serde(default)]
         board: Option<BoardId>,
+        #[serde(default)]
         item: Option<ItemId>,
-        kind: String,
+        kind: FrozenEventKind,
+        #[serde(default)]
+        redacted: bool,
         data: Value,
     }
     #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
     #[serde(tag = "field", rename_all = "snake_case")]
     enum FrozenItemChange {
-        Title {
-            from: String,
-            to: String,
-        },
-        ProjectId {
-            from: Option<ProjectId>,
-            to: Option<ProjectId>,
-        },
+        Priority {},
+        Estimate {},
+        Due {},
+        Status {},
+        ProjectId {},
+        ParentId {},
+        Board {},
+        Title {},
+        Description {},
+        Labels {},
+        PullRequests {},
+        Links {},
+        Subscribers {},
+        Owner {},
+        SubscriptionLevel {},
+        Dependencies {},
+        Dependents {},
+        WaitingOn {},
+        Fields {},
+        Mentions {},
+        Relations {},
         #[serde(other)]
         Unknown,
     }
@@ -5717,10 +5780,17 @@ fn frozen_pre_milestone_decoder_reads_real_milestone_payloads() {
         board_id: BoardId,
         kind: ItemKind,
         number: u64,
-        title: String,
+        title: board_core::ItemTitle,
         status_id: StatusId,
-        project_id: Option<ProjectId>,
+        rank: Rank,
         version: u64,
+        created_by: AgentRef,
+        created_at: Timestamp,
+        updated_at: Timestamp,
+        status_changed_at: Timestamp,
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+        #[serde(default)]
         fields: BTreeMap<String, String>,
     }
     #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
@@ -5780,12 +5850,13 @@ fn frozen_pre_milestone_decoder_reads_real_milestone_payloads() {
         let decoded: FrozenEventEnvelope = serde_json::from_value(wire).unwrap();
         assert_eq!(decoded.seq, seq);
         assert_eq!(decoded.cursor.seq, seq);
+        assert_eq!(decoded.at, timestamp());
+        assert_eq!(decoded.actor, Some(agent_id()));
+        assert_eq!(decoded.actor_name, agent_name().as_str());
         assert_eq!(decoded.board, Some(board_id()));
         assert_eq!(decoded.item, Some(ItemId::Project(project_id())));
-        assert_eq!(
-            serde_json::from_value::<FrozenEventKind>(Value::String(decoded.kind)).unwrap(),
-            FrozenEventKind::Unknown
-        );
+        assert!(!decoded.redacted);
+        assert_eq!(decoded.kind, FrozenEventKind::Unknown);
         assert!(decoded.data.is_object());
     }
 
@@ -5796,49 +5867,61 @@ fn frozen_pre_milestone_decoder_reads_real_milestone_payloads() {
         })),
         ..item_card()
     };
-    let updated_event = Event {
-        seq: Seq(99),
-        tag: EventTag(99),
-        at: timestamp(),
-        actor: Some(agent_id()),
-        actor_name: agent_name().to_string(),
-        actor_parent: None,
-        via: None,
-        surface: None,
-        client_session: None,
-        board: Some(board_id()),
-        item: Some(ItemId::Task(task_id())),
-        redacted: false,
-        body: EventBody::ItemUpdated {
-            item: card_with_milestone.clone(),
-            fields: vec!["milestone".to_owned()],
-            changes: Some(vec![ItemChange::MilestoneId {
-                from: None,
-                to: Some(milestone_id()),
-            }]),
-            dependency_recount_boards: Vec::new(),
-        },
-    };
-    let updated_wire =
-        serde_json::to_value(EventEnvelope::from_event(store_id(), &updated_event)).unwrap();
-    let updated: FrozenEventEnvelope = serde_json::from_value(updated_wire).unwrap();
-    assert_eq!(
-        serde_json::from_value::<FrozenEventKind>(Value::String(updated.kind)).unwrap(),
-        FrozenEventKind::ItemUpdated
-    );
-    let frozen_card: FrozenItemCard = serde_json::from_value(updated.data["item"].clone()).unwrap();
-    assert_eq!(frozen_card.id, card_with_milestone.id);
-    assert_eq!(frozen_card.board_id, card_with_milestone.board_id);
-    assert_eq!(frozen_card.kind, ItemKind::Task);
-    assert_eq!(frozen_card.number, card_with_milestone.number);
-    assert_eq!(frozen_card.title, card_with_milestone.title.as_str());
-    assert_eq!(frozen_card.status_id, card_with_milestone.status_id);
-    assert_eq!(frozen_card.project_id, Some(project_id()));
-    assert_eq!(frozen_card.version, card_with_milestone.version);
-    assert_eq!(frozen_card.fields.len(), card_with_milestone.fields.len());
-    let frozen_changes: Vec<FrozenItemChange> =
-        serde_json::from_value(updated.data["changes"].clone()).unwrap();
-    assert_eq!(frozen_changes, vec![FrozenItemChange::Unknown]);
+    for (seq, card, from, to) in [
+        (
+            Seq(99),
+            card_with_milestone.clone(),
+            None,
+            Some(milestone_id()),
+        ),
+        (Seq(100), item_card(), Some(milestone_id()), None),
+    ] {
+        let updated_event = Event {
+            seq,
+            tag: EventTag(u32::try_from(seq.0).unwrap()),
+            at: timestamp(),
+            actor: Some(agent_id()),
+            actor_name: agent_name().to_string(),
+            actor_parent: None,
+            via: None,
+            surface: None,
+            client_session: None,
+            board: Some(board_id()),
+            item: Some(ItemId::Task(task_id())),
+            redacted: false,
+            body: EventBody::ItemUpdated {
+                item: card.clone(),
+                fields: vec!["milestone".to_owned()],
+                changes: Some(vec![ItemChange::MilestoneId { from, to }]),
+                dependency_recount_boards: Vec::new(),
+            },
+        };
+        let updated_wire =
+            serde_json::to_value(EventEnvelope::from_event(store_id(), &updated_event)).unwrap();
+        let updated: FrozenEventEnvelope = serde_json::from_value(updated_wire).unwrap();
+        assert_eq!(updated.seq, seq);
+        assert_eq!(updated.at, timestamp());
+        assert_eq!(updated.kind, FrozenEventKind::ItemUpdated);
+        let frozen_card: FrozenItemCard =
+            serde_json::from_value(updated.data["item"].clone()).unwrap();
+        assert_eq!(frozen_card.id, card.id);
+        assert_eq!(frozen_card.board_id, card.board_id);
+        assert_eq!(frozen_card.kind, ItemKind::Task);
+        assert_eq!(frozen_card.number, card.number);
+        assert_eq!(frozen_card.title, card.title);
+        assert_eq!(frozen_card.status_id, card.status_id);
+        assert_eq!(frozen_card.rank, card.rank);
+        assert_eq!(frozen_card.version, card.version);
+        assert_eq!(frozen_card.created_by, card.created_by);
+        assert_eq!(frozen_card.created_at, card.created_at);
+        assert_eq!(frozen_card.updated_at, card.updated_at);
+        assert_eq!(frozen_card.status_changed_at, card.status_changed_at);
+        assert_eq!(frozen_card.project_id, Some(project_id()));
+        assert_eq!(frozen_card.fields.len(), card.fields.len());
+        let frozen_changes: Vec<FrozenItemChange> =
+            serde_json::from_value(updated.data["changes"].clone()).unwrap();
+        assert_eq!(frozen_changes, vec![FrozenItemChange::Unknown]);
+    }
 
     for reason in [
         ConflictReason::MilestoneInUse { count: 2 },
