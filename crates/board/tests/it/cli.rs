@@ -12413,6 +12413,10 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
     );
     let cleared = board.json(&["task", "milestone", &task, "none", "--project", &project])?;
     assert!(cleared["item"].get("milestone").is_none());
+    board.output(&["task", "milestone", &task, &m2, "--project", &project], 0)?;
+    let cleared_padded =
+        board.json(&["task", "milestone", &task, " none ", "--project", &project])?;
+    assert!(cleared_padded["item"].get("milestone").is_none());
     let cleared_human = String::from_utf8(
         board
             .output(

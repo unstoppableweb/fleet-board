@@ -2848,7 +2848,7 @@ fn parse_milestone_id(raw: &str) -> Result<MilestoneId, CoreError> {
 }
 
 fn parse_milestone_target(raw: &str) -> Result<Option<MilestoneId>, CoreError> {
-    if raw.eq_ignore_ascii_case("none") {
+    if raw.trim().eq_ignore_ascii_case("none") {
         Ok(None)
     } else {
         raw.parse::<MilestoneId>().map(Some)
