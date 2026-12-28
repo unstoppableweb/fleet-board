@@ -122,6 +122,45 @@ pub(crate) fn wiki_invocation() -> bool {
     false
 }
 
+pub(crate) fn milestone_invocation() -> Option<&'static str> {
+    let mut args = std::env::args_os().skip(1);
+    let mut saw_task = false;
+    while let Some(arg) = args.next() {
+        match arg.as_encoded_bytes() {
+            b"--home" | b"--as" | b"--board" | b"-b" | b"--idempotency-key" => {
+                args.next();
+            }
+            b"milestone" if saw_task => {
+                return Some(
+                    "invalid task milestone arguments. See `board task milestone --help`.",
+                );
+            }
+            b"milestone" => {
+                return Some("invalid milestone arguments. See `board milestone --help`.");
+            }
+            b"task" if !saw_task => saw_task = true,
+            b"help" if !saw_task => {
+                let first = args.next();
+                if first.as_deref() == Some(std::ffi::OsStr::new("milestone")) {
+                    return Some("invalid milestone arguments. See `board milestone --help`.");
+                }
+                if first.as_deref() == Some(std::ffi::OsStr::new("task"))
+                    && args.next().as_deref() == Some(std::ffi::OsStr::new("milestone"))
+                {
+                    return Some(
+                        "invalid task milestone arguments. See `board task milestone --help`.",
+                    );
+                }
+                return None;
+            }
+            b"--" => return None,
+            [b'-', _, ..] => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Control the board daemon.

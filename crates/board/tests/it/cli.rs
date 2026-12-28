@@ -12563,7 +12563,12 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
             }
             full.extend_from_slice(args);
             let out = board.output(&full, 64)?;
+            let stdout = String::from_utf8(out.stdout)?;
             let stderr = String::from_utf8(out.stderr)?;
+            assert!(
+                !stdout.contains(secret),
+                "refused value leaked to stdout (json={json_flag}): {stdout}"
+            );
             assert!(
                 !stderr.contains(secret),
                 "refused value leaked to stderr (json={json_flag}): {stderr}"
@@ -12576,6 +12581,145 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
                     .is_some_and(|msg| msg.contains(field)),
                 "expected field {field} in error: {stderr}"
             );
+        }
+    }
+
+    let padded_id = format!(" {missing_id} ");
+    let hidden_usage_cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec![
+                "milestone",
+                "reorder",
+                &project,
+                "--order",
+                "--private-order",
+            ],
+            "--private-order",
+        ),
+        (
+            vec!["milestone", "create", &project, "--name", "--private-name"],
+            "--private-name",
+        ),
+        (
+            vec![
+                "milestone",
+                "rename",
+                &project,
+                &missing_id,
+                "--name",
+                "--private-rename",
+            ],
+            "--private-rename",
+        ),
+        (
+            vec![
+                "milestone",
+                "delete",
+                &project,
+                "--private-delete-id",
+                "--yes",
+            ],
+            "--private-delete-id",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                "--private-target",
+                "--project",
+                &project,
+            ],
+            "--private-target",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                "none",
+                "--project",
+                "--private-project",
+            ],
+            "--private-project",
+        ),
+        (
+            vec![
+                "task",
+                "-b",
+                "mil",
+                "milestone",
+                &task,
+                "--private-scoped-flag",
+            ],
+            "--private-scoped-flag",
+        ),
+        (
+            vec!["milestone", "list", "bad-secret-project-ref"],
+            "bad-secret-project-ref",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                "bad-secret-task-ref",
+                "none",
+                "--project",
+                &project,
+            ],
+            "bad-secret-task-ref",
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                "none",
+                "--project",
+                "bad-secret-proj-ref",
+            ],
+            "bad-secret-proj-ref",
+        ),
+        (
+            vec!["milestone", "rename", &project, &padded_id, "--name", "Ok"],
+            &missing_id,
+        ),
+        (
+            vec!["milestone", "delete", &project, &padded_id, "--yes"],
+            &missing_id,
+        ),
+        (
+            vec![
+                "task",
+                "milestone",
+                &task,
+                &padded_id,
+                "--project",
+                &project,
+            ],
+            &missing_id,
+        ),
+    ];
+    for (args, secret) in &hidden_usage_cases {
+        for json_flag in [false, true] {
+            let mut full = Vec::new();
+            if json_flag {
+                full.push("--json");
+            }
+            full.extend_from_slice(args);
+            let out = board.output(&full, 64)?;
+            let stdout = String::from_utf8(out.stdout)?;
+            let stderr = String::from_utf8(out.stderr)?;
+            assert!(
+                stdout.is_empty() && !stdout.contains(secret),
+                "refused value leaked to stdout (json={json_flag}): {stdout}"
+            );
+            assert!(
+                !stderr.contains(secret),
+                "refused value leaked to stderr (json={json_flag}): {stderr}"
+            );
+            let err: Value = serde_json::from_str(&stderr)?;
+            assert_eq!(err["error"]["code"], "invalid_request");
         }
     }
 
