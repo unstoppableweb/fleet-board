@@ -258,7 +258,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
               <dd data-testid="progress-scope">{counts().scope}</dd>
             </div>
             <div>
-              <dt>Started</dt>
+              <dt class="progress-key" data-series="started">Started</dt>
               <dd data-testid="progress-started">{counts().started}</dd>
             </div>
             <div>

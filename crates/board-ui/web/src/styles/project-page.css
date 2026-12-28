@@ -119,6 +119,10 @@
   background: var(--status-completed);
 }
 
+.progress-key[data-series="started"]::before {
+  background-color: var(--status-started);
+}
+
 .burndown {
   display: flex;
   flex-direction: column;
