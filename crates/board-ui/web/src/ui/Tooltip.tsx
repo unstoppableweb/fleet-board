@@ -26,15 +26,29 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
   const [view, setView] = createSignal<Overlay | undefined>(loaded);
   let timer = 0;
   let alive = true;
+  let queued = false;
   let target: HTMLElement | undefined;
   const resolved = resolve(() => props.children);
+  const onPendingEscape = (e: KeyboardEvent): void => {
+    if (e.key === "Escape" && (!shown() || !view())) hide();
+  };
+  const clearPendingEscape = (): void => {
+    if (!queued) return;
+    queued = false;
+    document.removeEventListener("keydown", onPendingEscape, true);
+  };
   const show = (delay: number): void => {
     clearTimeout(timer);
     if (hidden?.()) return;
+    if (!queued) {
+      queued = true;
+      document.addEventListener("keydown", onPendingEscape, true);
+    }
     if (!view()) { if (loaded) setView(() => loaded); else void load().then((c) => { if (alive) setView(() => c); }, () => undefined); }
     timer = window.setTimeout(() => { if (!hidden?.()) setShown(true); }, delay);
   };
   const hide = (): void => {
+    clearPendingEscape();
     clearTimeout(timer);
     setShown(false);
   };
@@ -63,7 +77,7 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
     el.addEventListener("focus", () => el.matches(":focus-visible") && show(0));
     el.addEventListener("blur", hide);
   }
-  onCleanup(() => { alive = false; clearTimeout(timer); });
+  onCleanup(() => { clearPendingEscape(); alive = false; clearTimeout(timer); });
   return (
     <>
       {el}
