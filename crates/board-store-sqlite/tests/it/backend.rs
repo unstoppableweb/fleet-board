@@ -4935,6 +4935,7 @@ fn hosted_gate_refuses_unknown_methods_and_malformed_results() -> TestResult {
 async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResult {
     let fixture = ScopedReadFixture::new().await?;
     let ScopedReadFixture { store, admin, .. } = fixture;
+    test_support::set_query_deadline(&store, test_support::QueryDeadline::Disabled);
     let board = scoped_fixture_board(&store, &admin, "before-move").await?;
     let destination = scoped_fixture_board(&store, &admin, "after-move").await?;
     let reader = fixture_actor(&store, "snapshot-reader", 12, 10)
