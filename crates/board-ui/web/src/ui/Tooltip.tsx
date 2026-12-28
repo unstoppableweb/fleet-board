@@ -7,43 +7,36 @@
 // hidden copy that always exists) only by what its name doesn't already say:
 // an IconButton named "Close" is described by its shortcut alone, or not at
 // all. It is never re-labelled.
-import { children as resolve, createEffect, createSignal, onCleanup, Show, useContext, type JSX } from "solid-js";
-import { Portal } from "solid-js/web";
+import { children as resolve, createEffect, createSignal, onCleanup, Show, untrack, useContext, type Component, type JSX } from "solid-js";
 import { uid } from "./ids";
-import { place } from "./place";
-import { HiddenDialog, useLayer } from "./layers";
+import { HiddenDialog } from "./layers";
 import { keyLabel, shortcutKey } from "./shortcuts";
-import "./tooltip.css";
+import type { TooltipOverlayProps } from "./tooltipOverlay";
+
+type Overlay = Component<TooltipOverlayProps>;
+let loaded: Overlay | undefined;
+let pending: Promise<Overlay> | undefined;
+const load = (): Promise<Overlay> => loaded ? Promise.resolve(loaded) : (pending ??= import("./tooltipOverlay").then((m) => (loaded = m.TooltipOverlay), (e: unknown) => { pending = undefined; throw e; }));
 
 export function Tooltip(props: { label: string; shortcut?: string; testid?: string; dismissFromPage?: (event: KeyboardEvent, anchor: HTMLElement | undefined) => boolean; children: JSX.Element }): JSX.Element {
   const id = uid("tooltip");
   const descId = `${id}-description`;
-  // A child of the layer the control sits in: the pointer can rest on the tooltip, and a
-  // press there must not count as outside the popover under it.
-  const layer = useLayer();
   const hidden = useContext(HiddenDialog);
   const [shown, setShown] = createSignal(false);
-  const [pos, setPos] = createSignal<{ top: number; left: number } | null>(null);
+  const [view, setView] = createSignal<Overlay | undefined>(loaded);
   let timer = 0;
+  let alive = true;
   let target: HTMLElement | undefined;
-  let tip: HTMLDivElement | undefined;
   const resolved = resolve(() => props.children);
   const show = (delay: number): void => {
     clearTimeout(timer);
     if (hidden?.()) return;
-    timer = window.setTimeout(() => {
-      if (hidden?.()) return;
-      setShown(true);
-      queueMicrotask(() => {
-        if (!shown() || target === undefined || tip === undefined) return;
-        setPos(place(target.getBoundingClientRect(), tip.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight }, "bottom-center"));
-      });
-    }, delay);
+    if (!view()) { if (loaded) setView(() => loaded); else void load().then((c) => { if (alive) setView(() => c); }, () => undefined); }
+    timer = window.setTimeout(() => { if (!hidden?.()) setShown(true); }, delay);
   };
   const hide = (): void => {
     clearTimeout(timer);
     setShown(false);
-    setPos(null);
   };
   if (hidden) createEffect(() => { if (hidden()) hide(); });
   // Leaving the control hides it after a moment, so the pointer can cross onto the tooltip.
@@ -51,17 +44,6 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
     clearTimeout(timer);
     timer = window.setTimeout(hide, 120);
   };
-  const onKey = (e: KeyboardEvent): void => {
-    if (e.key !== "Escape" || !shown()) return;
-    // An unrelated editor or overlay owns its own key.
-    if (!props.dismissFromPage?.(e, target)) e.stopPropagation();
-    hide();
-  };
-  createEffect(() => {
-    if (!props.dismissFromPage || !shown()) return;
-    document.addEventListener("keydown", onKey, true);
-    onCleanup(() => document.removeEventListener("keydown", onKey, true));
-  });
   const el = resolved();
   const shortcutText = (): string => (props.shortcut === undefined ? "" : keyLabel(shortcutKey(props.shortcut)));
   // What the tooltip adds to the control's name: its text unless that is the name, and the shortcut.
@@ -80,34 +62,16 @@ export function Tooltip(props: { label: string; shortcut?: string; testid?: stri
     el.addEventListener("pointerleave", hideSoon);
     el.addEventListener("focus", () => el.matches(":focus-visible") && show(0));
     el.addEventListener("blur", hide);
-    el.addEventListener("keydown", onKey);
   }
-  onCleanup(() => clearTimeout(timer));
+  onCleanup(() => { alive = false; clearTimeout(timer); });
   return (
     <>
       {el}
       <span id={descId} hidden>
         {description()}
       </span>
-      <Show when={shown() && !hidden?.()}>
-        <Portal>
-          <div
-            ref={tip}
-            id={id}
-            role="tooltip"
-            data-testid={props.testid}
-            class="ui-tooltip"
-            data-ui-layer={layer}
-            data-placed={pos() === null ? undefined : "true"}
-            onPointerEnter={() => clearTimeout(timer)}
-            onPointerLeave={hide}
-            // A run-time position (docs/design/lint.md allows it).
-            style={{ top: `${pos()?.top ?? 0}px`, left: `${pos()?.left ?? 0}px` }}
-          >
-            {props.label}
-            <Show when={props.shortcut}>{(key) => <kbd class="ui-tooltip-shortcut">{keyLabel(shortcutKey(key()))}</kbd>}</Show>
-          </div>
-        </Portal>
+      <Show when={shown() && !hidden?.() ? view() : undefined}>
+        {(Overlay) => untrack(() => Overlay()({ id, target, props, cancelHide: () => clearTimeout(timer), hide }))}
       </Show>
     </>
   );
