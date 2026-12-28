@@ -520,7 +520,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     const listed = parseListedRoute(location.hash);
     if (waiting && listed?.view !== "waiting") return;
     const item = listed?.item;
-    return item?.number === props.number && (item.slug === addressBoard() || item.slug === (props.waitingSlug ?? props.slug())) ? item.attachment ?? null : undefined;
+    return item?.number === props.number && (item.slug === addressBoard() || item.slug === props.waitingSlug || item.slug === props.slug()) ? item.attachment ?? null : undefined;
   };
   let linked = controller.attachmentsEnabled ? addressedFile() ?? null : null;
   const [request, setRequest] = createSignal(linked ?? "", { equals: false });

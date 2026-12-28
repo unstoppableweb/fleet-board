@@ -701,7 +701,15 @@ export function App(): JSX.Element {
           const canList = (view: string | null): view is Exclude<ListedView, "waiting"> =>
             view === "unified" || !!c.agent && (view === "mine" ||
               (view === "favorites" || view === "favorites/projects") && !!inbox && hasFavoritesView(c.manifest));
-          const shared = { client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized };
+          const shared = {
+            client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized,
+            replaceItem(hash: string, boardId: string) {
+              replaceAddress(history.state, location.search + hash);
+              const next = route(hash);
+              if (next.unifiedItem) next.unifiedItem.boardId = boardId;
+              setCurrent(next);
+            },
+          };
           const picker = () => BoardPicker(shared);
           return (
             <Show when={inbox?.ready() ?? true} fallback={<Connecting retry={inbox?.retryBoardCheck()} />}>
@@ -721,12 +729,6 @@ export function App(): JSX.Element {
                   const View = view === "mine" || view === "unified" ? UnifiedView : FavoritesView;
                   return View({
                     ...shared, scope: view,
-                    replaceItem(hash, boardId) {
-                      replaceAddress(history.state, location.search + hash);
-                      const next = route(hash);
-                      if (next.unifiedItem) next.unifiedItem.boardId = boardId;
-                      setCurrent(next);
-                    },
                   });
                 }}
               </Show>

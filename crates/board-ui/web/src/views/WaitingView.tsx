@@ -86,7 +86,8 @@ export interface WaitingViewProps {
   client: ApiClient;
   identity: Identity;
   /** The selected item (from the address), if any. */
-  item: () => { slug: string; number: number } | null;
+  item: () => { slug: string; number: number; boardId?: string } | null;
+  replaceItem(hash: string, boardId: string): void;
   inbox: InboxUi | null;
   presence: PresenceUi | null;
   waiting: WaitingUi;
@@ -335,7 +336,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   // ---- Selection and pane ----
   const addressKey = createMemo((): string | null => {
     const item = props.item();
-    return item === null ? null : `${item.slug}#${item.number}`;
+    return item === null ? null : `${item.boardId ?? item.slug}#${item.number}`;
   });
   let after: number | null = null;
   // Each route address change is a new visit: its own address read, and only its own pick.
@@ -593,6 +594,22 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     return entry?.controller.store.board() ?? knownBoard(props.client.rpc, id) ?? live().details(id) ?? (resolve ? readBoard?.(id) : undefined);
   };
   const slugOf = (id: string) => boardDetails(id)?.slug;
+  createEffect(() => {
+    const current = pane();
+    const item = props.item();
+    if (!current || !item || (item.boardId ?? item.slug) !== current.boardId) return;
+    boardsTick();
+    const entry = entries.get(current.boardId);
+    entry?.view.board();
+    const store = entry?.controller.store;
+    const board = store?.board();
+    if (!board || store?.boardDeleted || store?.boardUnavailable || board.slug === item.slug) return;
+    const shown = parseUnifiedRoute(location.hash, "waiting")?.item;
+    if (shown?.slug !== item.slug || shown.number !== current.number || shown.number !== item.number) return;
+    const prefix = waitingItemHash(item.slug, current.number);
+    if (!location.hash.startsWith(prefix)) return;
+    props.replaceItem(waitingItemHash(board.slug, current.number) + location.hash.slice(prefix.length), board.id);
+  });
   /** Reads the list again (one read at a time; a call meanwhile is one read after it); the address item's read follows it. */
   const rereadAll = (): void => pages.refresh();
   const stream = new MultiBoardStream<BoardEntry>({

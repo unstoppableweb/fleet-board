@@ -83,7 +83,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   if (source !== "favorites/projects" && route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
     createEffect(() => {
       const path = source === "favorites" && unified
-        ? withAttachment(favoritePath(props.boardId), unified.attachment ?? null)
+        ? withAttachment(favoritePath(props.slug()), unified.attachment ?? null)
         : panelItemHash(props, "project", props.number, route?.tab, route?.attachment ?? unified?.attachment);
       relocate(withQuery(path, hashQuery(location.hash)));
     });
@@ -104,7 +104,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     }
     const source = favorite();
     const path = source
-      ? withAttachment(favoritePath(props.boardId) + (next ? `/${next}` : ""), source.attachment ?? null)
+      ? withAttachment(favoritePath(props.slug()) + (next ? `/${next}` : ""), source.attachment ?? null)
       : panelItemHash(props, "project", props.number, next, parseRoute(location.hash)?.attachment);
     const hash = withQuery(path, hashQuery(location.hash));
     if (!replace) setHash(hash);
