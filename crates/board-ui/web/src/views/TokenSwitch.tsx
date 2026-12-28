@@ -82,7 +82,7 @@ export function TokenSwitch(props: {
   return (
     <Portal>
       <div class="dialog-backdrop token-switch-backdrop" onClick={(e) => e.target === e.currentTarget && props.stay()}>
-        <div ref={box} class="dialog" role="dialog" aria-modal="true" aria-labelledby="token-switch-title" data-testid="token-switch">
+        <div ref={box} class="dialog modal-question" role="dialog" aria-modal="true" aria-labelledby="token-switch-title" data-testid="token-switch">
           <Show
             when={props.agent}
             fallback={

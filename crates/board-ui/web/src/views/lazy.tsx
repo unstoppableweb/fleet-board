@@ -51,7 +51,7 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
     let box: HTMLDivElement | undefined;
     const dismiss = (): void => { m?.cancel(); m?.restoreFocus?.(); };
     if (m !== undefined) {
-      const top = (): boolean => !document.querySelector(".prompt-host");
+      const top = (): boolean => !document.querySelector(".modal-question");
       createEffect(() => {
         if (component() !== undefined || m.hidden) return;
         failures();

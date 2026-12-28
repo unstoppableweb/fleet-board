@@ -90,7 +90,7 @@ export function UnsavedPrompt(props: {
   return (
     <Portal>
       <div class="dialog-backdrop">
-        <div ref={box} class="dialog" role="dialog" aria-modal="true" aria-labelledby="unsaved-title" data-testid="confirm">
+        <div ref={box} class="dialog modal-question" role="dialog" aria-modal="true" aria-labelledby="unsaved-title" data-testid="confirm">
           <h2 id="unsaved-title">Discard unsaved changes?</h2>
           <p data-testid="unsaved-sections">You have unsaved changes in {places().join(", ")}. Leaving discards them.</p>
           <div class="editor-actions">
