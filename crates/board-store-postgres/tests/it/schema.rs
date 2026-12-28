@@ -1695,9 +1695,15 @@ fn project_appearance_downgrade_guards() -> TestResult {
             .batch_execute(checks)
             .err()
             .ok_or_else(|| format!("downgrade accepted {name}"))?;
+        let reason = match name {
+            "postgres_schema" | "sqlite_schema" => {
+                "this step needs postgres_schema 15 and sqlite_schema 52"
+            }
+            _ => "project appearance data must be absent",
+        };
         assert_eq!(
             error.as_db_error().map(postgres::error::DbError::message),
-            Some("project appearance data must be absent"),
+            Some(reason),
             "{name}"
         );
         migrator
@@ -1729,15 +1735,29 @@ fn project_appearance_downgrade_guards() -> TestResult {
         )
     };
     let replay = |data: &str| format!("UPDATE {schema}.idempotency SET result='{data}'");
+    let created = |data| event(data).replace("'item_updated'", "'item_created'");
+    let color = r##"{"id":"prj_fixture","kind":"project","color":"#112233"}"##;
     #[rustfmt::skip]
     let cases = [
+        ("postgres_schema", format!("UPDATE {schema}.meta SET value='14' WHERE key='postgres_schema'")),
+        ("sqlite_schema", format!("UPDATE {schema}.meta SET value='51' WHERE key='sqlite_schema'")),
         ("current item", format!("UPDATE {schema}.items SET card='{card}'")),
+        ("card color", format!("UPDATE {schema}.items SET card='{color}'")),
+        ("data icon", format!("UPDATE {schema}.items SET data='{card}'")),
+        ("data color", format!("UPDATE {schema}.items SET data='{color}'")),
         ("event card", event(&format!(r#"{{"item":{card}}}"#))),
+        ("event color", event(&format!(r#"{{"item":{color}}}"#))),
+        ("created change", created(r#"{"changes":[{"field":"icon","from":"folder"}]}"#)),
         ("set change", event(r#"{"changes":[{"field":"icon","to":"folder"}]}"#)),
         ("cleared change", event(r#"{"changes":[{"field":"icon","from":"folder","to":null}]}"#)),
         ("null change", event(r#"{"changes":[{"field":"color","from":null}]}"#)),
+        ("null change target", event(r#"{"changes":[{"field":"color","to":null}]}"#)),
         ("plain replay", replay(card)),
+        ("wrapped plain replay", replay(&format!(r#"{{"item":{card}}}"#))),
+        ("direct hosted replay", replay(&format!(r#"hosted:{{"hosted_scope":{{}},"payload":{card}}}"#))),
         ("hosted replay", replay(&format!(r#"hosted:{{"hosted_scope":{{}},"payload":{{"item":{card}}}}}"#))),
+        ("legacy direct hosted replay", replay(&format!(r#"{{"hosted_scope":{{}},"payload":{card}}}"#))),
+        ("legacy hosted replay", replay(&format!(r#"{{"hosted_scope":{{}},"payload":{{"item":{card}}}}}"#))),
     ];
     for (name, sql) in cases {
         refuse(name, &sql)?;

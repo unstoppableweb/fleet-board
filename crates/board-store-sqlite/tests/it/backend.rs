@@ -17023,14 +17023,24 @@ async fn project_appearance_downgrade_guards() -> TestResult {
         )
     };
     let replay = |data: &str| format!("UPDATE idempotency SET result='{data}'");
+    let created = |data| event(data).replace("'item_updated'", "'item_created'");
+    let color = r##"{"id":"prj_fixture","kind":"project","color":"#112233"}"##;
     #[rustfmt::skip]
     let cases = [
         ("current item", "UPDATE items SET card=json_set(card,'$.icon','folder')".into()),
+        ("card color", format!("UPDATE items SET card='{color}'")),
+        ("data icon", format!("UPDATE items SET data='{card}'")),
+        ("data color", format!("UPDATE items SET data='{color}'")),
         ("event card", event(&format!(r#"{{"item":{card}}}"#))),
+        ("event color", event(&format!(r#"{{"item":{color}}}"#))),
+        ("created change", created(r#"{"changes":[{"field":"icon","from":"folder"}]}"#)),
         ("set change", event(r#"{"changes":[{"field":"icon","to":"folder"}]}"#)),
         ("cleared change", event(r#"{"changes":[{"field":"icon","from":"folder","to":null}]}"#)),
         ("null change", event(r#"{"changes":[{"field":"color","from":null}]}"#)),
+        ("null change target", event(r#"{"changes":[{"field":"color","to":null}]}"#)),
         ("plain replay", replay(card)),
+        ("wrapped plain replay", replay(&format!(r#"{{"item":{card}}}"#))),
+        ("direct hosted replay", replay(&format!(r#"{{"hosted_scope":{{}},"payload":{card}}}"#))),
         ("hosted replay", replay(&format!(r#"{{"hosted_scope":{{}},"payload":{{"item":{card}}}}}"#))),
     ];
     for (name, sql) in cases {
@@ -17044,6 +17054,7 @@ async fn project_appearance_downgrade_guards() -> TestResult {
     let version: u32 =
         Connection::open(&path)?.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(version, 51);
+    refused_44_to_43(&path, &step, "this step needs user_version 52", 51)?;
     Ok(())
 }
 
