@@ -124,8 +124,7 @@ export function GroupedList(props: {
     const back = !leaving && opener?.isConnected === false ? opener.dataset.task : undefined;
     opener = undefined;
     const shown = expanded();
-    const first = () => shown.find((group) => group.rows.length)?.rows[0];
-    const id = back ?? selected() ?? (rowFocus?.isConnected === false ? first() : undefined);
+    const id = back ?? selected();
     let target: () => HTMLElement | null | undefined;
     if (leaving) {
       target = () => layout?.querySelector<HTMLElement>('button[aria-pressed="true"]');
@@ -137,7 +136,7 @@ export function GroupedList(props: {
       const group = shown.find((entry) => entry.id === groupId);
       const current = group?.rowOrder();
       if (group !== undefined && current?.rows.includes(id)) {
-        setSelected(id);
+        if (back !== undefined) setSelected(id);
         const before = previous;
         const rows = before && (before.order === current ||
           (before.group === group.id && before.rows.length === current.rows.length && before.rows.every((row, index) => row === current.rows[index])))
@@ -152,9 +151,8 @@ export function GroupedList(props: {
         const source = shown.find((entry) => entry.id === before?.group);
         const survivors = source && new Set(source.rows);
         const index = before?.rows.indexOf(id) ?? -1;
-        const next = (before && survivors && (before.rows.find((row, at) => at > index && survivors.has(row)) ??
-          before.rows.findLast((row, at) => at < index && survivors.has(row)))) ??
-          (before && !visible().some((group) => group.id === before.group) ? first() : undefined);
+        const next = before && survivors && (before.rows.find((row, at) => at > index && survivors.has(row)) ??
+          before.rows.findLast((row, at) => at < index && survivors.has(row)));
         const header = before === undefined ? undefined : `[data-status="${CSS.escape(before.group)}"] .grouped-toggle`;
         target = next !== undefined ? () => rowElement(next) : () => (header && scroll.querySelector<HTMLElement>(header)) || scroll;
         setSelected(next);
