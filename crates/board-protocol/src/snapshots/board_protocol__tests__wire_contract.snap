@@ -217,6 +217,32 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "message": "use mark_duplicate to move an item into status sts_00000000000000000000000008",
       "retryable": false
     },
+    "milestone_in_use": {
+      "code": "conflict",
+      "details": {
+        "count": 2,
+        "reason": "milestone_in_use"
+      },
+      "message": "the milestone has 2 task(s); pass detach",
+      "retryable": false
+    },
+    "milestone_limit": {
+      "code": "conflict",
+      "details": {
+        "limit": 64,
+        "reason": "milestone_limit"
+      },
+      "message": "a project may have at most 64 milestones",
+      "retryable": false
+    },
+    "milestone_order_changed": {
+      "code": "conflict",
+      "details": {
+        "reason": "milestone_order_changed"
+      },
+      "message": "milestone order changed since it was read",
+      "retryable": false
+    },
     "name_taken": {
       "code": "conflict",
       "details": {
@@ -338,6 +364,14 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "used": 4096
       },
       "message": "daemon attachment storage full: 4096 bytes used of 8192",
+      "retryable": false
+    },
+    "task_project_changed": {
+      "code": "conflict",
+      "details": {
+        "reason": "task_project_changed"
+      },
+      "message": "the task is not in the requested project",
       "retryable": false
     },
     "too_many_attachments": {
@@ -2322,6 +2356,79 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "kind": "owner_changed",
       "seq": 18
     },
+    "project_milestone_created": {
+      "actor": "agt_00000000000000000000000000",
+      "actor_name": "protocol-agent",
+      "actor_parent": "agt_00000000000000000000000004",
+      "at": 1800000000123,
+      "board": "brd_00000000000000000000000000",
+      "cursor": "dbs_00000000000000000000000000.47.0000002f",
+      "data": {
+        "milestone": {
+          "id": "mil_00000000000000000000000000",
+          "name": "MVP",
+          "position": 1,
+          "project_id": "prj_00000000000000000000000000"
+        },
+        "project_id": "prj_00000000000000000000000000"
+      },
+      "item": "prj_00000000000000000000000000",
+      "kind": "project_milestone_created",
+      "seq": 47
+    },
+    "project_milestone_deleted": {
+      "actor": "agt_00000000000000000000000000",
+      "actor_name": "protocol-agent",
+      "actor_parent": "agt_00000000000000000000000004",
+      "at": 1800000000123,
+      "board": "brd_00000000000000000000000000",
+      "cursor": "dbs_00000000000000000000000000.50.00000032",
+      "data": {
+        "milestone_id": "mil_00000000000000000000000000",
+        "project_id": "prj_00000000000000000000000000"
+      },
+      "item": "prj_00000000000000000000000000",
+      "kind": "project_milestone_deleted",
+      "seq": 50
+    },
+    "project_milestone_renamed": {
+      "actor": "agt_00000000000000000000000000",
+      "actor_name": "protocol-agent",
+      "actor_parent": "agt_00000000000000000000000004",
+      "at": 1800000000123,
+      "board": "brd_00000000000000000000000000",
+      "cursor": "dbs_00000000000000000000000000.48.00000030",
+      "data": {
+        "milestone": {
+          "id": "mil_00000000000000000000000000",
+          "name": "Fast Follow",
+          "position": 1,
+          "project_id": "prj_00000000000000000000000000"
+        },
+        "project_id": "prj_00000000000000000000000000"
+      },
+      "item": "prj_00000000000000000000000000",
+      "kind": "project_milestone_renamed",
+      "seq": 48
+    },
+    "project_milestones_reordered": {
+      "actor": "agt_00000000000000000000000000",
+      "actor_name": "protocol-agent",
+      "actor_parent": "agt_00000000000000000000000004",
+      "at": 1800000000123,
+      "board": "brd_00000000000000000000000000",
+      "cursor": "dbs_00000000000000000000000000.49.00000031",
+      "data": {
+        "order": [
+          "mil_00000000000000000000000004",
+          "mil_00000000000000000000000000"
+        ],
+        "project_id": "prj_00000000000000000000000000"
+      },
+      "item": "prj_00000000000000000000000000",
+      "kind": "project_milestones_reordered",
+      "seq": 49
+    },
     "reaction_added": {
       "actor": "agt_00000000000000000000000000",
       "actor_name": "protocol-agent",
@@ -3131,6 +3238,16 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "name": "Protocol"
       }
     },
+    "create_project_milestone": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "create_project_milestone",
+      "params": {
+        "name": "MVP",
+        "project": "web#42"
+      }
+    },
     "create_status": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -3205,6 +3322,17 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "params": {
         "board": "web",
         "label": "Protocol"
+      }
+    },
+    "delete_project_milestone": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "delete_project_milestone",
+      "params": {
+        "detach": true,
+        "milestone": "mil_00000000000000000000000000",
+        "project": "web#42"
       }
     },
     "delete_status": {
@@ -3691,6 +3819,15 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "limit": 20
       }
     },
+    "list_project_milestones": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "list_project_milestones",
+      "params": {
+        "project": "web#42"
+      }
+    },
     "list_reactions": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -4001,6 +4138,17 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "item": "web#42"
       }
     },
+    "rename_project_milestone": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "rename_project_milestone",
+      "params": {
+        "milestone": "mil_00000000000000000000000000",
+        "name": "Fast Follow",
+        "project": "web#42"
+      }
+    },
     "reopen_thread": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -4008,6 +4156,23 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "method": "reopen_thread",
       "params": {
         "root": "cmt_0000000000000000000000000o"
+      }
+    },
+    "reorder_project_milestones": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "reorder_project_milestones",
+      "params": {
+        "if_order": [
+          "mil_00000000000000000000000000",
+          "mil_00000000000000000000000004"
+        ],
+        "order": [
+          "mil_00000000000000000000000004",
+          "mil_00000000000000000000000000"
+        ],
+        "project": "web#42"
       }
     },
     "reorder_statuses": {
@@ -4144,6 +4309,23 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "item": "web#42",
         "kind": "task",
         "level": "status"
+      }
+    },
+    "set_task_milestone": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "set_task_milestone",
+      "params": {
+        "if_owner": {
+          "id": "agt_00000000000000000000000000",
+          "name": "protocol-agent"
+        },
+        "if_status": "In Progress",
+        "if_version": 5,
+        "milestone": "mil_00000000000000000000000000",
+        "project": "prj_00000000000000000000000000",
+        "task": "web#42"
       }
     },
     "set_waiting": {
@@ -5094,6 +5276,19 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "replayed": false
       }
     },
+    "create_project_milestone": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "milestone": {
+          "id": "mil_00000000000000000000000000",
+          "name": "MVP",
+          "position": 1,
+          "project_id": "prj_00000000000000000000000000"
+        },
+        "replayed": false
+      }
+    },
     "create_status": {
       "ok": true,
       "result": {
@@ -5198,6 +5393,14 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "ok": true,
       "result": {
         "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "replayed": false
+      }
+    },
+    "delete_project_milestone": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "milestone_id": "mil_00000000000000000000000000",
         "replayed": false
       }
     },
@@ -6815,6 +7018,32 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         ]
       }
     },
+    "list_project_milestones": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "milestones": [
+          {
+            "counts": {
+              "completed": 1,
+              "scope": 3,
+              "started": 1
+            },
+            "milestone": {
+              "id": "mil_00000000000000000000000000",
+              "name": "MVP",
+              "position": 1,
+              "project_id": "prj_00000000000000000000000000"
+            }
+          }
+        ],
+        "unassigned": {
+          "completed": 0,
+          "scope": 2,
+          "started": 1
+        }
+      }
+    },
     "list_reactions": {
       "ok": true,
       "result": {
@@ -7765,6 +7994,19 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "replayed": false
       }
     },
+    "rename_project_milestone": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "milestone": {
+          "id": "mil_00000000000000000000000000",
+          "name": "Fast Follow",
+          "position": 1,
+          "project_id": "prj_00000000000000000000000000"
+        },
+        "replayed": false
+      }
+    },
     "reopen_thread": {
       "ok": true,
       "result": {
@@ -7811,6 +8053,27 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           ],
           "surface": "web"
         }
+      }
+    },
+    "reorder_project_milestones": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "milestones": [
+          {
+            "id": "mil_00000000000000000000000004",
+            "name": "MVP",
+            "position": 1,
+            "project_id": "prj_00000000000000000000000000"
+          },
+          {
+            "id": "mil_00000000000000000000000000",
+            "name": "MVP",
+            "position": 2,
+            "project_id": "prj_00000000000000000000000000"
+          }
+        ],
+        "replayed": false
       }
     },
     "reorder_statuses": {
@@ -8104,6 +8367,63 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "labels": [
             "lbl_00000000000000000000000000"
           ],
+          "number": 42,
+          "open_child_count": 1,
+          "owner": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "owner_active_at": 1799999950000,
+          "parent_id": "tsk_00000000000000000000000008",
+          "priority": "high",
+          "project_id": "prj_00000000000000000000000000",
+          "rank": "a0",
+          "status_category": "active",
+          "status_changed_at": 1800000000000,
+          "status_id": "sts_00000000000000000000000008",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_00000000000000000000000004"
+          ],
+          "title": "Ship the protocol",
+          "updated_at": 1800000000123,
+          "version": 5
+        },
+        "replayed": false
+      }
+    },
+    "set_task_milestone": {
+      "ok": true,
+      "result": {
+        "created": false,
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "item": {
+          "attachment_count": 2,
+          "board_id": "brd_00000000000000000000000000",
+          "child_count": 1,
+          "claimed_at": 1799999950000,
+          "comment_count": 2,
+          "created_at": 1799999900000,
+          "created_by": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "due": "2026-11-20",
+          "estimate": 3,
+          "fields": {
+            "brief": "docs/brief.md",
+            "fleet.session": "ses_abc123"
+          },
+          "id": "tsk_0000000000000000000000000g",
+          "key": "release/42",
+          "kind": "task",
+          "labels": [
+            "lbl_00000000000000000000000000"
+          ],
+          "milestone": {
+            "id": "mil_00000000000000000000000000",
+            "name": "MVP"
+          },
           "number": 42,
           "open_child_count": 1,
           "owner": {
@@ -8588,6 +8908,10 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "has_children",
         "no_status_in_category",
         "has_tasks",
+        "milestone_in_use",
+        "milestone_limit",
+        "milestone_order_changed",
+        "task_project_changed",
         "slug_taken",
         "slug_reserved",
         "too_many_aliases",
@@ -8639,6 +8963,10 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "label_created",
         "label_updated",
         "label_deleted",
+        "project_milestone_created",
+        "project_milestone_renamed",
+        "project_milestones_reordered",
+        "project_milestone_deleted",
         "settings_changed",
         "agent_registered",
         "agent_updated",
@@ -8737,7 +9065,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "list.newest_first",
         "wait.target_expired",
         "item.resolve_refs",
-        "favorites.v1"
+        "favorites.v1",
+        "project.milestones"
       ],
       "limits": {
         "attachment_board_quota_bytes": 4294967296,
@@ -8868,7 +9197,13 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "react",
         "unreact",
         "list_reactions",
-        "get_comment"
+        "get_comment",
+        "list_project_milestones",
+        "create_project_milestone",
+        "rename_project_milestone",
+        "reorder_project_milestones",
+        "delete_project_milestone",
+        "set_task_milestone"
       ],
       "reactions": [
         "+1",

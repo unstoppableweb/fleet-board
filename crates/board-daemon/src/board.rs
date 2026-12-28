@@ -1228,6 +1228,17 @@ impl Board {
                 !matches!(name.as_str(), "favorite" | "unfavorite" | "list_favorites")
             });
         }
+        if !self.store.supports_milestones() {
+            manifest
+                .features
+                .retain(|n| n != feature::PROJECT_MILESTONES);
+            manifest
+                .methods
+                .retain(|n| !MILESTONE_METHODS.contains(&n.as_str()));
+            manifest
+                .conflict_reasons
+                .retain(|r| !MILESTONE_CONFLICTS.contains(&r.as_str()));
+        }
         manifest
             .methods
             .retain(|name| !self.gaps.methods.contains(&name.as_str()));
@@ -1236,6 +1247,11 @@ impl Board {
             .retain(|name| !self.gaps.features.contains(&name.as_str()));
         if !manifest.has_feature(feature::FAVORITES) {
             manifest.events.retain(|kind| kind != "favorites_changed");
+        }
+        if !manifest.has_feature(feature::PROJECT_MILESTONES) {
+            manifest
+                .events
+                .retain(|k| !MILESTONE_EVENTS.contains(&k.as_str()));
         }
         if !manifest.has_feature(feature::ATTACHMENTS) {
             manifest
@@ -2623,6 +2639,9 @@ impl Board {
             board_store::favorite_owner(actor).map_err(map_store_error)?;
             return self.require_favorites();
         }
+        if MILESTONE_METHODS.contains(&body.name()) {
+            self.require_milestones()?;
+        }
         if actor.is_local_admin() {
             if matches!(body.name(), "get_settings" | "set_settings")
                 || matches!(body, RequestBody::ReactivateWait(params) if params.wait.is_some())
@@ -2638,6 +2657,7 @@ impl Board {
                         | RequestBody::GetItem(_)
                         | RequestBody::ResolveItems(_)
                         | RequestBody::ListComments(_)
+                        | RequestBody::ListProjectMilestones(_)
                 )
             {
                 return Ok(());
@@ -2790,6 +2810,32 @@ impl Board {
                 "favorites are not supported by this store",
             ))
         }
+    }
+
+    async fn resolve_project(&self, reference: &ItemRef) -> Result<ProjectId, ApiError> {
+        let item = if let Some(member) = board_store::write_scope::agent() {
+            let id = self
+                .store
+                .resolve_item_for_member(reference, member)
+                .await
+                .map_err(|error| map_hosted_read_error(error, "item"))?;
+            board_store::write_scope::record_item(reference.clone(), id);
+            check_item_kind(id, Some(ItemKind::Project))?
+        } else {
+            self.item_of_kind(reference, Some(ItemKind::Project))
+                .await?
+        };
+        match item {
+            ItemId::Project(id) => Ok(id),
+            ItemId::Task(_) => Err(ApiError::invalid_request("expected a project item")),
+        }
+    }
+
+    fn require_milestones(&self) -> Result<(), ApiError> {
+        self.store
+            .supports_milestones()
+            .then_some(())
+            .ok_or_else(|| ApiError::store_unsupported("project milestones"))
     }
 
     async fn dispatch_body(
@@ -3514,6 +3560,82 @@ impl Board {
                     .await
                     .map_err(map_store_error)?;
                 value(&serde_json::json!({"cursor":written.cursor,"replayed":written.replayed}))
+            }
+            RequestBody::ListProjectMilestones(params) => {
+                let member = self.hosted_read_member(&ctx.actor);
+                let project = self.activity_project(&params.project, &ctx.actor).await?;
+                let snapshot = self
+                    .store
+                    .list_project_milestones(project, member)
+                    .await
+                    .map_err(|error| map_read_error(member, error, "item"))?;
+                value(&rpc::ProjectMilestonesResult {
+                    milestones: snapshot.value.milestones,
+                    unassigned: snapshot.value.unassigned,
+                    cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::CreateProjectMilestone(params) => {
+                let project = self.resolve_project(&params.project).await?;
+                milestone_written(
+                    self.store
+                        .create_project_milestone(ctx, project, params.name)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::RenameProjectMilestone(params) => {
+                let project = self.resolve_project(&params.project).await?;
+                milestone_written(
+                    self.store
+                        .rename_project_milestone(ctx, project, params.milestone, params.name)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::ReorderProjectMilestones(params) => {
+                let project = self.resolve_project(&params.project).await?;
+                milestones_written(
+                    self.store
+                        .reorder_project_milestones(ctx, project, params.order, params.if_order)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::DeleteProjectMilestone(params) => {
+                let project = self.resolve_project(&params.project).await?;
+                milestone_deleted(
+                    &self
+                        .store
+                        .delete_project_milestone(ctx, project, params.milestone, params.detach)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::SetTaskMilestone(params) => {
+                let (ItemId::Task(task), [_, if_status]) = self
+                    .prepare_transition(
+                        &params.task,
+                        Some(ItemKind::Task),
+                        [None, params.if_status.as_ref()],
+                    )
+                    .await?
+                else {
+                    return Err(ApiError::invalid_request("expected a task item"));
+                };
+                let project = self.resolve_project(&params.project).await?;
+                let pre = Precondition {
+                    if_version: params.if_version,
+                    if_status,
+                    if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                };
+                item_written(
+                    self.store
+                        .set_task_milestone(ctx, task, project, params.milestone, pre)
+                        .await
+                        .map_err(map_store_error)?,
+                    false,
+                )
             }
             RequestBody::SetOwner(params) => {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
@@ -6416,6 +6538,13 @@ pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Targ
         RequestBody::CreateLabel(params) => return Target::Board(params.board.clone()),
         RequestBody::UpdateLabel(params) => return Target::Board(params.board.clone()),
         RequestBody::DeleteLabel(params) => return Target::Board(params.board.clone()),
+        RequestBody::CreateProjectMilestone(params) => &params.project,
+        RequestBody::RenameProjectMilestone(params) => &params.project,
+        RequestBody::ReorderProjectMilestones(params) => &params.project,
+        RequestBody::DeleteProjectMilestone(params) => &params.project,
+        RequestBody::SetTaskMilestone(params) => {
+            return Target::Relation(params.task.clone(), params.project.clone());
+        }
         RequestBody::WatchBoard(params) => return Target::Board(params.board.clone()),
         RequestBody::UnwatchBoard(params) => return Target::Board(params.board.clone()),
         RequestBody::CreateItem(params) => return Target::Board(params.board.clone()),
@@ -6484,6 +6613,7 @@ pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Targ
         | RequestBody::ListMembers(_)
         | RequestBody::ListStatuses(_)
         | RequestBody::ListLabels(_)
+        | RequestBody::ListProjectMilestones(_)
         | RequestBody::ListItems(_)
         | RequestBody::FindItems(_)
         | RequestBody::MentionsOf(_)
@@ -6591,6 +6721,7 @@ fn gap_label(method: &str) -> &'static str {
         "send_message" | "list_inbox" | "read_messages" | "mark_read" | "inbox_counts"
         | "inbox_after" => "inbox",
         "favorite" | "unfavorite" | "list_favorites" => "the favorites API",
+        m if MILESTONE_METHODS.contains(&m) => "project milestones",
         "repoint_fleet_channel" => "fleet repoint",
         "resolve_items" => "item reference resolution",
         "find_items" | "query_items" | "get_unified_column" | "parse_filter" => "item queries",
@@ -7349,6 +7480,56 @@ fn claimed_written(
     })
 }
 
+const MILESTONE_METHODS: [&str; 6] = [
+    "list_project_milestones",
+    "create_project_milestone",
+    "rename_project_milestone",
+    "reorder_project_milestones",
+    "delete_project_milestone",
+    "set_task_milestone",
+];
+const MILESTONE_EVENTS: [&str; 4] = [
+    "project_milestone_created",
+    "project_milestone_renamed",
+    "project_milestones_reordered",
+    "project_milestone_deleted",
+];
+const MILESTONE_CONFLICTS: [&str; 4] = [
+    "milestone_in_use",
+    "milestone_limit",
+    "milestone_order_changed",
+    "task_project_changed",
+];
+
+fn milestone_written(written: Written<board_core::ProjectMilestone>) -> Result<Value, ApiError> {
+    value(&rpc::ProjectMilestoneWritten {
+        milestone: written.value,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+    })
+}
+
+fn milestones_written(
+    written: Written<Vec<board_core::ProjectMilestone>>,
+) -> Result<Value, ApiError> {
+    value(&rpc::ProjectMilestonesWritten {
+        milestones: written.value,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+    })
+}
+
+fn milestone_deleted(written: &Written<board_core::MilestoneId>) -> Result<Value, ApiError> {
+    value(&rpc::ProjectMilestoneDeleted {
+        milestone_id: written.value,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+    })
+}
+
 fn favorite_ack(written: &Written<()>) -> Result<Value, ApiError> {
     value(&rpc::MutationAck {
         cursor: written.cursor,
@@ -7419,6 +7600,11 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
             })
         }
         "create_label" | "update_label" => label_written(restored(stored)?),
+        "create_project_milestone" | "rename_project_milestone" => {
+            milestone_written(restored(stored)?)
+        }
+        "reorder_project_milestones" => milestones_written(restored(stored)?),
+        "delete_project_milestone" => milestone_deleted(&restored(stored)?),
         "favorite" | "unfavorite" => favorite_ack(&restored(stored)?),
         "delete_label" | "leave_board" => {
             let written = restored::<()>(stored)?;
@@ -7509,6 +7695,7 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
         "move_item_board" => item_board_written(restored::<board_core::ItemBoardMoved>(stored)?),
         "set_waiting" => wait_written(restored(stored)?),
         "set_owner"
+        | "set_task_milestone"
         | "clear_waiting"
         | "reactivate_wait"
         | "add_subscribers"

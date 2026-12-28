@@ -65,6 +65,7 @@ string_schema! {
     crate::MessageBody => "A markdown message body, at most 16 KiB.";
     crate::StatusName => "A status name: 1-80 characters on one line.";
     crate::LabelName => "A label name: one line, at most 64 characters, no commas.";
+    crate::MilestoneName => "A milestone name: 1-80 characters on one line.";
     crate::Color => "A CSS hex color: `#rgb` or `#rrggbb`.";
     crate::RepoRef => "A GitHub repository: `owner/repo`.";
     crate::PullRequestRef => "A pull request: `owner/repo#number` or its GitHub URL.";

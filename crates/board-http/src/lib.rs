@@ -1674,6 +1674,7 @@ async fn read_scope(
         Call::ListComments(params) => return item(&params.item),
         Call::ListAttachments(params) => return item(&params.item),
         Call::ListReactions(params) => return item(&params.item),
+        Call::ListProjectMilestones(params) => return item(&params.project),
         _ => return None,
     };
     let store = board.store();
