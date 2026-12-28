@@ -51,12 +51,13 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
     let box: HTMLDivElement | undefined;
     const dismiss = (): void => { m?.cancel(); m?.restoreFocus?.(); };
     if (m !== undefined) {
+      const top = (): boolean => !document.querySelector(".prompt-host");
       createEffect(() => {
         if (component() !== undefined || m.hidden) return;
         failures();
-        if (box && !box.contains(document.activeElement)) box.focus();
+        if (top() && box && !box.contains(document.activeElement)) box.focus();
         const onKey = (e: KeyboardEvent): void => {
-          if (isComposing(e)) return;
+          if (isComposing(e) || !top()) return;
           if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); dismiss(); }
           else if (!box?.contains(document.activeElement)) { e.preventDefault(); e.stopImmediatePropagation(); box?.focus(); }
           else if (e.key === "Tab" && box) { e.stopImmediatePropagation(); wrapTab(e, box); }

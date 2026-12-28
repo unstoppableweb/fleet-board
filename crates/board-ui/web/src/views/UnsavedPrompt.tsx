@@ -14,7 +14,7 @@
 // before a dialog's document one).
 import { createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
-import { enterModal, isTopModal } from "./modalStack";
+import { enterModal, focusUnderlyingModal, isTopModal } from "./modalStack";
 import { discardDrafts, navigateAnyway, onDraftsChanged, unsavedPlaces, type Leave } from "../navGuard";
 
 export function UnsavedPrompt(props: {
@@ -24,7 +24,7 @@ export function UnsavedPrompt(props: {
   close: () => void;
 }): JSX.Element {
   let box: HTMLDivElement | undefined;
-  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
   let restoreFocus: (() => void) | undefined = () => {
     if (opener?.isConnected) opener.focus();
   };
@@ -40,7 +40,8 @@ export function UnsavedPrompt(props: {
     else navigateAnyway(to);
   };
   const close = (pending: Leave, keepEditing: boolean): void => {
-    if (pending.focusOnCancel) restoreFocus = keepEditing ? pending.focusOnCancel : undefined;
+    if (keepEditing) restoreFocus = pending.focusOnCancel ?? (() => (opener?.isConnected ? opener.focus() : focusUnderlyingModal(box)));
+    else if (pending.focusOnCancel) restoreFocus = undefined;
     props.close();
   };
   const keepEditing = (): void => close(props.leave, true);

@@ -16,7 +16,7 @@
 // before a dialog's document one).
 import { createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
-import { enterModal, isTopModal } from "./modalStack";
+import { enterModal, focusUnderlyingModal, isTopModal } from "./modalStack";
 import type { Agent } from "../api/types";
 import { redactText } from "../safeLinks";
 import { agentLabel } from "../store/agents";
@@ -41,8 +41,10 @@ export function TokenSwitch(props: {
   const opener = document.activeElement;
   const trigger = opener?.querySelector(".preview-info") && document.querySelector<HTMLElement>('.preview [aria-expanded="true"]');
   onCleanup(() => {
-    const target = opener instanceof HTMLElement && opener.isConnected ? opener : trigger;
-    if (target?.isConnected && (document.activeElement === document.body || box?.contains(document.activeElement))) target.focus({ preventScroll: true });
+    const target = opener instanceof HTMLElement && opener !== document.body && opener.isConnected ? opener : trigger;
+    if (document.activeElement !== document.body && !box?.contains(document.activeElement)) return;
+    if (target?.isConnected) target.focus({ preventScroll: true });
+    else focusUnderlyingModal(box);
   });
   const [armed, setArmed] = createSignal(false);
   const arming = setTimeout(() => setArmed(true), ARM_MS);

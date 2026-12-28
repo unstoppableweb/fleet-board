@@ -25,13 +25,14 @@ export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; readOn
   onCleanup(() => queueMicrotask(() => {
     if (document.activeElement === document.body) document.querySelector<HTMLElement>(`[data-task="${CSS.escape(task)}"]`)?.focus();
   }));
-  const submit = (): void => { if (!props.hidden && !props.readOnly) props.confirm(message()); };
-  createEffect(() => { if (!props.hidden) text?.focus(); });
-  keepFocusOnChange(() => props.readOnly, (element) => form?.contains(element) === true, () => props.hidden ? undefined : text);
+  const top = (): boolean => { const d = document.querySelectorAll('[aria-modal="true"]'); return d[d.length - 1] === form; };
+  const submit = (): void => { if (!props.hidden && !props.readOnly && top()) props.confirm(message()); };
+  createEffect(() => { if (!props.hidden && top()) text?.focus(); });
+  keepFocusOnChange(() => props.readOnly, (element) => form?.contains(element) === true, () => props.hidden || !top() ? undefined : text);
   return (
     <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden}>
       <form ref={(el) => countEdits((form = el))} class="dialog" role="dialog" aria-modal={props.hidden ? undefined : "true"} aria-labelledby="drop-message-title" data-testid="drop-message" onSubmit={(e) => { e.preventDefault(); submit(); }} onKeyDown={(e) => {
-        if (props.hidden) return;
+        if (props.hidden || !top()) return;
         if (e.key === "Escape") { e.preventDefault(); props.cancel(); }
         else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit(); }
         else if (e.key === "Tab" && form) wrapTab(e, form);
