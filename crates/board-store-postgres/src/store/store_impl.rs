@@ -1287,7 +1287,7 @@ impl Store for PgStore {
         self.write_gated(
             &ctx,
             (board, path, markdown, limits),
-            move |c, ctx, _| wiki::authorize_write_gate(c, ctx, board, "wiki.create"),
+            Some((board, "wiki.create")),
             wiki::create_wiki_page,
         )
         .await
@@ -1310,7 +1310,7 @@ impl Store for PgStore {
         self.write_gated(
             &ctx,
             (board, page, expected_revision, markdown, limits),
-            move |c, ctx, _| wiki::authorize_write_gate(c, ctx, board, "wiki.update"),
+            Some((board, "wiki.update")),
             wiki::update_wiki_page,
         )
         .await
@@ -1333,7 +1333,7 @@ impl Store for PgStore {
         self.write_gated(
             &ctx,
             (board, page, expected_revision, suffix, limits),
-            move |c, ctx, _| wiki::authorize_write_gate(c, ctx, board, "wiki.append"),
+            Some((board, "wiki.append")),
             wiki::append_wiki_page,
         )
         .await

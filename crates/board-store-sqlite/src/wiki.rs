@@ -67,9 +67,7 @@ pub(crate) fn authorize(
     ctx: &WriteCtx,
     board: BoardId,
     method: &str,
-    now: Timestamp,
 ) -> Result<()> {
-    db::authorize_actor(conn, &ctx.actor, now)?;
     if ctx.actor.is_local_admin() {
         db::one::<Board>(conn, "boards", board, "board")?;
     } else {

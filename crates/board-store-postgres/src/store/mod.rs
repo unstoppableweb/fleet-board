@@ -28,7 +28,7 @@ use std::{
 
 use crate::lock::WriteFence;
 
-use board_core::{Cursor, Event, StoreId};
+use board_core::{BoardId, Cursor, Event, StoreId};
 use board_store::{FeedMessage, StoreError, WriteCtx, Written};
 use postgres::{
     Config, IsolationLevel, Socket,
@@ -665,17 +665,15 @@ impl PgStore {
         I: Clone + Send + 'static,
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_gated(ctx, input, |_, _, _| Ok(()), f).await
+        self.write_gated(ctx, input, None, f).await
     }
 
-    /// Runs one write transaction with a pre-replay authorization gate.
+    /// Runs one write transaction with an optional wiki gate before replay.
     async fn write_gated<I, T>(
         &self,
         ctx: &WriteCtx,
         input: I,
-        gate: impl Fn(&mut Conn<'_, '_>, &WriteCtx, board_core::Timestamp) -> Result<()>
-        + Send
-        + 'static,
+        wiki_gate: Option<(BoardId, &'static str)>,
         f: impl Fn(&mut Mutation<'_, '_>, I) -> Result<T> + Send + 'static,
     ) -> Result<Written<T>>
     where
@@ -706,7 +704,7 @@ impl PgStore {
                     context,
                     (&fence, &lp, &read_watches, &redaction, recovery),
                     || db::clock_override(&clock),
-                    |c, ctx, now| gate(c, ctx, now),
+                    wiki_gate,
                     |m| f(m, input.clone()),
                 )
             })
