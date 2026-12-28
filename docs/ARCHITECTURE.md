@@ -7048,22 +7048,24 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 168,359 B together
-  (168,259 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 168,406 B together
+  (168,306 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   The item panel preloads its store, controller and thread state as the
   static `itemState.js` chunk.
   Two more budgets guard growth: each lazy chunk stays within 40,960 B,
-  and the total JS and CSS stays at or below 394,356 B (about 385.1 KB)
+  and the total JS and CSS stays at or below 394,661 B (about 385.4 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The first-load trim measured 394,256 B total and 167,685 B task content
-  against main's 392,144 B total, with 100 B of room in the cap.
+  The first-load trim measured 394,561 B total and 167,713 B task content
+  against main's 392,556 B total, with 100 B of room in the cap.
+  Hiding empty list sections measured 392,556 B total against main's
+  392,144 B, with 100 B of room in the cap.
   The filter page-error change measured 392,159 B total against main's
-  392,063 B, with 100 B of room in the cap.
+  392,063 B.
   The sidebar builds before and after the appearance merge measured
   384,275 B and 389,523 B total, with 166,877 B and 167,272 B task content.
   The lists, inbox and search board marks build measured 391,968 B total,

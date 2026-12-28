@@ -33,6 +33,7 @@ export function GroupedList(props: {
   groupOf: (id: string) => string | undefined;
   board?: (card: ItemCard) => { slug: string; name: string } | undefined;
   status?: (card: ItemCard) => { name: string; color?: string | undefined; note?: string | undefined } | undefined;
+  keepEmpty: (id: string) => boolean;
   footer?: (group: ListGroup) => JSX.Element;
   onOrder: (order: (() => Iterable<string>) | undefined) => void;
   item: () => string | number | null;
@@ -63,7 +64,7 @@ export function GroupedList(props: {
     if (scroll.firstElementChild) observer.observe(scroll.firstElementChild);
     const focusIn = ({ target }: FocusEvent): void => {
       focusEpoch += 1;
-      rowFocus = target instanceof HTMLElement && target.matches("[data-task]") && scroll.contains(target) ? target : undefined;
+      rowFocus = target instanceof HTMLElement && target.matches("[data-task], .grouped-toggle, .list-more") && scroll.contains(target) ? target : undefined;
     };
     const focusOut = ({ target }: FocusEvent): void => {
       if (target !== rowFocus) return;
@@ -79,7 +80,8 @@ export function GroupedList(props: {
     });
   });
 
-  const expanded = createMemo(() => props.groups().filter((group) => !closed().has(group.id)));
+  const visible = createMemo(() => props.groups().filter((group) => group.rows.length || props.keepEmpty(group.id)));
+  const expanded = createMemo(() => visible().filter((group) => !closed().has(group.id)));
   function* order(): Iterable<string> {
     for (const group of expanded()) yield* group.rows;
   }
@@ -121,14 +123,16 @@ export function GroupedList(props: {
     if (!leaving && props.item() !== null) return;
     const back = !leaving && opener?.isConnected === false ? opener.dataset.task : undefined;
     opener = undefined;
+    const shown = expanded();
     const id = back ?? selected();
     let target: () => HTMLElement | null | undefined;
     if (leaving) {
       target = () => layout?.querySelector<HTMLElement>('button[aria-pressed="true"]');
+    } else if (id === undefined) {
+      previous = undefined;
+      target = () => scroll;
     } else {
-      if (id === undefined) { previous = undefined; return; }
       const groupId = props.groupOf(id);
-      const shown = expanded();
       const group = shown.find((entry) => entry.id === groupId);
       const current = group?.rowOrder();
       if (group !== undefined && current?.rows.includes(id)) {
@@ -200,7 +204,7 @@ export function GroupedList(props: {
         key,
         scope: "board",
         label,
-        when: () => props.keyboard() && rowFocus === document.activeElement,
+        when: () => props.keyboard() && rowFocus?.dataset.task !== undefined && rowFocus === document.activeElement,
         run: () => {
           const id = rowFocus?.dataset.task;
           if (id === undefined) return;
@@ -219,7 +223,7 @@ export function GroupedList(props: {
       {props.empty}
       <GroupedRows
         testid="list-view"
-        groups={props.groups()}
+        groups={visible()}
         card={props.card}
         label={props.label}
         board={props.board}
@@ -287,6 +291,8 @@ export default function ListView(props: {
   ctx: BoardCtx;
   viewKey: string;
   statuses: () => readonly Status[];
+  category: StatusCategory | "";
+  keepEmpty: (id: string) => boolean;
   onOrder: (order: (() => Iterable<string>) | undefined) => void;
   open: (number: number) => void;
   item: () => number | null;
@@ -314,6 +320,12 @@ export default function ListView(props: {
       viewKey={props.viewKey}
       ariaLabel={ctx.kind === "project" ? "Project list" : "Task list"}
       groups={groups}
+      keepEmpty={(id) => {
+        ctx.view.column(id);
+        return props.keepEmpty(id) ||
+          (ctx.filterHasMore?.(id) === undefined && (!props.category || ctx.store.status(id)?.category === props.category) &&
+            (ctx.store.hasMore(id) || ctx.store.pageError(id)));
+      }}
       card={(id) => { ctx.view.card(id); return ctx.store.card(id); }}
       label={(id) => { ctx.view.labels(); return ctx.store.label(id); }}
       href={(card) => itemHash(ctx.slug(), ctx.kind, card.number)}

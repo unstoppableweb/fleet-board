@@ -803,6 +803,8 @@ export function BoardView(props: {
     setStaleFilter(0);
     searchField?.focus();
   };
+  const keepEmpty = (id: StatusId): boolean => !loaded() || !!error() ||
+    (filterVersion(), serverFilterEnabled ? filtering() && !boardFilter?.complete(id) : !!query().trim() && !queryFilter());
   const noMatches = createMemo(() =>
     loaded() && !deleted() && !unavailable() && !outOfSync() && !reloading() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
     columnIds().length > 0 && columnIds().every((c) => c.empty())
@@ -1121,7 +1123,7 @@ export function BoardView(props: {
       >
         <Show when={!deleted() && !unavailable()}>
           <Show when={listKey()} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} canCreate={canCreate()} />}</For>} keyed>
-            {(key) => <ListView ctx={ctx} viewKey={key} statuses={shownStatuses} onOrder={(order) => setListOrder(() => order)} open={openItem} item={props.item} keyboard={layoutAvailable} />}
+            {(key) => <ListView ctx={ctx} viewKey={key} statuses={statuses} category={categoryFilter()} keepEmpty={keepEmpty} onOrder={(order) => setListOrder(() => order)} open={openItem} item={props.item} keyboard={layoutAvailable} />}
           </Show>
         </Show>
       </main>

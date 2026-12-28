@@ -128,6 +128,10 @@ export abstract class GroupedFilterController {
     return this.currentError;
   }
 
+  complete(group: string): boolean {
+    return this.loaded && !this.pagingGroup(group) && !this.hasMore(group) && this.groupError(group) === undefined;
+  }
+
   idsFor(group: string): readonly string[] {
     return this.groups.get(group)?.ids ?? [];
   }

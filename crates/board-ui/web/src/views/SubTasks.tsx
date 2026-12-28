@@ -366,10 +366,16 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
     return (card.labels ?? []).map((id) => catalog.find((label) => label.id === id)).filter((label): label is Label => label !== undefined);
   };
 
+  const showSection = () => rows().length > 0 || state() !== "loaded" || adding();
+  let section!: HTMLDivElement;
+  keepFocusOnChange(() => [showSection(), rows()], (element) =>
+    section?.contains(element) === true && !element.closest('[data-testid="subtasks-error"]'),
+    () => addButton?.disabled ? section.closest<HTMLElement>("#item-panel") ?? undefined : addButton);
   return (
-    <section class="item-section sub-tasks" aria-labelledby="item-subtasks-head" data-testid="subtasks-section" data-done={done()} data-total={total()}>
+    <div ref={section} class="sub-tasks" classList={{ "item-section": showSection() }} role={showSection() ? "region" : undefined}
+      aria-labelledby={showSection() ? "item-subtasks-head" : undefined} data-testid="subtasks-section" data-done={done()} data-total={total()}>
       <div class="section-head">
-        <h3 id="item-subtasks-head">
+        <Show when={showSection()}><h3 id="item-subtasks-head">
           <button ref={toggle} type="button" class="sub-tasks-toggle" data-testid="subtasks-toggle" aria-expanded={!collapsed()} onClick={() => setCollapsed(!collapsed())}>
             Sub-tasks
             <Show when={total() > 0 && done() === undefined}>
@@ -389,7 +395,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
               </span>
             </Show>
           </button>
-        </h3>
+        </h3></Show>
         <span class="spacer" />
         <Show when={anyDone()}>
           <Button variant="ghost" size="sm" testid="subtasks-hide-done" onClick={toggleHideDone}>
@@ -509,6 +515,6 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
           </ConfirmDialog>
         )}
       </Show>
-    </section>
+    </div>
   );
 }
