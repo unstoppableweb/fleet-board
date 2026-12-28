@@ -12699,6 +12699,102 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
             ],
             &missing_id,
         ),
+        (
+            vec!["task", "help", "milestone", "secret-task-help"],
+            "secret-task-help",
+        ),
+        (
+            vec!["help", "milestone", "secret-help-top"],
+            "secret-help-top",
+        ),
+        (
+            vec!["help", "task", "milestone", "secret-help-task"],
+            "secret-help-task",
+        ),
+        (
+            vec!["help", "help", "milestone", "secret-help-twice"],
+            "secret-help-twice",
+        ),
+        (
+            vec![
+                "task",
+                "help",
+                "help",
+                "milestone",
+                "secret-task-help-twice",
+            ],
+            "secret-task-help-twice",
+        ),
+        (
+            vec!["help", "task", "help", "milestone", "secret-help-task-help"],
+            "secret-help-task-help",
+        ),
+        (
+            vec!["help", "--json", "milestone", "secret-help-global-flag"],
+            "secret-help-global-flag",
+        ),
+        (
+            vec![
+                "help",
+                "-b",
+                "mil",
+                "task",
+                "--as",
+                "alice",
+                "milestone",
+                "secret-help-global-vals",
+            ],
+            "secret-help-global-vals",
+        ),
+        (
+            vec![
+                "task",
+                "--board=mil",
+                "help",
+                "--home=custom-home",
+                "milestone",
+                "secret-eq-flags",
+            ],
+            "secret-eq-flags",
+        ),
+        (
+            vec![
+                "task",
+                "-bmil",
+                "help",
+                "-b=mil",
+                "milestone",
+                "secret-short-clusters",
+            ],
+            "secret-short-clusters",
+        ),
+        (
+            vec![
+                "-bh",
+                "milestone",
+                "create",
+                &project,
+                "--name",
+                "--secret-short-bh",
+            ],
+            "--secret-short-bh",
+        ),
+        (
+            vec!["help", "--", "milestone", "secret-dd-help"],
+            "secret-dd-help",
+        ),
+        (
+            vec!["task", "help", "--", "milestone", "secret-dd-task-help"],
+            "secret-dd-task-help",
+        ),
+        (
+            vec!["help", "--", "task", "milestone", "secret-dd-help-task"],
+            "secret-dd-help-task",
+        ),
+        (
+            vec!["help", "task", "--", "milestone", "secret-dd-help-task-mid"],
+            "secret-dd-help-task-mid",
+        ),
     ];
     for (args, secret) in &hidden_usage_cases {
         for json_flag in [false, true] {
@@ -12721,6 +12817,19 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
             let err: Value = serde_json::from_str(&stderr)?;
             assert_eq!(err["error"]["code"], "invalid_request");
         }
+    }
+
+    for args in [
+        vec!["-b", "milestone", "task", "show", "--unknown-flag"],
+        vec!["view", "milestone", "--unknown-flag"],
+    ] {
+        let out = board.output(&args, 64)?;
+        let stderr = String::from_utf8(out.stderr)?;
+        assert!(
+            !stderr.contains("invalid milestone arguments")
+                && !stderr.contains("invalid task milestone arguments"),
+            "non-milestone command misclassified: {stderr}"
+        );
     }
 
     let posts = Arc::new(AtomicUsize::new(0));

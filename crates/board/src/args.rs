@@ -125,11 +125,26 @@ pub(crate) fn wiki_invocation() -> bool {
 pub(crate) fn milestone_invocation() -> Option<&'static str> {
     let mut args = std::env::args_os().skip(1);
     let mut saw_task = false;
+    let mut saw_help = false;
+    let mut after_dd = false;
     while let Some(arg) = args.next() {
-        match arg.as_encoded_bytes() {
-            b"--home" | b"--as" | b"--board" | b"-b" | b"--idempotency-key" => {
-                args.next();
+        let bytes = arg.as_encoded_bytes();
+        if !after_dd {
+            match bytes {
+                b"--home" | b"--as" | b"--board" | b"-b" | b"--idempotency-key" => {
+                    args.next();
+                    continue;
+                }
+                b"--" if saw_help => {
+                    after_dd = true;
+                    continue;
+                }
+                b"--" => return None,
+                [b'-', _, ..] => continue,
+                _ => {}
             }
+        }
+        match bytes {
             b"milestone" if saw_task => {
                 return Some(
                     "invalid task milestone arguments. See `board task milestone --help`.",
@@ -139,22 +154,7 @@ pub(crate) fn milestone_invocation() -> Option<&'static str> {
                 return Some("invalid milestone arguments. See `board milestone --help`.");
             }
             b"task" if !saw_task => saw_task = true,
-            b"help" if !saw_task => {
-                let first = args.next();
-                if first.as_deref() == Some(std::ffi::OsStr::new("milestone")) {
-                    return Some("invalid milestone arguments. See `board milestone --help`.");
-                }
-                if first.as_deref() == Some(std::ffi::OsStr::new("task"))
-                    && args.next().as_deref() == Some(std::ffi::OsStr::new("milestone"))
-                {
-                    return Some(
-                        "invalid task milestone arguments. See `board task milestone --help`.",
-                    );
-                }
-                return None;
-            }
-            b"--" => return None,
-            [b'-', _, ..] => {}
+            b"help" => saw_help = true,
             _ => return None,
         }
     }
