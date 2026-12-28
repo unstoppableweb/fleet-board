@@ -324,17 +324,22 @@ export default function ListView(props: {
       keyboard={props.keyboard}
       groupJump
       footer={(group) => {
-        const paging = () => { ctx.view.column(group.id); return ctx.store.hasMore(group.id); };
-        const loading = () => { ctx.view.column(group.id); return ctx.store.isLoading(group.id); };
-        const failed = () => { ctx.view.column(group.id); return ctx.store.pageError(group.id); };
-        const stale = () => { ctx.view.column(group.id); return ctx.store.isStale(group.id); };
+        const column = () => { ctx.view.column(group.id); return group.id; };
+        const filterMore = () => ctx.filterHasMore?.(group.id);
+        const filtered = () => filterMore() !== undefined;
+        const paging = () => filterMore() ?? ctx.store.hasMore(column());
+        const loading = () => filtered() ? ctx.filterLoading?.(group.id) : ctx.store.isLoading(column());
+        const failed = () => filtered() ? ctx.filterGroupError?.(group.id) !== undefined : ctx.store.pageError(column());
+        const stale = () => !filtered() && ctx.store.isStale(column());
         const [reloading, setReloading] = createSignal(false);
+        const refreshing = () => !filtered() && reloading();
         createEffect(() => {
-          if (!stale() && paging() && !loading() && !failed() && ctx.store.failures(group.id) > 0) {
+          if (!filtered() && !stale() && paging() && !loading() && !failed() && ctx.store.failures(group.id) > 0) {
             void ctx.controller.loadMore(group.id);
           }
         });
         const retry = (): void => {
+          if (filtered()) { ctx.loadMoreFiltered?.(group.id, failed()); return; }
           if (!stale()) { void ctx.controller.loadMore(group.id, failed()); return; }
           setReloading(true);
           void ctx.controller.load().catch(() => ctx.notify("Could not refresh the board.")).finally(() => setReloading(false));
@@ -347,8 +352,8 @@ export default function ListView(props: {
                   Could not load more {ctx.kind === "project" ? "projects" : "tasks"}.
                 </span>
               </Show>
-              <Button size="sm" variant="ghost" class="list-more" busy={loading() || reloading()} onClick={retry}>
-                {reloading() ? "Refreshing…" : loading() ? "Loading…" : failed() ? "Retry" : "Load more"}
+              <Button size="sm" variant="ghost" class="list-more" busy={loading() || refreshing()} onClick={retry}>
+                {refreshing() ? "Refreshing…" : loading() ? "Loading…" : failed() ? "Retry" : "Load more"}
               </Button>
             </Show>
           </Show>

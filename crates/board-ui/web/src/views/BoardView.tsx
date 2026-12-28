@@ -347,8 +347,7 @@ export function BoardView(props: {
     titleSearch: hasTitleSearch(props.client.manifest),
     filterHasMore: serverFilterEnabled ? (status: StatusId): boolean | undefined => {
       filterVersion();
-      if (boardFilter === null || !boardFilter.active) return undefined;
-      return boardFilter.hasMore(status);
+      return filtering() ? boardFilter?.hasMore(status) ?? false : undefined;
     } : undefined,
     filterTotal: serverFilterEnabled ? (status: StatusId): number | undefined => {
       filterVersion();
@@ -366,9 +365,9 @@ export function BoardView(props: {
       filterVersion();
       return boardFilter?.error ?? null;
     } : undefined,
-    filterLoading: serverFilterEnabled ? (): boolean => {
+    filterLoading: serverFilterEnabled ? (status?: StatusId): boolean => {
       filterVersion();
-      return boardFilter?.loading ?? false;
+      return (status === undefined ? boardFilter?.loading : boardFilter?.pagingGroup(status)) ?? false;
     } : undefined,
   };
 
