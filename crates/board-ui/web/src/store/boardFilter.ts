@@ -399,6 +399,7 @@ export abstract class GroupedFilterController {
     this.currentError = null;
     const page = result.value as unknown as QueryGroupsPage;
     const newGroups = new Map<string, GroupState>();
+    const newGroupErrors = new Map<string, string>();
     const batches: Array<[ItemCard[], Cursor]> = [];
     const keep = (c: ItemCard): boolean => !this.deletedIds.has(c.id);
     const firstCards: ItemCard[] = [];
@@ -443,7 +444,7 @@ export abstract class GroupedFilterController {
             if (liveExtra.length > 0) batches.push([liveExtra, extra.cursor]);
           } catch (err) {
             if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
-            this.groupErrors.set(k, safeFilterError(err));
+            newGroupErrors.set(k, safeFilterError(err));
             break;
           }
         }
@@ -464,6 +465,7 @@ export abstract class GroupedFilterController {
     this.pagingAbort = null;
     this.paging.clear();
     this.groups = newGroups;
+    this.groupErrors = newGroupErrors;
     this.hasLoaded = true;
     this.groupsTruncated = Boolean(page.groups_truncated);
     for (const [bCards, bCur] of batches) {

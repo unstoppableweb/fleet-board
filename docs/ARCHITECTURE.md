@@ -7033,12 +7033,14 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   The item panel preloads its store, controller and thread state as the
   static `itemState.js` chunk.
   Two more budgets guard growth: each lazy chunk stays within 40,960 B,
-  and the total JS and CSS stays at or below 392,163 B (about 383.0 KB)
+  and the total JS and CSS stays at or below 392,259 B (about 383.0 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
+  The filter page-error change measured 392,159 B total against main's
+  392,063 B, with 100 B of room in the cap.
   The sidebar builds before and after the appearance merge measured
   384,275 B and 389,523 B total, with 166,877 B and 167,272 B task content.
   The lists, inbox and search board marks build measured 391,968 B total,
