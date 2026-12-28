@@ -398,11 +398,13 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
     );
     let at_limit = vec![project_id; limits::MAX_RESOLVE_REFS];
     assert_eq!(store.resolve_items(&at_limit, None).await?.value.len(), 1);
+    let title = board_core::ItemTitle::parse("Renamed project")?;
     let update = |icon: &str| {
         store.update_item(
             &actor,
             project.id,
             ItemPatch {
+                title: Some(title.clone()),
                 appearance: ProjectAppearancePatch {
                     icon: Some(Some(icon.into())),
                     color: Some(None),
@@ -427,8 +429,8 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
         matches!(&winner.events[..], [event] if matches!(&event.body,
             EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
                 if item.appearance == winner.value.item.appearance
-                    && fields == &["icon", "color"]
-                    && matches!(&changes[..], [ItemChange::Icon { .. }, ItemChange::Color { to: None, .. }])
+                    && fields == &["title", "icon", "color"]
+                    && matches!(&changes[..], [ItemChange::Title { .. }, ItemChange::Icon { .. }, ItemChange::Color { to: None, .. }])
         ))
     );
     let resolved = store.resolve_items(&at_limit[..1], None).await?;

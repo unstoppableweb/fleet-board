@@ -291,8 +291,8 @@ trusted, not valid for the host, or expired.
 
 Stop the workspace and drain its connections. Keep the pre-upgrade backup.
 Replace `__workspace__` with the validated workspace name. Run the SQL as
-the migrator with stop-on-error. The step refuses appearance data in items,
-retained events or saved results.
+the migrator with stop-on-error. The step refuses appearance in items, event cards,
+saved results, or changes with a `from` or `to` key, even when its value is null.
 
 ```sql
 BEGIN;
@@ -307,7 +307,8 @@ BEGIN
     IF EXISTS (SELECT 1 FROM "__workspace__".items WHERE card::jsonb ?| ARRAY['icon','color']
             OR data::jsonb ?| ARRAY['icon','color'])
        OR EXISTS (SELECT 1 FROM "__workspace__".events WHERE kind IN ('item_created','item_updated')
-            AND jsonb_path_exists(data::jsonb, '$.changes[*] ? (@.field == "icon" || @.field == "color")'))
+            AND jsonb_path_exists(data::jsonb,
+                '$.changes[*] ? ((@.field == "icon" || @.field == "color") && (exists(@.from) || exists(@.to)))'))
        OR EXISTS (
             SELECT 1 FROM (
                 SELECT data::jsonb -> 'item' AS card FROM "__workspace__".events
