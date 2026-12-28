@@ -944,6 +944,18 @@ appearanceTest("appearance: a role change during the feature check prevents the 
 
 appearanceTest("appearance: discarding General during the feature check never sends the draft", async ({ page, appearanceBoard: board }) => {
   const state = readState();
+  // Hold the Instructions navigation before App can unmount General.
+  await page.addInitScript((destination) => {
+    const instructionsHeld = new Promise<void>((resolve) => {
+      window.addEventListener("hashchange", function hold(event) {
+        if (new URL(event.newURL).hash !== destination) return;
+        window.removeEventListener("hashchange", hold, true);
+        event.stopImmediatePropagation();
+        resolve();
+      }, true);
+    });
+    Object.assign(window, { instructionsHeld });
+  }, `#/b/${encodeURIComponent(board)}/settings/instructions`);
   await openSettings(page, state, board);
   await appearanceTrigger(page).click();
   await appearancePicker(page).getByRole("button", { name: "Folder", exact: true }).click();
@@ -962,21 +974,18 @@ appearanceTest("appearance: discarding General during the feature check never se
   }, { times: 1 });
   const check = page.waitForRequest("**/api/v1/hello");
   try {
-    await page.getByTestId("general-save").click();
+    const save = page.getByTestId("general-save");
+    await save.click();
     await check;
     await page.locator('[data-testid="settings-nav"][data-section="instructions"]').click();
-    // Let Discard change the address but hold routing so General stays
-    // mounted when the feature check answers.
-    await page.evaluate(() => {
-      window.addEventListener("hashchange", (event) => event.stopImmediatePropagation(), { capture: true, once: true });
-    });
     await page.getByRole("button", { name: "Discard changes" }).click();
+    await page.evaluate(() => (window as unknown as { instructionsHeld: Promise<void> }).instructionsHeld);
     await expect(page).toHaveURL(/\/settings\/instructions$/);
     await expect(page.getByTestId("settings-general")).toBeVisible();
     const checked = page.waitForResponse("**/api/v1/hello");
     releaseCheck();
     await (await checked).finished();
-    await frames(page);
+    await expect(save).toBeEnabled();
     expect(writes).toBe(0);
     const saved = (await rpc(state, "get_board", { board })).board;
     expect(saved.icon).toBeUndefined();
