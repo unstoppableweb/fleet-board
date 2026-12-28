@@ -2089,10 +2089,14 @@ fn encode_body(
 }
 
 fn request_features(method: &str, encoded: &[u8]) -> Result<&'static [&'static str], ClientError> {
-    use board_protocol::feature::{PROJECT_APPEARANCE, WAIT_GUARD, WAIT_IDENTITY, WAIT_MULTI};
+    use board_protocol::feature::{
+        BOARD_APPEARANCE, PROJECT_APPEARANCE, WAIT_GUARD, WAIT_IDENTITY, WAIT_MULTI,
+    };
     if !matches!(
         method,
-        "create_item"
+        "create_board"
+            | "update_board"
+            | "create_item"
             | "update_item"
             | "set_waiting"
             | "clear_waiting"
@@ -2106,6 +2110,12 @@ fn request_features(method: &str, encoded: &[u8]) -> Result<&'static [&'static s
         .map_err(|_| ClientError::Protocol("invalid RPC request".to_owned()))?;
     let reserved = || ClientError::Unsupported("unsupported wait selector or reason".into());
     Ok(match body {
+        RequestBody::CreateBoard(params) if params.icon.is_some() || params.color.is_some() => {
+            &[BOARD_APPEARANCE]
+        }
+        RequestBody::UpdateBoard(params) if params.icon.is_some() || params.color.is_some() => {
+            &[BOARD_APPEARANCE]
+        }
         RequestBody::CreateItem(params)
             if params.appearance.icon.is_some() || params.appearance.color.is_some() =>
         {
@@ -3183,6 +3193,162 @@ mod tests {
                             matches!(error, ClientError::Unsupported(text) if text.contains(feature))
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn board_appearance_set_checks_the_write_connection() {
+        use serde_json::json;
+
+        check_board_appearance_calls(
+            &[
+                ("create_board", json!({"slug": "example", "icon": "folder"})),
+                (
+                    "create_board",
+                    json!({"slug": "example", "color": "#aabbcc"}),
+                ),
+                (
+                    "update_board",
+                    json!({"board": "example", "icon": "folder"}),
+                ),
+                (
+                    "update_board",
+                    json!({"board": "example", "color": "#aabbcc"}),
+                ),
+            ],
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn board_appearance_clear_checks_the_write_connection() {
+        use serde_json::json;
+
+        check_board_appearance_calls(
+            &[
+                ("update_board", json!({"board": "example", "icon": null})),
+                ("update_board", json!({"board": "example", "color": null})),
+            ],
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn board_appearance_absent_allows_older_daemons() {
+        use serde_json::json;
+
+        check_board_appearance_calls(
+            &[
+                ("create_board", json!({"slug": "example"})),
+                (
+                    "update_board",
+                    json!({"board": "example", "name": "New name"}),
+                ),
+            ],
+            false,
+        )
+        .await;
+    }
+
+    async fn check_board_appearance_calls(cases: &[(&str, serde_json::Value)], appearance: bool) {
+        use board_protocol::{
+            feature::BOARD_APPEARANCE,
+            rpc::{CreateBoardMethod, UpdateBoardMethod},
+        };
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let home = tempfile::tempdir().unwrap();
+        let limit = Duration::from_secs(2);
+        let mut client = test_client(home.path(), home.path().join("boardd.sock"), limit);
+        let listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        let agent = registered_agent();
+        let reply = serde_json::to_vec(&json!({"ok": true, "result": {
+            "board": {"id": BoardId::new(), "slug": "example", "name": "Example",
+                "instructions_version": 1, "version": 1,
+                "created_by": {"id": agent.id, "name": agent.name}, "created_at": 0, "updated_at": 0},
+            "task_statuses": [], "project_statuses": [], "cursor": client.welcome.cursor, "replayed": false,
+        }}))
+        .unwrap();
+        let mut live = client.welcome.clone();
+        live.manifest
+            .features
+            .retain(|name| name != BOARD_APPEARANCE);
+        for supported in [false, true] {
+            if supported {
+                live.manifest.features.push(BOARD_APPEARANCE.into());
+                client
+                    .welcome
+                    .manifest
+                    .features
+                    .retain(|name| name != BOARD_APPEARANCE);
+            }
+            let welcome = serde_json::to_vec(&live).unwrap();
+            for (method, params) in cases {
+                let body: RequestBody =
+                    serde_json::from_value(json!({"method": method, "params": params})).unwrap();
+                for (typed, checked) in [(true, false), (false, false), (true, true), (false, true)]
+                {
+                    let send = async {
+                        match (body.clone(), typed, checked) {
+                            (RequestBody::CreateBoard(params), true, false) => {
+                                client.call::<CreateBoardMethod>(params).await.map(drop)
+                            }
+                            (RequestBody::CreateBoard(params), true, true) => client
+                                .call_checked::<CreateBoardMethod>(params, |_| Ok(()))
+                                .await
+                                .map(drop),
+                            (RequestBody::UpdateBoard(params), true, false) => {
+                                client.call::<UpdateBoardMethod>(params).await.map(drop)
+                            }
+                            (RequestBody::UpdateBoard(params), true, true) => client
+                                .call_checked::<UpdateBoardMethod>(params, |_| Ok(()))
+                                .await
+                                .map(drop),
+                            (body, _, false) => client.call_body(body, None).await.map(drop),
+                            (body, _, true) => client
+                                .call_body_checked(body, None, |_| Ok(()))
+                                .await
+                                .map(drop),
+                        }
+                    };
+                    let denied = appearance && !supported;
+                    let serve = async {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let (mut headers, mut bytes) = request_with_body(&mut socket).await;
+                        let greeted = headers.starts_with(b"GET ");
+                        if greeted {
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                welcome.len()
+                            );
+                            socket.write_all(response.as_bytes()).await.unwrap();
+                            socket.write_all(&welcome).await.unwrap();
+                            if denied {
+                                assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+                                return greeted;
+                            }
+                            (headers, bytes) = request_with_body(&mut socket).await;
+                        }
+                        assert!(headers.starts_with(b"POST "));
+                        assert_eq!(serde_json::from_slice::<RequestBody>(&bytes).unwrap(), body);
+                        write_response(&mut socket, "200 OK", &reply).await;
+                        greeted
+                    };
+                    let (result, greeted) = tokio::join!(send, timeout(limit, serve));
+                    if denied {
+                        assert!(
+                            matches!(&result, Err(ClientError::Unsupported(text)) if text.contains(BOARD_APPEARANCE)),
+                            "{result:?}"
+                        );
+                    } else {
+                        result.unwrap();
+                    }
+                    assert_eq!(greeted.unwrap(), appearance || checked);
                 }
             }
         }
