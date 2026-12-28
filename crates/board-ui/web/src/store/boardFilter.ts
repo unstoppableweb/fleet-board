@@ -128,6 +128,11 @@ export abstract class GroupedFilterController {
     return this.currentError;
   }
 
+  complete(group: string): boolean {
+    return this.loaded && !this.querying && !this.pendingRequery && !this.truncated &&
+      !this.pagingGroup(group) && !this.hasMore(group) && this.groupError(group) === undefined;
+  }
+
   idsFor(group: string): readonly string[] {
     return this.groups.get(group)?.ids ?? [];
   }
@@ -364,6 +369,7 @@ export abstract class GroupedFilterController {
   private async queryItems(text: string, mySeq: number): Promise<void> {
     const myEpoch = this.epoch;
     this.querying = true;
+    this.onChange();
     const signal = this.newAbortSignal();
     try {
       const [result] = await Promise.allSettled([this.queryRpc(this.queryParams(text), signal)]);

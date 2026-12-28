@@ -33,6 +33,7 @@ export function GroupedList(props: {
   groupOf: (id: string) => string | undefined;
   board?: (card: ItemCard) => { slug: string; name: string } | undefined;
   status?: (card: ItemCard) => { name: string; color?: string | undefined; note?: string | undefined } | undefined;
+  keepEmpty: (id: string) => boolean;
   footer?: (group: ListGroup) => JSX.Element;
   onOrder: (order: (() => Iterable<string>) | undefined) => void;
   item: () => string | number | null;
@@ -63,7 +64,7 @@ export function GroupedList(props: {
     if (scroll.firstElementChild) observer.observe(scroll.firstElementChild);
     const focusIn = ({ target }: FocusEvent): void => {
       focusEpoch += 1;
-      rowFocus = target instanceof HTMLElement && target.matches("[data-task]") && scroll.contains(target) ? target : undefined;
+      rowFocus = target instanceof HTMLElement && target.matches("[data-task], .grouped-toggle") && scroll.contains(target) ? target : undefined;
     };
     const focusOut = ({ target }: FocusEvent): void => {
       if (target !== rowFocus) return;
@@ -79,7 +80,8 @@ export function GroupedList(props: {
     });
   });
 
-  const expanded = createMemo(() => props.groups().filter((group) => !closed().has(group.id)));
+  const visible = createMemo(() => props.groups().filter((group) => group.rows.length || props.keepEmpty(group.id)));
+  const expanded = createMemo(() => visible().filter((group) => !closed().has(group.id)));
   function* order(): Iterable<string> {
     for (const group of expanded()) yield* group.rows;
   }
@@ -121,18 +123,19 @@ export function GroupedList(props: {
     if (!leaving && props.item() !== null) return;
     const back = !leaving && opener?.isConnected === false ? opener.dataset.task : undefined;
     opener = undefined;
-    const id = back ?? selected();
+    const shown = expanded();
+    const first = () => shown.find((group) => group.rows.length)?.rows[0];
+    const id = back ?? selected() ?? (rowFocus?.isConnected === false ? first() : undefined);
     let target: () => HTMLElement | null | undefined;
     if (leaving) {
       target = () => layout?.querySelector<HTMLElement>('button[aria-pressed="true"]');
     } else {
       if (id === undefined) { previous = undefined; return; }
       const groupId = props.groupOf(id);
-      const shown = expanded();
       const group = shown.find((entry) => entry.id === groupId);
       const current = group?.rowOrder();
       if (group !== undefined && current?.rows.includes(id)) {
-        if (back !== undefined) setSelected(id);
+        setSelected(id);
         const before = previous;
         const rows = before && (before.order === current ||
           (before.group === group.id && before.rows.length === current.rows.length && before.rows.every((row, index) => row === current.rows[index])))
@@ -147,8 +150,9 @@ export function GroupedList(props: {
         const source = shown.find((entry) => entry.id === before?.group);
         const survivors = source && new Set(source.rows);
         const index = before?.rows.indexOf(id) ?? -1;
-        const next = before && survivors && (before.rows.find((row, at) => at > index && survivors.has(row)) ??
-          before.rows.findLast((row, at) => at < index && survivors.has(row)));
+        const next = (before && survivors && (before.rows.find((row, at) => at > index && survivors.has(row)) ??
+          before.rows.findLast((row, at) => at < index && survivors.has(row)))) ??
+          (before && !visible().some((group) => group.id === before.group) ? first() : undefined);
         const header = before === undefined ? undefined : `[data-status="${CSS.escape(before.group)}"] .grouped-toggle`;
         target = next !== undefined ? () => rowElement(next) : () => (header && scroll.querySelector<HTMLElement>(header)) || scroll;
         setSelected(next);
@@ -200,7 +204,7 @@ export function GroupedList(props: {
         key,
         scope: "board",
         label,
-        when: () => props.keyboard() && rowFocus === document.activeElement,
+        when: () => props.keyboard() && rowFocus?.dataset.task !== undefined && rowFocus === document.activeElement,
         run: () => {
           const id = rowFocus?.dataset.task;
           if (id === undefined) return;
@@ -219,7 +223,7 @@ export function GroupedList(props: {
       {props.empty}
       <GroupedRows
         testid="list-view"
-        groups={props.groups()}
+        groups={visible()}
         card={props.card}
         label={props.label}
         board={props.board}
@@ -287,6 +291,7 @@ export default function ListView(props: {
   ctx: BoardCtx;
   viewKey: string;
   statuses: () => readonly Status[];
+  keepEmpty: (id: string) => boolean;
   onOrder: (order: (() => Iterable<string>) | undefined) => void;
   open: (number: number) => void;
   item: () => number | null;
@@ -314,6 +319,13 @@ export default function ListView(props: {
       viewKey={props.viewKey}
       ariaLabel={ctx.kind === "project" ? "Project list" : "Task list"}
       groups={groups}
+      keepEmpty={(id) => {
+        ctx.view.board();
+        ctx.view.column(id);
+        const { store } = ctx;
+        return props.keepEmpty(id) || store.outOfSync || store.reloading || store.isStale(id) ||
+          (ctx.filterHasMore?.(id) === undefined && (store.hasMore(id) || store.isLoading(id) || store.pageError(id)));
+      }}
       card={(id) => { ctx.view.card(id); return ctx.store.card(id); }}
       label={(id) => { ctx.view.labels(); return ctx.store.label(id); }}
       href={(card) => itemHash(ctx.slug(), ctx.kind, card.number)}

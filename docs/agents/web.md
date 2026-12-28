@@ -195,15 +195,17 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40,960 B** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 392,259 B** (about 383.0 KB) covers all JS and CSS in
+- **Total at most 392,700 B** (about 383.5 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
+  Hiding empty list sections measured 392,600 B total against main's
+  392,144 B, with 100 B of room in the cap.
   The filter page-error change measured 392,159 B total against main's
-  392,063 B, with 100 B of room in the cap.
+  392,063 B.
   The item panel split measured 392,063 B total and 168,259 B task
   content. Main measured 392,208 B total and 168,149 B task content
   before the split.

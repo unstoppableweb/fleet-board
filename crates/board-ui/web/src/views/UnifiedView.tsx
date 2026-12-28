@@ -978,6 +978,16 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     };
   });
   const categoryByName = new Map<Category, UnifiedCategoryModel>(categories.map((cat) => [cat.category, cat]));
+  const listReady = createMemo(() => listView() && conn() === "live" && !loading() && !failed().length &&
+    included().every(({ store, view }) => (view.board(), !store.outOfSync && !store.reloading)));
+  const keepEmpty = (id: string): boolean => {
+    if (!listReady()) return true;
+    const cat = categoryByName.get(id as Category);
+    if (cat?.filterActive()) return !serverFilter?.complete(id);
+    const col = source ? source.group(id) : cat?.server();
+    return col?.next !== undefined || !!col?.failed || (source !== undefined && !source.pages.complete) ||
+      (!!query().trim() && !queryFilter());
+  };
   const listGroups: ListGroup[] = categories.map((cat) => ({
     id: cat.category,
     name: cat.title,
@@ -1511,6 +1521,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
             viewKey={viewKey}
             ariaLabel={favorites ? `Favorite ${kind}s` : mine ? "My tasks list" : "Unified task list"}
             groups={() => source?.visibleGroups().list ?? listGroups}
+            keepEmpty={keepEmpty}
             card={(id) => {
               const entry = entryOf(id);
               if (entry === undefined) return undefined;
