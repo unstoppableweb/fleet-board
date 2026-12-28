@@ -3343,7 +3343,11 @@ generation right before they send:
   credential answer, then the retryable `unavailable`; a keyed replay 410
   `snapshot_required` for a changed access and read-first for a delete or
   a passed deadline; a download 410; an error that names protected state
-  a data-free 410. At a passed deadline, a read, a wait, a poll or a
+  a data-free 410. A board delete ends a grant-only watch for a caller
+  whose grant the delete removes. The fixed `board not found` error carries
+  no stored text. HTTP RPC and HTTP MCP check its credential and watches
+  without comparing the redaction generation.
+  At a passed deadline, a read, a wait, a poll or a
   cancel gets the retryable `unavailable`; a first-run write with board data
   or a keyed replay gets the read-first `unavailable` (`retryable: false`);
   a first-run `read_messages` gets `details.reread_ids`. A scoping read of

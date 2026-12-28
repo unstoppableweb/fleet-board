@@ -1037,7 +1037,8 @@ async fn write_reply_limits(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
 /// after the watch started), and is open through a move or a delete
 /// between boards that it does not read. A watch on named boards ends with
 /// a move off one of them or its delete, and is open through a move off
-/// another board. A role change on a board ends its grant watch. A change
+/// another board. A grant watch ends when its member's board is deleted or
+/// the member's role changes. A change
 /// by the agent itself ends its watches too; a reply's own commit alone
 /// does not end the watch it checks. A
 /// `BoardsOnly` watch ignores item changes; an attachment
@@ -1162,17 +1163,19 @@ async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     let named_moves = on_gone().await?;
 
     let kept = task(s, owner, readable, "Kept", vec![]).await?;
-    // The reader holds no grant on `gone`: only the board delete ends
-    // the watches on it.
     let on_board = s.watch_visibility(attachment(gone, kept)).await?;
     let named = s.watch_visibility(VisibilityScope::grants(reader, &[gone]));
     let named = named.await?;
+    let member_named = s
+        .watch_visibility(VisibilityScope::grants(id_of(owner)?, &[gone]))
+        .await?;
     let on_grant = s.watch_visibility(attachment(readable, kept)).await?;
     let other_named = s.watch_visibility(VisibilityScope::grants(reader, &[readable]));
     let other_named = other_named.await?;
     s.delete_board(&admin(), gone).await?;
     assert!(on_board.revoked().await, "an attachment's board delete");
-    assert!(named.revoked().await, "a named board's delete");
+    assert!(named.is_open(), "a named board without a grant");
+    assert!(member_named.revoked().await, "a named board with a grant");
     assert!(named_moves.revoked().await, "a named board's delete, moves");
     assert!(
         on_grant.is_open() && other_named.is_open(),

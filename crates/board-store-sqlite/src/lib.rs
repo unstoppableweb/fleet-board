@@ -523,7 +523,9 @@ impl ReadRevocation {
             (Self::Grant(id, board), Scope::Hosted { agent, boards, .. }) => {
                 id == agent && (boards.is_empty() || boards.contains(board))
             }
-            (Self::Board(id), Scope::Hosted { boards, .. }) => boards.contains(id),
+            (Self::Board(id), Scope::Hosted { boards, items, .. }) => {
+                !matches!(items, Items::BoardsOnly) && boards.contains(id)
+            }
             (
                 Self::PeerBoard { board, readers },
                 Scope::Hosted {
