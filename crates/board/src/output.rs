@@ -420,6 +420,70 @@ fn board_appearance(board: &Value) -> String {
     suffix
 }
 
+fn format_milestone_counts(counts: &Value) -> String {
+    let scope = counts["scope"].as_u64().unwrap_or(0);
+    let started = counts["started"].as_u64().unwrap_or(0);
+    let completed = counts["completed"].as_u64().unwrap_or(0);
+    let pct = if scope == 0 {
+        0
+    } else {
+        (u128::from(completed) * 100 + u128::from(scope) / 2) / u128::from(scope)
+    };
+    format!("{completed}/{scope} done, {started} started, {pct}%")
+}
+
+fn render_milestone(value: &Value, verb: &str) -> bool {
+    match verb {
+        "milestones" => {
+            if let Some(rows) = value["milestones"].as_array() {
+                for row in rows {
+                    let milestone = &row["milestone"];
+                    println!(
+                        "{} {} ({})",
+                        text(milestone, "id"),
+                        text(milestone, "name"),
+                        format_milestone_counts(&row["counts"])
+                    );
+                }
+            }
+            if let Some(unassigned) = value.get("unassigned").filter(|u| u.is_object()) {
+                println!("No milestone ({})", format_milestone_counts(unassigned));
+            }
+            true
+        }
+        "milestone" => {
+            let milestone = &value["milestone"];
+            println!("{} {}", text(milestone, "id"), text(milestone, "name"));
+            true
+        }
+        "milestones-reordered" => {
+            if let Some(milestones) = value["milestones"].as_array() {
+                for milestone in milestones {
+                    println!("{} {}", text(milestone, "id"), text(milestone, "name"));
+                }
+            }
+            true
+        }
+        "milestone-deleted" => {
+            println!("deleted {}", text(value, "milestone_id"));
+            true
+        }
+        "task-milestone" => {
+            let item = &value["item"];
+            let label = item
+                .get("milestone")
+                .filter(|milestone| milestone.is_object())
+                .map_or_else(
+                    || "No milestone".to_owned(),
+                    |milestone| text(milestone, "name"),
+                );
+            println!("#{} {}", text(item, "number"), label);
+            true
+        }
+        _ => false,
+    }
+}
+
 pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
     if let Some(mentioned) = value.get("mentioned").and_then(Value::as_array)
         && !mentioned.is_empty()
@@ -484,6 +548,9 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
         } else {
             println!("  none");
         }
+        return;
+    }
+    if render_milestone(value, verb) {
         return;
     }
     if verb == "comment-shown" {

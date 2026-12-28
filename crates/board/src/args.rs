@@ -5,8 +5,8 @@ use board_core::{
     ActivityKind, ActivitySince, AgentKind, AgentLookup, AgentName, AgentState, AttachmentId,
     BoardRef, BoardRole, BoardSlug, Color, CommentId, Cursor, DueDate, Estimate, EstimateScale,
     FieldFilter, Harness, IdempotencyKey, ItemKey, ItemSort, ItemTitle, LabelAppliesTo, LabelName,
-    LabelRef, Link, LinkFilter, MovePolicy, Priority, PullRequestRef, RepoRef, StatusCategory,
-    StatusName, StatusRef, Timestamp, WaitId, id::WikiPageId,
+    LabelRef, Link, LinkFilter, MilestoneId, MilestoneName, MovePolicy, Priority, PullRequestRef,
+    RepoRef, StatusCategory, StatusName, StatusRef, Timestamp, WaitId, id::WikiPageId,
 };
 use clap::parser::ValueSource;
 use clap::{
@@ -167,6 +167,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: Item,
     },
+    /// Manage project milestones.
+    Milestone {
+        #[command(subcommand)]
+        command: Milestone,
+    },
     /// Manage task items and atomically claim queued work.
     Task {
         #[command(subcommand)]
@@ -266,6 +271,7 @@ impl Command {
             Self::Settings { .. } => "settings",
             Self::Board { .. } => "board",
             Self::Project { .. } => "project",
+            Self::Milestone { .. } => "milestone",
             Self::Task { .. } => "task",
             Self::Status { .. } => "status",
             Self::Label { .. } => "label",
@@ -667,6 +673,49 @@ impl From<EstimateScaleArg> for EstimateScale {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EstimatePatch(pub(crate) Option<Estimate>);
 
+/// Positional milestone target for `task milestone`: an ID, or `none` to clear.
+#[derive(Debug, Clone)]
+pub(crate) struct MilestoneTarget(pub(crate) Option<MilestoneId>);
+
+fn parse_milestone_target(raw: &str) -> Result<MilestoneTarget, board_core::CoreError> {
+    if raw.trim().eq_ignore_ascii_case("none") {
+        Ok(MilestoneTarget(None))
+    } else {
+        raw.trim()
+            .parse::<MilestoneId>()
+            .map(|id| MilestoneTarget(Some(id)))
+    }
+}
+
+/// Comma-separated milestone IDs for `milestone reorder`.
+#[derive(Debug, Clone)]
+pub(crate) struct MilestoneOrder(pub(crate) Vec<MilestoneId>);
+
+fn parse_milestone_order(raw: &str) -> Result<MilestoneOrder, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(MilestoneOrder(Vec::new()));
+    }
+    let mut ids = Vec::new();
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err("milestone order contains an empty ID".to_owned());
+        }
+        let id = part
+            .parse::<MilestoneId>()
+            .map_err(|error| error.to_string())?;
+        if ids.len() >= board_core::limits::MAX_PROJECT_MILESTONES {
+            return Err(format!(
+                "milestone order has more than {} IDs",
+                board_core::limits::MAX_PROJECT_MILESTONES
+            ));
+        }
+        ids.push(id);
+    }
+    Ok(MilestoneOrder(ids))
+}
+
 fn parse_estimate_patch(raw: &str) -> Result<EstimatePatch, board_core::CoreError> {
     if raw.trim().eq_ignore_ascii_case("none") {
         Ok(EstimatePatch(None))
@@ -906,6 +955,18 @@ pub(crate) enum Task {
         /// Reopen a done task before claiming it.
         #[arg(long, help = "Allow claiming from a done status when --from names it")]
         reopen: bool,
+    },
+    /// Assign or clear a task's project milestone.
+    Milestone {
+        item: String,
+        /// Milestone ID (`mil_...`), or `none` to clear.
+        #[arg(value_name = "ID|none", value_parser = parse_milestone_target)]
+        milestone: MilestoneTarget,
+        /// Project the task and milestone belong to.
+        #[arg(long, required = true)]
+        project: String,
+        #[arg(long)]
+        if_version: Option<u64>,
     },
     /// Remove older saved description revisions from a task.
     PurgeRevisions {
@@ -1398,6 +1459,45 @@ fn parse_item_sort(raw: &str) -> Result<ItemSort, String> {
         _ => Err("expected rank or activity".to_owned()),
     }
 }
+#[derive(Debug, Subcommand)]
+pub(crate) enum Milestone {
+    /// List a project's milestones and live task counts.
+    List { project: String },
+    /// Create a milestone in a project.
+    Create {
+        project: String,
+        #[arg(long)]
+        name: MilestoneName,
+    },
+    /// Rename a milestone in a project.
+    Rename {
+        project: String,
+        milestone: MilestoneId,
+        #[arg(long)]
+        name: MilestoneName,
+    },
+    /// Set the display order of a project's milestones.
+    Reorder {
+        project: String,
+        /// Comma-separated milestone IDs in display order.
+        #[arg(long, value_name = "IDS", value_parser = parse_milestone_order)]
+        order: MilestoneOrder,
+        /// Require the current milestone order to match these comma-separated IDs.
+        #[arg(long, value_name = "IDS", value_parser = parse_milestone_order)]
+        if_order: Option<MilestoneOrder>,
+    },
+    /// Delete a milestone from a project.
+    Delete {
+        project: String,
+        milestone: MilestoneId,
+        /// Detach tasks assigned to this milestone instead of refusing when tasks remain.
+        #[arg(long)]
+        detach: bool,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Label {
     /// Create a reusable board label.

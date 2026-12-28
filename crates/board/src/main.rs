@@ -34,33 +34,38 @@ use board_protocol::rpc::{
     AddMemberParams, AddSubscribersMethod, AddSubscribersParams, AnswerWaitMethod,
     AnswerWaitParams, ClaimItemMethod, ClaimItemParams, ClaimNextTaskMethod, ClaimNextTaskParams,
     ClearWaitingMethod, ClearWaitingParams, CreateBoardMethod, CreateBoardParams, CreateItemMethod,
-    CreateItemParams, CreateLabelMethod, CreateLabelParams, CreateStatusMethod, CreateStatusParams,
-    DaemonStatusMethod, DaemonStatusParams, DeleteBoardMethod, DeleteBoardParams, DeleteItemMethod,
-    DeleteItemParams, DeleteLabelMethod, DeleteLabelParams, DeleteStatusMethod, DeleteStatusParams,
-    DisableAgentMethod, DisableAgentParams, FindItemsMethod, FindItemsParams, GetAgentMethod,
-    GetAgentParams, GetBoardMethod, GetBoardParams, GetBoardViewMethod, GetBoardViewParams,
+    CreateItemParams, CreateLabelMethod, CreateLabelParams, CreateProjectMilestoneMethod,
+    CreateProjectMilestoneParams, CreateStatusMethod, CreateStatusParams, DaemonStatusMethod,
+    DaemonStatusParams, DeleteBoardMethod, DeleteBoardParams, DeleteItemMethod, DeleteItemParams,
+    DeleteLabelMethod, DeleteLabelParams, DeleteProjectMilestoneMethod,
+    DeleteProjectMilestoneParams, DeleteStatusMethod, DeleteStatusParams, DisableAgentMethod,
+    DisableAgentParams, FindItemsMethod, FindItemsParams, GetAgentMethod, GetAgentParams,
+    GetBoardMethod, GetBoardParams, GetBoardViewMethod, GetBoardViewParams,
     GetDescriptionRevisionMethod, GetDescriptionRevisionParams, GetItemMethod, GetItemParams,
     GetUnifiedColumnMethod, GetUnifiedColumnParams, HeartbeatItemMethod, HeartbeatItemParams,
     ItemHistoryMethod, ItemHistoryParams, JoinBoardMethod, JoinBoardParams, LeaveBoardMethod,
     LeaveBoardParams, ListAgentsMethod, ListAgentsParams, ListBoardWatchesMethod,
     ListBoardWatchesParams, ListBoardsMethod, ListBoardsParams, ListCommentsMethod,
     ListCommentsParams, ListItemsMethod, ListItemsParams, ListLabelsMethod, ListLabelsParams,
-    ListMembersMethod, ListMembersParams, ListStatusesMethod, ListStatusesParams,
-    MarkDuplicateMethod, MarkDuplicateParams, MentionsOfMethod, MentionsOfParams, Method,
-    MoveItemBoardMethod, MoveItemBoardParams, MoveItemMethod, MoveItemParams, MoveToParam,
-    NewStatusParam, PositionParam, PurgeDescriptionRevisionsMethod,
-    PurgeDescriptionRevisionsParams, ReactivateWaitMethod, ReactivateWaitParams,
-    RegisterAgentMethod, RegisterAgentParams, RelateItemsMethod, RelateItemsParams,
-    ReleaseBoardAliasMethod, ReleaseBoardAliasParams, ReleaseItemMethod, ReleaseItemParams,
-    RemoveMemberMethod, RemoveMemberParams, RemoveSubscribersMethod, RemoveSubscribersParams,
-    ReopenThreadMethod, ReopenThreadParams, ReorderStatusesMethod, ReorderStatusesParams,
+    ListMembersMethod, ListMembersParams, ListProjectMilestonesMethod, ListProjectMilestonesParams,
+    ListStatusesMethod, ListStatusesParams, MarkDuplicateMethod, MarkDuplicateParams,
+    MentionsOfMethod, MentionsOfParams, Method, MoveItemBoardMethod, MoveItemBoardParams,
+    MoveItemMethod, MoveItemParams, MoveToParam, NewStatusParam, PositionParam,
+    PurgeDescriptionRevisionsMethod, PurgeDescriptionRevisionsParams, ReactivateWaitMethod,
+    ReactivateWaitParams, RegisterAgentMethod, RegisterAgentParams, RelateItemsMethod,
+    RelateItemsParams, ReleaseBoardAliasMethod, ReleaseBoardAliasParams, ReleaseItemMethod,
+    ReleaseItemParams, RemoveMemberMethod, RemoveMemberParams, RemoveSubscribersMethod,
+    RemoveSubscribersParams, RenameProjectMilestoneMethod, RenameProjectMilestoneParams,
+    ReopenThreadMethod, ReopenThreadParams, ReorderProjectMilestonesMethod,
+    ReorderProjectMilestonesParams, ReorderStatusesMethod, ReorderStatusesParams,
     RepointFleetChannelMethod, RepointFleetChannelParams, ResolveThreadMethod, ResolveThreadParams,
     RotateAgentTokenMethod, RotateAgentTokenParams, SetMemberRoleMethod, SetMemberRoleParams,
-    SetOwnerMethod, SetOwnerParams, SetWaitingMethod, SetWaitingParams, ShutdownMethod,
-    ShutdownParams, UnrelateItemsMethod, UnwatchBoardMethod, UnwatchBoardParams, UpdateAgentMethod,
-    UpdateAgentParams, UpdateBoardMethod, UpdateBoardParams, UpdateItemMethod, UpdateItemParams,
-    UpdateLabelMethod, UpdateLabelParams, UpdateStatusMethod, UpdateStatusParams, WatchBoardMethod,
-    WatchBoardParams, WhoamiMethod, WhoamiParams,
+    SetOwnerMethod, SetOwnerParams, SetTaskMilestoneMethod, SetTaskMilestoneParams,
+    SetWaitingMethod, SetWaitingParams, ShutdownMethod, ShutdownParams, UnrelateItemsMethod,
+    UnwatchBoardMethod, UnwatchBoardParams, UpdateAgentMethod, UpdateAgentParams,
+    UpdateBoardMethod, UpdateBoardParams, UpdateItemMethod, UpdateItemParams, UpdateLabelMethod,
+    UpdateLabelParams, UpdateStatusMethod, UpdateStatusParams, WatchBoardMethod, WatchBoardParams,
+    WhoamiMethod, WhoamiParams,
 };
 use board_protocol::{ApiError, ErrorCode};
 use clap::CommandFactory as _;
@@ -70,7 +75,7 @@ use sha2::{Digest, Sha256};
 
 use args::{
     Agent, AgentLookupOrMe, Board, BoardAlias, Cli, Command, Comment, Daemon, Dep, Item, Label,
-    OwnerGuard, Status, Task,
+    Milestone, OwnerGuard, Status, Task,
 };
 
 const UNKNOWN_OUTCOME_MESSAGE: &str = "The request timed out. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.";
@@ -1868,9 +1873,110 @@ async fn dispatch(
                 ),
             }
         }
+        Command::Milestone { command } => {
+            require_project_milestones(client)?;
+            match command {
+                Milestone::List { project } => (
+                    value::<ListProjectMilestonesMethod>(
+                        client,
+                        ListProjectMilestonesParams {
+                            project: kind_item(app, &project, ItemKind::Project)?,
+                        },
+                    )
+                    .await?,
+                    "milestones",
+                ),
+                Milestone::Create { project, name } => (
+                    value::<CreateProjectMilestoneMethod>(
+                        client,
+                        CreateProjectMilestoneParams {
+                            project: kind_item(app, &project, ItemKind::Project)?,
+                            name,
+                        },
+                    )
+                    .await?,
+                    "milestone",
+                ),
+                Milestone::Rename {
+                    project,
+                    milestone,
+                    name,
+                } => (
+                    value::<RenameProjectMilestoneMethod>(
+                        client,
+                        RenameProjectMilestoneParams {
+                            project: kind_item(app, &project, ItemKind::Project)?,
+                            milestone,
+                            name,
+                        },
+                    )
+                    .await?,
+                    "milestone",
+                ),
+                Milestone::Reorder {
+                    project,
+                    order,
+                    if_order,
+                } => (
+                    value::<ReorderProjectMilestonesMethod>(
+                        client,
+                        ReorderProjectMilestonesParams {
+                            project: kind_item(app, &project, ItemKind::Project)?,
+                            order: order.0,
+                            if_order: if_order.map(|ids| ids.0),
+                        },
+                    )
+                    .await?,
+                    "milestones-reordered",
+                ),
+                Milestone::Delete {
+                    project,
+                    milestone,
+                    detach,
+                    yes: _,
+                } => (
+                    value::<DeleteProjectMilestoneMethod>(
+                        client,
+                        DeleteProjectMilestoneParams {
+                            project: kind_item(app, &project, ItemKind::Project)?,
+                            milestone,
+                            detach,
+                        },
+                    )
+                    .await?,
+                    "milestone-deleted",
+                ),
+            }
+        }
         Command::Task {
             command: Task::Item(command),
         } => item_command(app, client, ItemKind::Task, command).await?,
+        Command::Task {
+            command:
+                Task::Milestone {
+                    item,
+                    milestone,
+                    project,
+                    if_version,
+                },
+        } => {
+            require_project_milestones(client)?;
+            (
+                value::<SetTaskMilestoneMethod>(
+                    client,
+                    SetTaskMilestoneParams {
+                        task: kind_item(app, &item, ItemKind::Task)?,
+                        project: kind_item(app, &project, ItemKind::Project)?,
+                        milestone: milestone.0,
+                        if_version,
+                        if_status: None,
+                        if_owner: None,
+                    },
+                )
+                .await?,
+                "task-milestone",
+            )
+        }
         Command::Task {
             command:
                 Task::MoveBoard {
@@ -2712,6 +2818,18 @@ fn require_comment_threads(client: &Client) -> Result<()> {
         Ok(())
     } else {
         Err(ClientError::Unsupported("daemon does not support comment.threads".into()).into())
+    }
+}
+
+fn require_project_milestones(client: &Client) -> Result<()> {
+    if client
+        .welcome()
+        .manifest
+        .has_feature(board_protocol::feature::PROJECT_MILESTONES)
+    {
+        Ok(())
+    } else {
+        Err(ClientError::Unsupported("daemon does not support project.milestones".into()).into())
     }
 }
 
