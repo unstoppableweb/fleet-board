@@ -404,6 +404,67 @@ pub fn hosted_board_scope_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::hosted_board_scope_contract)
 }
 
+pub fn hosted_refusal_returns_membership_query_error(new: NewFixture<'_>) -> TestResult {
+    use board_store::write_scope::{self, Target};
+
+    let (workspace, store) = workspace(new)?;
+    let locker = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
+    let observer = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
+    let schema = &workspace.schema;
+    let role = workspace.runtime.get_user().ok_or("no runtime role")?;
+    run(async {
+        let owner = agent(&store, "owner").await?;
+        let outsider = agent(&store, "outsider").await?;
+        let board = store_board(&store, &owner, "reserved").await?;
+        let member = outsider.actor.id().ok_or("no agent ID")?;
+        store.set_admin_grants_only(true);
+        let refuse = |abort| {
+            write_scope::run(
+                member,
+                "update_board",
+                Target::Global,
+                store.write(&outsider, abort, move |m, abort| -> super::Result<()> {
+                    if abort {
+                        let failed = m.c.row("SELECT 1/0", &[]);
+                        expect!(failed, Err(StoreError::Internal(_)));
+                    }
+                    Err(StoreError::Conflict(ConflictReason::SlugReserved { board }))
+                }),
+            )
+        };
+
+        for abort in [false, true] {
+            let refused = refuse(abort).await;
+            expect!(
+                refused,
+                Err(StoreError::Conflict(ConflictReason::SlugTaken))
+            );
+        }
+
+        as_admin(
+            &locker,
+            format!("BEGIN; LOCK TABLE {schema}.board_members IN ACCESS EXCLUSIVE MODE"),
+        )
+        .await?;
+        let cancel_blocked_check = format!(
+            "SELECT pg_cancel_backend(l.pid) FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+             WHERE a.usename = '{role}' AND NOT l.granted \
+             AND l.relation = '{schema}.board_members'::regclass"
+        );
+        let (refused, canceled) = tokio::join!(
+            refuse(false),
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !as_admin(&observer, cancel_blocked_check.clone()).await? {}
+                Ok::<_, Box<dyn Error>>(())
+            }),
+        );
+        as_admin(&locker, "ROLLBACK".into()).await?;
+        canceled??;
+        expect!(refused, Err(StoreError::Unavailable(text)) if text == super::CANCELED);
+        Ok(())
+    })
+}
+
 /// The rows of `event_scope_boards`, for each event that has any.
 fn event_scope_rows(
     migrator: &Config,
