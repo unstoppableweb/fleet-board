@@ -5,13 +5,7 @@
 // Rows have a fixed height, so a drop slot is arithmetic on the scroll
 // offset and works for cards outside the rendered window too.
 
-import { CARD_CONTROL, isTouch, MOUSE_SLOP, TOUCH_HOLD_MS, TOUCH_SLOP } from "./targets";
-
-export interface PendingDnd {
-  press?: PointerEvent;
-  last?: PointerEvent;
-  keys?: readonly KeyboardEvent[];
-}
+import { CARD_CONTROL, isTouch, MOUSE_SLOP, TOUCH_HOLD_MS } from "./targets";
 
 export interface DndOptions {
   root: HTMLElement;
@@ -63,9 +57,10 @@ interface Pending {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
+const TOUCH_SLOP = 8;
 const EDGE = 48;
 
-export function attachDnd(opts: DndOptions, initial?: PendingDnd): () => void {
+export function attachDnd(opts: DndOptions): () => void {
   const { root } = opts;
   const row = (): number => (typeof opts.row === "function" ? opts.row() : opts.row);
   let pending: Pending | null = null;
@@ -136,9 +131,9 @@ export function attachDnd(opts: DndOptions, initial?: PendingDnd): () => void {
     return { status: best.status, index: slot };
   }
 
-  function lift(task: string, card: HTMLElement, keyboard: boolean, x = 0, y = 0): Drag | null {
+  function lift(task: string, card: HTMLElement, keyboard: boolean, x = 0, y = 0): void {
     const from = origin(task, card);
-    if (!from || !opts.canDrag(task)) return null;
+    if (!from || !opts.canDrag(task)) return;
     const rect = card.getBoundingClientRect();
     drag = { task, from, target: from, card, ghost: null, dx: x - rect.left, dy: y - rect.top, x, y, keyboard };
     card.classList.add("lifted");
@@ -163,7 +158,6 @@ export function attachDnd(opts: DndOptions, initial?: PendingDnd): () => void {
     }
     showLine(from);
     opts.announce(`Lifted ${opts.label(task)}. ${describe(from, task)}. Arrow keys move, Space or Enter drops, Escape cancels.`);
-    return drag;
   }
 
   function finish(commit: boolean): void {
@@ -334,13 +328,15 @@ export function attachDnd(opts: DndOptions, initial?: PendingDnd): () => void {
     // An active keyboard drag is handled by `onDragKey` on the document.
   }
 
-  function applyDragKey(key: string): boolean {
-    if (!drag?.keyboard) return false;
+  function onDragKey(e: KeyboardEvent): void {
+    if (!drag?.keyboard) return;
+    // The drag owns the keyboard until it ends.
+    e.stopPropagation();
     const t = drag.target ?? drag.from;
     const order = opts.statuses();
     const size = (status: string): number => without(status, drag?.task ?? "").length;
     let next: Target | null = null;
-    switch (key) {
+    switch (e.key) {
       case "ArrowUp":
         next = { status: t.status, index: Math.max(0, t.index - 1) };
         break;
@@ -349,35 +345,30 @@ export function attachDnd(opts: DndOptions, initial?: PendingDnd): () => void {
         break;
       case "ArrowLeft":
       case "ArrowRight": {
-        const at = order.indexOf(t.status) + (key === "ArrowLeft" ? -1 : 1);
+        const at = order.indexOf(t.status) + (e.key === "ArrowLeft" ? -1 : 1);
         const status = order[at];
         if (status) next = { status, index: Math.min(size(status), t.index) };
         break;
       }
       case " ":
       case "Enter":
+        e.preventDefault();
         finish(true);
-        return true;
+        return;
       case "Escape":
       case "Tab":
+        e.preventDefault();
         finish(false);
-        return true;
+        return;
       default:
-        return false;
+        return;
     }
+    e.preventDefault();
     if (next) {
       drag.target = next;
       showLine(next);
       opts.announce(describe(next, drag.task));
     }
-    return true;
-  }
-
-  function onDragKey(e: KeyboardEvent): void {
-    if (!drag?.keyboard) return;
-    // The drag owns the keyboard until it ends.
-    e.stopPropagation();
-    if (applyDragKey(e.key)) e.preventDefault();
   }
 
   const listeners = new AbortController();
@@ -391,28 +382,6 @@ export function attachDnd(opts: DndOptions, initial?: PendingDnd): () => void {
   root.addEventListener("keydown", onKeyDown, { signal });
   root.addEventListener("scroll", onScroll, { signal, capture: true, passive: true });
   root.dataset.dndReady = "true";
-  if (initial?.press) {
-    const card = initial.press.target instanceof Element ? initial.press.target.closest<HTMLElement>("article.card[data-task]") : null;
-    const last = initial.last ?? initial.press;
-    const drop = last.type === "pointerup";
-    if (card?.isConnected && card.dataset.task && (!drop || last.timeStamp <= 0 || performance.now() - last.timeStamp < 1000)) {
-      const active = lift(card.dataset.task, card, false, initial.press.clientX, initial.press.clientY);
-      if (active) {
-        active.x = last.clientX;
-        active.y = last.clientY;
-        if (active.ghost) active.ghost.style.transform = `translate(${last.clientX - active.dx}px, ${last.clientY - active.dy}px)`;
-        active.target = targetAt(last.clientX, last.clientY);
-        if (drop) finish(true);
-        else showLine(active.target);
-      }
-    }
-  } else if (initial?.keys?.length) {
-    const [first, ...rest] = initial.keys;
-    const card = first?.target instanceof HTMLElement ? first.target : null;
-    if (card?.isConnected && document.activeElement === card && card.dataset.task && lift(card.dataset.task, card, true)) {
-      for (const key of rest) if (!applyDragKey(key.key)) break;
-    }
-  }
   return () => {
     delete root.dataset.dndReady;
     listeners.abort();

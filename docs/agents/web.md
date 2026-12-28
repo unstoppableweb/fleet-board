@@ -36,7 +36,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/ui/` | the shared primitives (DESIGN.md, `docs/design/primitives.md`): `Button`, `Menu` (`MenuList`, `Menu`, `MenuButton`), `Combobox`, `Select`, `Popover` with `place.ts`, `Chip`, `StatusGlyph` and `PriorityIcon`, `Badge`, `Count` and `Dot`, `TextField` and `TextArea`, `Notice`, `ConfirmDialog`, `Tooltip` (with the lazy `tooltipOverlay.tsx` loaded on first hover or keyboard focus), `Tabs`, and the shortcut registry (`shortcuts.ts`); each file imports its own CSS (token roles only), so only what the app uses is bundled; `catalogue/` is the headless catalogue page, built on its own (`vite.catalogue.config.ts`, never shipped) |
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
 | `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, lazy `DropMessage` prompt (in `prompts.ts`), `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's lazy dependency section), `ItemFields` (the panel's lazy free-form fields), `ItemActionsMenu` (the lazy More actions menu shared by item pages), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
-| `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop (`lazy.ts` loads `dnd.ts` on the first drag intent) |
+| `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
 | `crates/board-ui/web/src/views/files/AttachmentTree.tsx`, `views/attachmentTree.ts`, `views/attachmentName.ts` | The lazy tree groups and searches files by `path ?? name` with `attachment.paths`. Tab labels use the leaf `name`. Blob downloads use the daemon's `Content-Disposition` filename. |
 | `crates/board-ui/web/src/store/attachmentPreview.ts` | Only the lazy preview loads the JSON formatter, content type checks, size limits and tab navigation helper. |
 | `crates/board-ui/web/src/views/ListView.tsx` | Lazy board and Unified lists share `GroupedList`. In a single-board List, `Shift+J` and `Shift+K` focus the first row of the next or previous nonempty, expanded group. `GroupedRows` also serves the project page. |
@@ -180,8 +180,7 @@ everywhere; it fails above a checked limit:
   configured icon to load that chunk and the default icon to skip it.
   Count all other files against the 168,359 B
   content cap (168,259 B measured, plus 100 B of room).
-  The drag engine loads on the first drag intent rather than on mount, so
-  a typical task open does not fetch it.
+  This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
   stylesheet it imports statically, from Vite's module graph:
@@ -380,11 +379,9 @@ is first checked, a draft first blocks a move, or a drop asks for a
 message; stripping, the history lifecycle, the adoption rule, the
 generation and the draft registry stay in the entry, and nothing is
 adopted while the chunk loads; see "CSP and security constraints"), the
-drag engine (`dnd/dnd.ts`, loaded by `dnd/lazy.ts` on the first pointer
-move past mouse slop, touch hold past 250 ms, or `Shift+Space` rather
-than on mount), the tooltip overlay (`ui/tooltipOverlay.tsx` with
-`place.ts` and `tooltip.css`, loaded by `Tooltip.tsx` on the first hover
-or keyboard focus intent while `aria-describedby` stays in the entry), the `@` mention autocomplete
+tooltip overlay (`ui/tooltipOverlay.tsx` with `place.ts` and
+`tooltip.css`, loaded by `Tooltip.tsx` on the first hover or keyboard
+focus intent while `aria-describedby` stays in the entry), the `@` mention autocomplete
 (`MentionMenu.tsx` with `mentionSuggest.ts`, loaded on the first `@`; until
 it loads, or if it can't, the field is a plain input and typing works; it
 does not offer a handle shaped like a sign-in token, which a pick would
@@ -2513,14 +2510,10 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 
 ## Settings, drop messages, instructions editor
 
-- **Drag and drop**: the board and Unified views load the drag module
-  (`dnd/dnd.ts`) on the first drag intent (pointer move past mouse slop,
-  touch hold past 250 ms, or `Shift+Space`) rather than on mount. Card
-  clicks, Enter and item links work while it loads. A grab that starts
-  before it loads suppresses the trailing click so the card does not
-  open, and hands off an active or just-released drag (or queued
-  keyboard keys) once the module attaches. The status catalogue loads
-  drag and drop with the catalogue.
+- **Drag and drop**: the board and Unified views request the drag module
+  when they mount. Card clicks, Enter and item links work while it loads.
+  A grab before it loads does not move the card. The status catalogue
+  loads drag and drop with the catalogue.
 - **Settings** (header menu): "Ask for a message when I move a card to
   another column", **off by default**, stored per viewer in `localStorage`
   (`board.settings`); unavailable storage falls back to off and keeps a
