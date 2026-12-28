@@ -875,6 +875,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                   identity={props.identity}
                   entry={entry}
                   stream={stream}
+                  streamState={conn}
                   state={panelState}
                   number={opened.number}
                   mount={untrack(paneGen)}

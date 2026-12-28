@@ -1300,7 +1300,7 @@ export function BoardView(props: {
             presence={presence}
             tap={tap}
             onReload={onReload}
-            streamState={conn}
+            streamState={() => outOfSync() || reloading() ? "reconnecting" : conn()}
             close={closeItem}
             layout={opener.layout()}
             walk={opener.walk}

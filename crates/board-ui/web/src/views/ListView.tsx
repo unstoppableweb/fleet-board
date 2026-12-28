@@ -64,7 +64,7 @@ export function GroupedList(props: {
     if (scroll.firstElementChild) observer.observe(scroll.firstElementChild);
     const focusIn = ({ target }: FocusEvent): void => {
       focusEpoch += 1;
-      rowFocus = target instanceof HTMLElement && target.matches("[data-task], .grouped-toggle") && scroll.contains(target) ? target : undefined;
+      rowFocus = target instanceof HTMLElement && target.matches("[data-task], .grouped-toggle, .list-more") && scroll.contains(target) ? target : undefined;
     };
     const focusOut = ({ target }: FocusEvent): void => {
       if (target !== rowFocus) return;
@@ -129,8 +129,10 @@ export function GroupedList(props: {
     let target: () => HTMLElement | null | undefined;
     if (leaving) {
       target = () => layout?.querySelector<HTMLElement>('button[aria-pressed="true"]');
+    } else if (id === undefined) {
+      previous = undefined;
+      target = () => scroll;
     } else {
-      if (id === undefined) { previous = undefined; return; }
       const groupId = props.groupOf(id);
       const group = shown.find((entry) => entry.id === groupId);
       const current = group?.rowOrder();

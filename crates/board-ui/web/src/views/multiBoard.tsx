@@ -393,6 +393,7 @@ export interface MultiBoardItemPanelProps<E extends BoardEntry> {
   identity: Identity;
   entry: E;
   stream: MultiBoardStream<E>;
+  streamState: Accessor<ConnectionState>;
   state: ReturnType<typeof createMultiBoardPanelState>;
   number: number;
   mount: number;
@@ -498,6 +499,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       presence={props.presence}
       tap={props.stream.tap}
       onReload={(fn) => props.stream.onReload(props.entry, fn)}
+      streamState={() => (props.entry.view.board(), store.outOfSync || store.reloading ? "reconnecting" : props.streamState())}
       close={props.close}
       layout={props.layout}
       busy={props.busy}

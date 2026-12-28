@@ -264,8 +264,6 @@ export abstract class GroupedFilterController {
       return;
     }
 
-    this.querying = true;
-    this.onChange();
     await this.queryFull(text, this.epoch, true);
   }
 
@@ -350,6 +348,7 @@ export abstract class GroupedFilterController {
   private async queryFull(text: string, myEpoch: number, isFirst: boolean): Promise<void> {
     const mySeq = ++this.querySeq;
     this.querying = true;
+    this.onChange();
     const signal = this.newAbortSignal();
     try {
       const [parsedResult, queryResult] = await Promise.allSettled([

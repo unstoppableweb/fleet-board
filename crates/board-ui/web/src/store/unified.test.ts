@@ -783,13 +783,7 @@ describe("UnifiedFilterController", () => {
       ]));
     });
     const notices: string[] = [];
-    let onChange = (): void => {};
-    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => onChange(), (m) => notices.push(m));
-    const refresh = (): Promise<void> => {
-      const changed = new Promise<void>((resolve) => { onChange = resolve; });
-      ctrl.refresh();
-      return changed;
-    };
+    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => undefined, (m) => notices.push(m));
     await ctrl.setFilter("label:bug", { all_boards: true });
     await ctrl.loadMoreFiltered("active");
     expect(ctrl.idsFor("active")).toEqual(["tsk_1", "tsk_2"]);
@@ -799,8 +793,8 @@ describe("UnifiedFilterController", () => {
 
     // Background refresh fails on page 2 fetch: stored groupError must be scrubbed.
     failExtra = true;
-    await refresh();
-    expect(ctrl.groupError("queued")).toBeUndefined();
+    ctrl.refresh();
+    await vi.waitFor(() => expect(ctrl.groupError("queued")).toBeUndefined());
     await ctrl.loadMoreFiltered("queued");
     expect(ctrl.idsFor("queued")).toEqual(["tsk_3", "tsk_4"]);
     const gErr = ctrl.groupError("active")!;
@@ -813,18 +807,18 @@ describe("UnifiedFilterController", () => {
     // Failed top-level background refresh keeps retained rows and scrubs stored/notified error.
     failExtra = false;
     failRefresh = true;
-    await refresh();
+    ctrl.refresh();
+    await vi.waitFor(() => expect(ctrl.error).toContain(apiError ? "Refresh:" : "Could not filter tasks."));
     expect(ctrl.idsFor("active")).toEqual(["tsk_1"]);
     expect(ctrl.groupError("active")).toBe(gErr);
-    expect(ctrl.error).toContain(apiError ? "Refresh:" : "Could not filter tasks.");
     expect(ctrl.error).not.toContain("dXNlcjpwYXNz");
     expect(ctrl.error).not.toContain("transport.ts");
     expect(notices[notices.length - 1]).toBe(ctrl.error);
 
     // Retry recovers and clears the error.
     failRefresh = false;
-    await refresh();
-    expect(ctrl.error).toBeNull();
+    ctrl.refresh();
+    await vi.waitFor(() => expect(ctrl.error).toBeNull());
     expect(ctrl.groupError("active")).toBeUndefined();
     expect(ctrl.loaded).toBe(true);
     expect(safeFilterError({ opaque: "secret" })).toBe("Could not filter tasks.");

@@ -7,7 +7,7 @@
 // parent's project and priority, never its labels. The rows are read again
 // after any event about the parent's counters or one of its children, so the
 // ring follows other sessions live.
-import { createEffect, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
+import { createComputed, createEffect, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
 import { newIdempotencyKey } from "../api/client";
 import type { Agent, AgentRef, EventEnvelope, ItemCard, Label, Priority, Rpc, StatusCategory, StatusId } from "../api/types";
 import { countEdits, registerDraft } from "../navGuard";
@@ -57,6 +57,7 @@ export interface SubTasksProps {
   href: (number: number) => string;
   frozen: () => boolean;
   blocked: () => boolean;
+  stale: () => boolean;
   notify: (text: string) => void;
   /** Loaded by "Add sub-task" (a task without sub-tasks): the add field opens at once. */
   startAdding?: boolean;
@@ -121,18 +122,20 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
       setState("failed");
     }
   };
-  createEffect(on(p.blocked, (blocked) => {
+  createComputed(on([p.blocked, p.stale], ([blocked, stale], before) => {
     if (blocked) {
       reading += 1;
       setRows([]);
       setState("loading");
-    } else void read();
+    } else if (!stale || before?.[0] !== false) void read();
   }));
   onCleanup(p.onReload(() => void read()));
   // Another session's change: read again (one read per burst of events).
   let soon: ReturnType<typeof setTimeout> | undefined;
   const readSoon = (): void => {
     clearTimeout(soon);
+    reading += 1;
+    setState("loading");
     soon = setTimeout(() => void read(), 120);
   };
   onCleanup(() => clearTimeout(soon));
@@ -367,9 +370,12 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
     return (card.labels ?? []).map((id) => catalog.find((label) => label.id === id)).filter((label): label is Label => label !== undefined);
   };
 
-  const showSection = () => total() > 0 || state() !== "loaded" || adding();
+  const showSection = () => total() > 0 || state() !== "loaded" || adding() || p.stale();
+  let section!: HTMLDivElement;
+  keepFocusOnChange(() => [showSection(), rows()], (element) => section?.contains(element) === true,
+    () => addButton?.disabled ? section.closest<HTMLElement>("#item-panel") ?? undefined : addButton);
   return (
-    <div class="sub-tasks" classList={{ "item-section": showSection() }} role={showSection() ? "region" : undefined}
+    <div ref={section} class="sub-tasks" classList={{ "item-section": showSection() }} role={showSection() ? "region" : undefined}
       aria-labelledby={showSection() ? "item-subtasks-head" : undefined} data-testid="subtasks-section" data-done={done()} data-total={total()}>
       <div class="section-head">
         <Show when={showSection()}><h3 id="item-subtasks-head">

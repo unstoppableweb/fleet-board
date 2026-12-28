@@ -978,8 +978,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     };
   });
   const categoryByName = new Map<Category, UnifiedCategoryModel>(categories.map((cat) => [cat.category, cat]));
-  const listReady = createMemo(() => listView() && conn() === "live" && !loading() && !failed().length &&
-    included().every(({ store, view }) => (view.board(), !store.outOfSync && !store.reloading)));
+  const listReady = createMemo(() => listView() && conn() === "live" &&
+    included().every(({ store, view }) => (view.board(), store.cursor !== null && !store.outOfSync && !store.reloading)));
   const keepEmpty = (id: string): boolean => {
     if (!listReady()) return true;
     const cat = categoryByName.get(id as Category);
@@ -1625,6 +1625,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               identity={props.identity}
               entry={entry}
               stream={stream}
+              streamState={conn}
               state={panelState}
               number={number}
               mount={panelMount()}
