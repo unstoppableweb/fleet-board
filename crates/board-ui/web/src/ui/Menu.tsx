@@ -318,7 +318,12 @@ export function MenuList(props: MenuListProps): JSX.Element {
       if (end !== undefined) {
         pendingEnd = null;
         setActive(end.id);
-        queueMicrotask(() => setCurrent(end.id, true));
+        queueMicrotask(() => {
+          const at = document.activeElement;
+          if (active() === end.id && (at === listEl || at === null || at === document.body)) {
+            setCurrent(end.id, true);
+          }
+        });
         return;
       }
     }

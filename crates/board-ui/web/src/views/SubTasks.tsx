@@ -118,7 +118,13 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
         after = result.next;
         more = page === MAX_PAGES - 1;
       }
-      setRows(found.map((card) => milestones.applyTo(card)));
+      setRows((prev) => {
+        const held = new Map(prev.map((row) => [row.id, row]));
+        return found.map((card) => {
+          const current = held.get(card.id);
+          return milestones.applyTo(current !== undefined && current.version > card.version ? current : card);
+        });
+      });
       setState(more ? "truncated" : "loaded");
     } catch {
       if (!alive || ticket !== reading) return;

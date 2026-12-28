@@ -8,7 +8,7 @@
 // opener. The target (`target.ts`) defines what a pick writes.
 // Names, titles and typed filters are displayed through `redactText`.
 import { createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX, type Setter } from "solid-js";
-import { cursorSeq, type Agent, type AgentRef, type EstimateScale, type EventEnvelope, type ItemCard, type Label, type MilestoneId, type MilestoneRow, type Rpc } from "../../api/types";
+import { type Agent, type AgentRef, type EstimateScale, type EventEnvelope, type ItemCard, type Label, type MilestoneId, type MilestoneRow, type Rpc } from "../../api/types";
 import { estimateLabel, scalePoints } from "../../estimate";
 import { redactText } from "../../safeLinks";
 import { listAgents, agentLabel } from "../../store/agents";
@@ -356,45 +356,28 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   const milestoneLoading = (): boolean => p.kind === "milestone" && milestoneList() === undefined && !milestoneFailed();
   if (p.kind === "milestone" && milestoneProject) {
     let closed = false;
-    let catalogSeq = -1;
-    let catalogEventSeq = -1;
-    let retriedEventSeq = -1;
-    let catalogTicket = 0;
-    let catalogAbort: AbortController | undefined;
-    const loadMilestones = (reset = false): void => {
+    const abort = new AbortController();
+    const close = (): void => {
       if (closed) return;
-      if (reset) {
-        catalogSeq = -1;
-        catalogEventSeq = -1;
-        retriedEventSeq = -1;
-      }
-      catalogAbort?.abort();
-      const abort = (catalogAbort = new AbortController());
-      const ticket = (catalogTicket += 1);
-      void p.target.rpc("list_project_milestones", { project: milestoneProject }, abort.signal).then(
-        (result) => {
-          if (closed || abort.signal.aborted || ticket !== catalogTicket || card()?.project_id !== milestoneProject) return;
-          const seq = cursorSeq(result.cursor);
-          if (seq < catalogSeq) return;
-          catalogSeq = seq;
-          setMilestoneList(result.milestones);
-          setMilestoneFailed(false);
-          if (catalogEventSeq > seq && retriedEventSeq < catalogEventSeq) {
-            retriedEventSeq = catalogEventSeq;
-            loadMilestones();
-          }
-        },
-        () => {
-          if (closed || abort.signal.aborted || ticket !== catalogTicket || card()?.project_id !== milestoneProject) return;
-          setMilestoneFailed(true);
-        },
-      );
+      closed = true;
+      abort.abort();
+      p.closed();
     };
     onCleanup(() => {
       closed = true;
-      catalogAbort?.abort();
+      abort.abort();
     });
-    loadMilestones();
+    void p.target.rpc("list_project_milestones", { project: milestoneProject }, abort.signal).then(
+      (result) => {
+        if (closed || abort.signal.aborted || card()?.project_id !== milestoneProject) return;
+        setMilestoneList(result.milestones);
+        setMilestoneFailed(false);
+      },
+      () => {
+        if (closed || abort.signal.aborted || card()?.project_id !== milestoneProject) return;
+        setMilestoneFailed(true);
+      },
+    );
     if (p.tap) {
       onCleanup(
         p.tap((event) => {
@@ -406,21 +389,11 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
           ) return;
           const data = typeof event.data === "object" && event.data !== null ? (event.data as Record<string, unknown>) : undefined;
           const eventProject = typeof data?.project_id === "string" ? data.project_id : event.item;
-          if (eventProject !== milestoneProject || event.seq <= catalogSeq) return;
-          catalogEventSeq = Math.max(catalogEventSeq, event.seq);
-          if (event.kind === "project_milestone_renamed") {
-            const m = typeof data?.milestone === "object" && data.milestone !== null ? (data.milestone as Record<string, unknown>) : undefined;
-            if (typeof m?.id === "string" && typeof m.name === "string") {
-              setMilestoneList((list) => list?.map((row) => (row.milestone.id === m.id ? { ...row, milestone: { ...row.milestone, name: m.name as string } } : row)));
-            }
-          } else if (event.kind === "project_milestone_deleted" && typeof data?.milestone_id === "string") {
-            setMilestoneList((list) => list?.filter((row) => row.milestone.id !== data.milestone_id));
-          }
-          loadMilestones();
+          if (eventProject === milestoneProject) close();
         }),
       );
     }
-    if (p.onReload) onCleanup(p.onReload(() => loadMilestones(true)));
+    if (p.onReload) onCleanup(p.onReload(close));
   }
 
   const milestoneRows = (): MenuItem[] => {
