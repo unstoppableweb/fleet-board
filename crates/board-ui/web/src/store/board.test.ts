@@ -4281,3 +4281,86 @@ describe("BoardFilterController", () => {
     ctrl.dispose();
   });
 });
+
+describe("BoardStore milestone reconciliation", () => {
+  const projectId = "prj_1";
+  const m1 = "mst_1";
+  const m2 = "mst_2";
+
+  it("updates open cards on milestone rename and delete and ignores stale seqs", () => {
+    const store = new BoardStore();
+    const t1 = card("tsk_1", todo, "a0", 1, { project_id: projectId, milestone: { id: m1, name: "Alpha" } });
+    const t2 = card("tsk_2", todo, "b0", 1, { project_id: projectId, milestone: { id: m1, name: "Alpha" } });
+    const t3 = card("tsk_3", todo, "c0", 1, { project_id: projectId, milestone: { id: m2, name: "Beta" } });
+    store.applySnapshot(snapshot(boardA, 10, [{ status: status(todo, 0), items: [t1, t2, t3], total: 3 }]));
+
+    store.applyEvent(event(boardA, 9, "project_milestone_renamed", {
+      project_id: projectId,
+      milestone: { id: m1, project_id: projectId, name: "Stale", position: 0 },
+    }));
+    expect(store.card(t1.id)?.milestone).toEqual({ id: m1, name: "Alpha" });
+
+    store.applyEvent(event(boardA, 12, "project_milestone_renamed", {
+      project_id: projectId,
+      milestone: { id: m1, project_id: projectId, name: "Alpha 2", position: 0 },
+    }));
+    expect(store.card(t1.id)?.milestone).toEqual({ id: m1, name: "Alpha 2" });
+    expect(store.card(t2.id)?.milestone).toEqual({ id: m1, name: "Alpha 2" });
+    expect(store.card(t3.id)?.milestone).toEqual({ id: m2, name: "Beta" });
+
+    store.applyEvent(event(boardA, 11, "item_updated", {
+      item: card(t1.id, todo, "a0", 2, { project_id: projectId, milestone: { id: m1, name: "Alpha" } }),
+    }));
+    expect(store.card(t1.id)?.milestone).toEqual({ id: m1, name: "Alpha 2" });
+
+    store.seedHeldCards(
+      [card(t1.id, todo, "a0", 2, { project_id: projectId, comment_count: 4, milestone: { id: m1, name: "Alpha 3" } })],
+      cursor(boardA, 13),
+    );
+    expect(store.card(t1.id)).toMatchObject({ comment_count: 4, milestone: { id: m1, name: "Alpha 3" } });
+
+    store.applyEvent(event(boardA, 15, "project_milestone_deleted", {
+      project_id: projectId,
+      milestone_id: m1,
+    }));
+    expect(store.card(t1.id)?.milestone).toBeUndefined();
+    expect(store.card(t2.id)?.milestone).toBeUndefined();
+    expect(store.card(t3.id)?.milestone).toEqual({ id: m2, name: "Beta" });
+
+    store.applyEvent(event(boardA, 14, "item_updated", {
+      item: card(t1.id, todo, "a0", 3, { project_id: projectId, milestone: { id: m1, name: "Alpha 3" } }),
+    }));
+    expect(store.card(t1.id)?.milestone).toBeUndefined();
+
+    store.applyEvent(event(boardA, 16, "item_updated", {
+      item: card(t1.id, todo, "a0", 4, { project_id: projectId, milestone: { id: m2, name: "Beta" } }),
+    }));
+    expect(store.card(t1.id)?.milestone).toEqual({ id: m2, name: "Beta" });
+
+    store.applyEvent(event(boardA, 17, "item_updated", {
+      item: card(t1.id, todo, "a0", 5, { project_id: projectId }),
+    }));
+    expect(store.card(t1.id)?.milestone).toBeUndefined();
+
+    store.applyEvent(event(boardA, 18, "project_milestone_created", {
+      project_id: projectId,
+      milestone: { id: "mst_3", project_id: projectId, name: "Gamma", position: 1 },
+    }));
+    store.applyEvent(event(boardA, 19, "project_milestones_reordered", {
+      project_id: projectId,
+      order: ["mst_3", m2],
+    }));
+    expect(store.card(t3.id)?.milestone).toEqual({ id: m2, name: "Beta" });
+  });
+
+  it("clears milestone seq state on a reset snapshot", () => {
+    const store = new BoardStore();
+    const t1 = card("tsk_1", todo, "a0", 1, { project_id: projectId, milestone: { id: m1, name: "Alpha" } });
+    store.applySnapshot(snapshot(boardA, 10, [{ status: status(todo, 0), items: [t1], total: 1 }]));
+    store.applyEvent(event(boardA, 12, "project_milestone_deleted", { project_id: projectId, milestone_id: m1 }));
+    expect(store.card(t1.id)?.milestone).toBeUndefined();
+
+    store.applySnapshot(snapshot(boardA, 5, [{ status: status(todo, 0), items: [t1], total: 1 }]), true);
+    expect(store.card(t1.id)?.milestone).toEqual({ id: m1, name: "Alpha" });
+  });
+});

@@ -8,11 +8,12 @@
 // opener. The target (`target.ts`) defines what a pick writes.
 // Names, titles and typed filters are displayed through `redactText`.
 import { createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX, type Setter } from "solid-js";
-import type { Agent, AgentRef, EstimateScale, ItemCard, Label, Rpc } from "../../api/types";
+import type { Agent, AgentRef, EstimateScale, ItemCard, Label, MilestoneId, MilestoneRow, Rpc } from "../../api/types";
 import { estimateLabel, scalePoints } from "../../estimate";
 import { redactText } from "../../safeLinks";
 import { listAgents, agentLabel } from "../../store/agents";
 import { PriorityIcon, priorityName } from "../../ui/Glyph";
+import { MilestoneIcon } from "../../ui/icons";
 import { StatusGlyph } from "../../ui/StatusGlyph";
 import { Menu, type MenuItem, type MenuSource } from "../../ui/Menu";
 import { searchItems } from "../itemSearch";
@@ -21,7 +22,7 @@ import { pick, READ, shown, type Value } from "./queue";
 import { createLabel, type PropertyTarget } from "./target";
 
 export interface PropertyMenuProps {
-  kind: PropertyKind | "estimate";
+  kind: PropertyKind | "estimate" | "milestone";
   target: PropertyTarget;
   /** What the menu hangs from (a card, the panel's button). */
   anchor: () => Element | undefined;
@@ -36,6 +37,7 @@ export interface PropertyMenuProps {
   searchable?: boolean;
   estimateScale?: () => EstimateScale | undefined;
   setEstimate?: (points: number | null) => void;
+  setMilestone?: (id: MilestoneId | null) => void;
   saving?: boolean;
   notice?: string;
   save?: (prop: PropertyKind, send: (version: number) => Promise<unknown>) => Promise<boolean>;
@@ -48,6 +50,7 @@ const LABEL: Record<PropertyMenuProps["kind"], string> = {
   owner: "Assign",
   labels: "Labels",
   project: "Set project",
+  milestone: "Set milestone",
   parent: "Set parent",
 };
 
@@ -56,6 +59,7 @@ const SEARCH: Partial<Record<PropertyMenuProps["kind"], string>> = {
   owner: "Search agents",
   labels: "Search labels",
   project: "Search projects",
+  milestone: "Search milestones",
   parent: "Search tasks",
 };
 
@@ -343,10 +347,66 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
     }));
   };
 
+  const [milestoneList, setMilestoneList] = createSignal<readonly MilestoneRow[]>();
+  const [milestoneFailed, setMilestoneFailed] = createSignal(false);
+  if (p.kind === "milestone") {
+    const project = card()?.project_id;
+    if (project) {
+      const abort = new AbortController();
+      onCleanup(() => abort.abort());
+      void p.target.rpc("list_project_milestones", { project }, abort.signal).then(
+        (result) => {
+          if (!abort.signal.aborted) setMilestoneList(result.milestones);
+        },
+        () => {
+          if (!abort.signal.aborted) setMilestoneFailed(true);
+        },
+      );
+    }
+  }
+
+  const milestoneRows = (): MenuItem[] => {
+    const current = card()?.milestone;
+    const rows: MenuItem[] = [{
+      id: NONE,
+      label: "No milestone",
+      kind: "radio",
+      checked: current === undefined,
+      icon: () => MilestoneIcon(),
+      testid: "milestone-none",
+    }];
+    const loaded = milestoneList() ?? [];
+    for (const { milestone } of loaded) {
+      rows.push({
+        id: milestone.id,
+        label: redactText(milestone.name),
+        kind: "radio",
+        checked: milestone.id === current?.id,
+        icon: () => MilestoneIcon(milestone.id === current?.id),
+        data: { milestone: milestone.id },
+        testid: "milestone-option",
+      });
+    }
+    if (current !== undefined && !loaded.some(({ milestone }) => milestone.id === current.id)) {
+      rows.push({
+        id: current.id,
+        label: redactText(current.name),
+        kind: "radio",
+        checked: true,
+        icon: () => MilestoneIcon(true),
+        data: { milestone: current.id },
+        testid: "milestone-option",
+      });
+    }
+    return rows;
+  };
+
   const items = (): MenuSource => {
     switch (p.kind) {
       case "estimate":
         return estimateRows();
+      case "milestone":
+        return milestoneRows();
       case "status":
         return statusRows();
       case "priority":
@@ -365,6 +425,8 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
     switch (p.kind) {
       case "estimate":
         return p.setEstimate?.(item.id === NONE ? null : Number(item.id));
+      case "milestone":
+        return p.setMilestone?.(item.id === NONE ? null : item.id);
       case "labels": {
         const label = p.target.labels().find((l) => l.id === item.id);
         if (label) pickLabel(label);
@@ -381,8 +443,8 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   return (
     <Menu
       open
-      waiting={p.saving}
-      notice={p.notice}
+      waiting={p.saving || (p.kind === "milestone" && milestoneList() === undefined && !milestoneFailed())}
+      notice={p.notice ?? (p.kind === "milestone" && milestoneFailed() ? "Could not load milestones. Try again." : undefined)}
       stayOpen={p.save !== undefined}
       onOpenChange={(open) => {
         if (!open) p.closed();
@@ -395,7 +457,13 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       autoFocus={p.kind === "project" || p.kind === "parent" ? "first" : "checked"}
       returnFocus={p.returnFocus}
       onSelect={select}
-      footer={p.kind === "project" || p.kind === "parent" ? () => (p.titleSearch ? "Type part of a title." : "Title search is not supported by this store.") : undefined}
+      footer={
+        p.kind === "project" || p.kind === "parent"
+          ? () => (p.titleSearch ? "Type part of a title." : "Title search is not supported by this store.")
+          : p.kind === "milestone" && milestoneList()?.length === 0
+            ? () => "No milestones in this project yet."
+            : undefined
+      }
       emptyText={p.kind === "labels" ? "No labels yet: type a name to create one." : undefined}
       create={p.kind === "labels" ? { label: (query) => redactText(query.includes("/") ? `Create “${query.trim()}” (group/label)` : `Create label “${query.trim()}”`), run: create } : undefined}
       testid={`${p.kind}-menu`}

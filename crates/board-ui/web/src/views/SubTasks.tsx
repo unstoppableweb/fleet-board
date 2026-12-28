@@ -19,7 +19,7 @@ import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
 import { isComposing, keepFocusOnChange, layerContains } from "../ui/layers";
 import { StatusGlyph } from "../ui/StatusGlyph";
-import { LabelChip } from "./Card";
+import { LabelChip, MilestoneBadge } from "./Card";
 import { loadPropertyMenu } from "./properties";
 import type { PropertyKind } from "./properties/model";
 import type { PropertyTarget } from "./properties/target";
@@ -142,6 +142,11 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
   onCleanup(() => clearTimeout(soon));
   onCleanup(
     p.tap((event) => {
+      if (event.kind === "project_milestone_renamed" || event.kind === "project_milestone_deleted") {
+        const projectId = isRecord(event.data) && typeof event.data.project_id === "string" ? event.data.project_id : event.item;
+        if (projectId !== undefined && rows().some((row) => row.project_id === projectId)) readSoon();
+        return;
+      }
       if (!CHILD_EVENTS.has(event.kind)) return;
       const { ids, parents } = eventItems(event);
       const id = parentId();
@@ -437,6 +442,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
                     <span class="sub-task-ref">#{card.number}</span> {redactText(card.title)}
                   </a>
                   <span class="spacer" />
+                  <Show when={card.milestone}>{(m) => <MilestoneBadge name={m().name} />}</Show>
                   <button type="button" class="sub-task-prop sub-task-labels" aria-label={`Labels of #${card.number}. Change labels`} data-testid="subtask-labels" disabled={p.frozen()} onClick={(e) => openMenu(card.id, "labels", e.currentTarget)}>
                     <For each={labelsOf(card)}>{(label) => <LabelChip label={label} />}</For>
                   </button>

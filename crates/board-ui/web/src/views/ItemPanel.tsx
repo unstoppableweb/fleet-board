@@ -11,12 +11,12 @@ import { Button, IconButton } from "../ui/Button";
 import { Notice } from "../ui/Notice";
 import type { BoardSlugs } from "./boardSlugs";
 import { boardMark } from "./BoardMark";
-import { ChevronDownIcon, ChevronRightIcon, CloseIcon, navIcon, PlusIcon } from "../ui/icons";
+import { ChevronDownIcon, ChevronRightIcon, CloseIcon, MilestoneIcon, navIcon, PlusIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { Tooltip } from "../ui/Tooltip";
 import { isApiError, newIdempotencyKey } from "../api/client";
 import type { ConnectionState } from "../api/sse";
-import { type Agent, type AgentRef, type BoardSummary, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, MOVE_BOARD_FEATURE, type Rpc, type StatusCategory, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
+import { type Agent, type AgentRef, type BoardSummary, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, type MilestoneId, MOVE_BOARD_FEATURE, PROJECT_MILESTONES_FEATURE, type Rpc, type StatusCategory, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
 import { type DescribeContext, type Described, describeEvent, readChanges } from "../history";
 import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../store/feed";
 import { groupFeed, stableRows, type FeedGroup as Group, type FeedRow } from "../store/feedGroups";
@@ -494,8 +494,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       .then(
         () => true,
         (error: unknown) => {
-          if (tell && errorCode(error) === "conflict" && errorReason(error) === "version_mismatch") {
-            tell("Change not saved. The item changed meanwhile.");
+          const readAgain =
+            (errorCode(error) === "conflict" && (errorReason(error) === "version_mismatch" || errorReason(error) === "task_project_changed"))
+            || (isApiError(error) && error.details?.read_first === true);
+          if (tell && readAgain) {
+            if (errorCode(error) === "conflict" && errorReason(error) === "version_mismatch") tell("Change not saved. The item changed meanwhile.");
+            else fail(what, mark, tell)(error);
             return controller.repull().then(() => false);
           }
           fail(what, mark, tell)(error);
@@ -1103,12 +1107,13 @@ function Title(p: { card: ItemCard; controller: ItemController; track: () => voi
 }
 
 /** How the panel's notices name a refused picker write of each property. */
-const PANEL_WHAT: Record<PropertyKind | "estimate", string> = {
+const PANEL_WHAT: Record<PropertyKind | "estimate" | "milestone", string> = {
   status: "change the status",
   priority: "set the priority",
   owner: "set the owner",
   labels: "change the labels",
   project: "set the project",
+  milestone: "set the milestone",
   parent: "set the parent",
   estimate: "set the estimate",
 };
@@ -1138,7 +1143,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     track();
     return controller.store.card ?? p.card;
   };
-  type WriteRow = PropertyKind | "estimate" | "due" | "subscribers";
+  type WriteRow = PropertyKind | "estimate" | "milestone" | "due" | "subscribers";
   const disabled = (): boolean => busy() || queued() || frozen();
   const [failure, setFailure] = createSignal<{ row: WriteRow; text: string }>();
   const save = (row: WriteRow, what: string, send: (version: number) => Promise<unknown>): Promise<boolean> => {
@@ -1146,7 +1151,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     const { version } = card();
     setFailure(undefined);
     return write(what, setBusy, async () => send(version), (text) => {
-      if (disposed && (row === "labels" || row === "project" || row === "parent")) navigation?.notify(`Could not ${what}.`);
+      if (disposed && (row === "labels" || row === "project" || row === "milestone" || row === "parent")) navigation?.notify(`Could not ${what}.`);
       else setFailure({ row, text: redactText(text) });
     });
   };
@@ -1222,6 +1227,16 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       if (ok) closePicker();
     });
   };
+  const milestonesEnabled = (): boolean => props.features?.includes(PROJECT_MILESTONES_FEATURE) ?? false;
+  const setMilestone = (id: MilestoneId | null): void => {
+    if (disabled()) return;
+    const projectId = card().project_id;
+    if (!projectId) return;
+    if ((card().milestone?.id ?? null) === id) return closePicker();
+    void save("milestone", PANEL_WHAT.milestone, (version) => controller.setMilestone(id, projectId, newIdempotencyKey(), version)).then((ok) => {
+      if (ok) closePicker();
+    });
+  };
   // The due date: a button that opens the picker (Linear's `Shift D` too).
   let dueButton: HTMLButtonElement | undefined;
   const [dueOpen, setDueOpen] = createSignal(false);
@@ -1284,9 +1299,11 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   type MenuModule = Awaited<ReturnType<typeof loadPropertyMenu>>;
   let fields: HTMLElement | undefined;
   const aside = (): HTMLElement | undefined => fields?.closest("aside") ?? undefined;
-  type PropertyRow = PropertyKind | "estimate" | "subscriber";
+  type PropertyRow = PropertyKind | "estimate" | "milestone" | "subscriber";
   type RowKind = PropertyRow | "subscription-level";
-  const menuBlocked = (kind: RowKind): boolean => disabled() || (kind === "estimate" && !estimatesOn(scale()));
+  const menuBlocked = (kind: RowKind): boolean => disabled()
+    || (kind === "estimate" && !estimatesOn(scale()))
+    || (kind === "milestone" && (!milestonesEnabled() || !card().project_id));
   const buttons: Partial<Record<RowKind, HTMLElement>> = {};
   let opening = 0;
   const closePicker = (): void => {
@@ -1368,6 +1385,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     const open = menu();
     return writeBlocked()
       || (open?.kind === "estimate" && !estimatesOn(scale()))
+      || (open?.kind === "milestone" && (!milestonesEnabled() || !card().project_id))
       || (open?.kind === "subscription-level" && (open.subscriber === undefined ? props.self === null || subscribed() || owning() : !subscribers().includes(open.subscriber)));
   };
   keepFocusOnChange(overlayBlocked, (element) => {
@@ -1553,6 +1571,23 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           </div>
           <RowError row="project" />
         </section>
+        <Show when={milestonesEnabled() && card().project_id}>
+          <section class="item-section" data-testid="milestone-section">
+            <h3>Milestone</h3>
+            <PropButton
+              kind="milestone"
+              label={card().milestone ? redactText(`Milestone: ${card().milestone!.name}. Change milestone`) : "Milestone: No milestone. Set milestone"}
+              testid="milestone-edit"
+              unset={!card().milestone}
+            >
+              <PropertyValue
+                icon={() => MilestoneIcon(card().milestone !== undefined)}
+                text={card().milestone ? redactText(card().milestone!.name) : (writeBlocked() ? "No milestone" : "Set milestone")}
+              />
+            </PropButton>
+            <RowError row="milestone" />
+          </section>
+        </Show>
         <Show when={card().parent_id}>
           <section class="item-section"><h3>Parent</h3>
             <div class="column-row">
@@ -1636,6 +1671,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               titleSearch={props.titleSearch === true}
               estimateScale={scale}
               setEstimate={setEstimate}
+              setMilestone={setMilestone}
               presence={props.presence ?? null}
             />
           );

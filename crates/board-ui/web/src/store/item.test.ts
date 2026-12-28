@@ -3478,3 +3478,68 @@ describe("ItemStore: task relations reconcile by seq (phase 16)", () => {
     for (const id of pending) expect(controller.relatedItem(id)?.title).toBe("Fresh reference");
   });
 });
+
+describe("ItemStore milestone reconciliation", () => {
+  const projectId = "prj_1";
+  const m1 = "mst_1";
+  const m2 = "mst_2";
+
+  it("reconciles milestone renames, deletes and item updates by seq", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(2, "desc", { project_id: projectId, milestone: { id: m1, name: "Alpha" } }), cursor(10));
+    s.applyHistoryPage(page([], 10));
+
+    s.applyEvent(event(9, "project_milestone_renamed", {
+      project_id: projectId,
+      milestone: { id: m1, project_id: projectId, name: "Older", position: 0 },
+    }, { item: projectId }));
+    expect(s.card?.milestone).toEqual({ id: m1, name: "Alpha" });
+
+    s.applyEvent(event(12, "project_milestone_renamed", {
+      project_id: projectId,
+      milestone: { id: m1, project_id: projectId, name: "Alpha 2", position: 0 },
+    }, { item: projectId }));
+    expect(s.card?.milestone).toEqual({ id: m1, name: "Alpha 2" });
+    expect(s.history.items).toHaveLength(0);
+
+    s.applyEvent(event(11, "item_updated", {
+      item: card(3, { project_id: projectId, milestone: { id: m1, name: "Alpha" } }),
+      fields: ["title"],
+    }));
+    expect(s.card?.milestone).toEqual({ id: m1, name: "Alpha 2" });
+
+    s.applyWritten(card(4, { project_id: projectId, milestone: { id: m1, name: "Alpha 3" } }));
+    expect(s.card?.milestone).toEqual({ id: m1, name: "Alpha 3" });
+
+    s.applyEvent(event(15, "project_milestone_deleted", {
+      project_id: projectId,
+      milestone_id: m1,
+    }, { item: projectId }));
+    expect(s.card?.milestone).toBeUndefined();
+    expect(s.history.items).toHaveLength(1);
+
+    s.applyDetail(detail(5, "desc", { project_id: projectId, milestone: { id: m1, name: "Alpha 3" } }), cursor(14));
+    expect(s.card?.milestone).toBeUndefined();
+
+    s.applyWritten(card(6, { project_id: projectId, milestone: { id: m1, name: "Alpha 3" } }));
+    expect(s.card?.milestone).toBeUndefined();
+
+    s.applyEvent(event(16, "item_updated", {
+      item: card(7, { project_id: projectId, milestone: { id: m2, name: "Beta" } }),
+      fields: ["milestone_id"],
+    }));
+    expect(s.card?.milestone).toEqual({ id: m2, name: "Beta" });
+
+    const beforeCatalog = s.history.items.length;
+    s.applyEvent(event(17, "project_milestone_created", {
+      project_id: projectId,
+      milestone: { id: "mst_3", project_id: projectId, name: "Gamma", position: 1 },
+    }, { item: projectId }));
+    s.applyEvent(event(18, "project_milestones_reordered", {
+      project_id: projectId,
+      order: ["mst_3", m2],
+    }, { item: projectId }));
+    expect(s.history.items).toHaveLength(beforeCatalog);
+    expect(s.card?.milestone).toEqual({ id: m2, name: "Beta" });
+  });
+});

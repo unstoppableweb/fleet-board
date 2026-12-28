@@ -154,9 +154,13 @@
   white-space: nowrap;
 }
 
-/* Narrow: the labels give way; the ref, status, title, owner and date stay. */
+/* Narrow: the labels give way; the ref, status, title, milestone, owner and date stay. */
 @media (max-width: 600px) {
   .grouped-labels {
     display: none;
+  }
+
+  .grouped-row .milestone-badge {
+    max-width: 96px;
   }
 }

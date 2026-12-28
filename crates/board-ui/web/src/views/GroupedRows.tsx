@@ -11,7 +11,7 @@ import { redactParts, redactText } from "../safeLinks";
 import { ago } from "../time";
 import { ChevronDownIcon } from "../ui/icons";
 import { StatusGlyph } from "../ui/StatusGlyph";
-import { LabelChip } from "./Card";
+import { LabelChip, MilestoneBadge } from "./Card";
 import "../styles/grouped-rows.css";
 
 export interface RowGroup<Row = ItemCard> {
@@ -37,6 +37,7 @@ export interface RowFields {
   statusLabel?: string | undefined;
   title: string;
   note?: string | undefined;
+  milestone?: string | undefined;
   labels: readonly Label[];
   owner?: string | undefined;
   progress?: string | undefined;
@@ -56,6 +57,7 @@ export function composeRowFields(input: RowFields & { number: number }): RowFiel
   const statusIdx = push(input.statusLabel);
   const titleIdx = push(input.title);
   const noteIdx = push(input.note);
+  const milestoneIdx = push(input.milestone);
   const labelIndices = input.labels.map((label) => push(label.name));
   const ownerIdx = push(input.owner);
   const progressIdx = push(input.progress);
@@ -67,6 +69,7 @@ export function composeRowFields(input: RowFields & { number: number }): RowFiel
     statusLabel: at(statusIdx),
     title: at(titleIdx) ?? input.title,
     note: at(noteIdx),
+    milestone: at(milestoneIdx),
     labels: input.labels.map((label, i) => {
       const name = at(labelIndices[i]!) ?? label.name;
       return name === label.name ? label : { ...label, name };
@@ -129,6 +132,7 @@ export function GroupedRows<Row>(props: {
               statusLabel: st?.note ? undefined : st?.name ?? group.name,
               title: c.title,
               note: st?.note,
+              milestone: c.milestone?.name,
               labels,
               owner: c.owner ? `@${c.owner.name}` : undefined,
               progress: c.kind === "project" ? `${c.open_task_count ?? 0}/${c.task_count ?? 0} open` : undefined,
@@ -177,6 +181,14 @@ export function GroupedRows<Row>(props: {
                   </span>
                   {" "}
                 </>
+              </Show>
+              <Show when={fields().milestone}>
+                {(name) => (
+                  <>
+                    <MilestoneBadge name={name()} />
+                    {" "}
+                  </>
+                )}
               </Show>
               <span class="grouped-labels">
                 <For each={fields().labels}>

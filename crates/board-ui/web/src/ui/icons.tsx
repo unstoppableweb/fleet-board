@@ -46,3 +46,7 @@ export const LinkIcon = (): JSX.Element => svg(<path d="M6.75 9.25a2.5 2.5 0 003
 export const StarIcon = (filled: boolean): JSX.Element => svg(
   <path d="M8 1.3l2.1 4.3 4.7.7-3.4 3.3.8 4.7L8 12.1l-4.2 2.2.8-4.7-3.4-3.3 4.7-.7Z" fill={filled ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />,
 );
+
+export const MilestoneIcon = (filled = false): JSX.Element => svg(
+  <path d="M8 2 14 8 8 14 2 8Z" fill={filled ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />,
+);

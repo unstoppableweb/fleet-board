@@ -1,5 +1,5 @@
 import type { Accessor, JSX } from "solid-js";
-import { SUBSCRIPTION_LEVELS, type Agent, type EstimateScale, type SubscriptionLevel } from "../../api/types";
+import { SUBSCRIPTION_LEVELS, type Agent, type EstimateScale, type MilestoneId, type SubscriptionLevel } from "../../api/types";
 import { agentLabel } from "../../store/agents";
 import type { ItemController } from "../../store/itemController";
 import { Menu, type MenuItem } from "../../ui/Menu";
@@ -9,7 +9,7 @@ import type { PropertyKind } from "./model";
 import PropertyMenu from "./PropertyMenu";
 import type { PropertyTarget } from "./target";
 
-export type PanelMenuKind = PropertyKind | "estimate" | "subscriber" | "subscription-level";
+export type PanelMenuKind = PropertyKind | "estimate" | "milestone" | "subscriber" | "subscription-level";
 
 const live = (a?: HTMLElement, b?: HTMLElement): HTMLElement | undefined =>
   a?.isConnected ? a : b?.isConnected ? b : undefined;
@@ -26,11 +26,12 @@ export function PanelMenu(p: {
   notice?: string;
   presence: PresenceUi | null;
   save: (row: PropertyKind | "subscribers", what: string, send: (version: number) => Promise<unknown>) => Promise<boolean>;
-  what: Record<PropertyKind | "estimate", string>;
+  what: Record<PropertyKind | "estimate" | "milestone", string>;
   agents: Accessor<Agent[] | undefined>;
   titleSearch: boolean;
   estimateScale: () => EstimateScale | undefined;
   setEstimate: (points: number | null) => void;
+  setMilestone: (id: MilestoneId | null) => void;
   joinLevel: (level: SubscriptionLevel) => void;
 }): JSX.Element {
   const kind = p.open.kind;
@@ -50,6 +51,7 @@ export function PanelMenu(p: {
         searchable
         estimateScale={p.estimateScale}
         setEstimate={p.setEstimate}
+        setMilestone={p.setMilestone}
         presence={(agent) => <PresenceDot ui={p.presence} agent={agent} />}
       />
     );

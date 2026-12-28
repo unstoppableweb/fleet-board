@@ -174,6 +174,8 @@ export function conflictText(error: unknown): string | undefined {
       return "its key is already used on that board";
     case "quota_exceeded":
       return "its files would pass that board's attachment quota";
+    case "task_project_changed":
+      return "the task's project changed meanwhile";
     default:
       return undefined;
   }
@@ -1103,6 +1105,18 @@ export class ItemController {
    */
   async setDue(due: string | null, key: string, ifVersion: number): Promise<ItemCard> {
     return this.updateProperties({ due, if_version: ifVersion }, key);
+  }
+
+  async setMilestone(milestone: string | null, project: string, key: string, ifVersion: number): Promise<ItemCard> {
+    const timeline = this.timelineCount;
+    const result = await this.call(
+      "set_task_milestone",
+      { task: this.requireId(), project, ...(milestone === null ? {} : { milestone }), if_version: ifVersion },
+      undefined,
+      { idempotency_key: key },
+    );
+    this.written(result.item, timeline);
+    return result.item;
   }
 
   /** The board's statuses (both kinds, in board order), for the status picker; empty until read. */
