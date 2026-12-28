@@ -7030,8 +7030,12 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   the item panel's title and description editors, the inbox panel, the
   Find PR menu and a structured wait's question form) are lazy chunks loaded with dynamic
   `import()` when first opened, outside that budget, each with the
-  stylesheets it imports. The board and Unified views request the drag
-  module on mount. The move-message dialog ships in the entry bundle.
+  stylesheets it imports. The board and Unified views load the drag
+  module on the first drag intent rather than on mount. The move-message
+  dialog (`DropMessage.tsx`) loads lazily in the `prompts.ts` chunk when
+  a drop asks for a message. The tooltip overlay (`tooltipOverlay.tsx`,
+  `place.ts`, and `tooltip.css`) loads on the first hover or keyboard
+  focus intent while `aria-describedby` stays in the entry.
   Per-chunk CSS: item-panel, activity, markdown, and
   mentions rules load through `views/panelStyles.ts`. Inbox and create-form
   rules load through `views/sidePanelStyles.ts`, and board settings rules
