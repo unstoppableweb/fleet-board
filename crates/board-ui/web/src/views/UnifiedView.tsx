@@ -978,14 +978,15 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     };
   });
   const categoryByName = new Map<Category, UnifiedCategoryModel>(categories.map((cat) => [cat.category, cat]));
-  const listReady = createMemo(() => listView() && conn() === "live" &&
-    included().every(({ store, view }) => (view.board(), store.cursor !== null && !store.outOfSync && !store.reloading)));
+  const listPending = createMemo(() => listView() &&
+    included().some(({ store, view }) => (view.board(), store.cursor === null)));
   const keepEmpty = (id: string): boolean => {
-    if (!listReady()) return true;
+    if (!included().length) return false;
+    if (listPending()) return true;
     const cat = categoryByName.get(id as Category);
     if (cat?.filterActive()) return !serverFilter?.complete(id);
     const col = source ? source.group(id) : cat?.server();
-    return col?.next !== undefined || !!col?.failed || (source !== undefined && !source.pages.complete) ||
+    return col?.next !== undefined || !!col?.failed || !!(source && (source.pages.loading || source.pages.failed || source.pages.truncated)) ||
       (!!query().trim() && !queryFilter());
   };
   const listGroups: ListGroup[] = categories.map((cat) => ({
@@ -1625,7 +1626,6 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               identity={props.identity}
               entry={entry}
               stream={stream}
-              streamState={conn}
               state={panelState}
               number={number}
               mount={panelMount()}

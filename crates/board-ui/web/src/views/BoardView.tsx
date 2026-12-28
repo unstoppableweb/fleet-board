@@ -873,7 +873,7 @@ export function BoardView(props: {
     setStaleFilter(0);
     searchField?.focus();
   };
-  const keepEmpty = (id: StatusId): boolean => !loaded() || conn() !== "live" || !!error() ||
+  const keepEmpty = (id: StatusId): boolean => !loaded() || !!error() ||
     (filterVersion(), serverFilterEnabled ? filtering() && !boardFilter?.complete(id) : !!query().trim() && !queryFilter());
   const noMatches = createMemo(() =>
     loaded() && !deleted() && !unavailable() && !outOfSync() && !reloading() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
@@ -1300,7 +1300,7 @@ export function BoardView(props: {
             presence={presence}
             tap={tap}
             onReload={onReload}
-            streamState={() => outOfSync() || reloading() ? "reconnecting" : conn()}
+            streamState={conn}
             close={closeItem}
             layout={opener.layout()}
             walk={opener.walk}

@@ -876,7 +876,6 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       href={(num) => itemHash(addressBoard(), "task", num)}
                       frozen={writeFrozen}
                       blocked={blocked}
-                      stale={() => reloading() || (props.streamState !== undefined && props.streamState() !== "live")}
                       notify={setNotice}
                     />
                   </Show>

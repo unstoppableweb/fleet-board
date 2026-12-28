@@ -562,7 +562,7 @@ it("offers a hosted membership retry while admin proof is unknown", () => {
   try {
     const entry = entries.get("brd_0")!;
     MultiBoardItemPanel({
-      client, identity: "signed-in", entry, stream, streamState: () => "live", state: createMultiBoardPanelState(client),
+      client, identity: "signed-in", entry, stream, state: createMultiBoardPanelState(client),
       number: 1, mount: 0, kind: "task", slug: () => "board", boardSlug: () => undefined,
       agents: () => [], presence: null, notify: vi.fn(), relocate: vi.fn(), close: vi.fn(),
       deleted: vi.fn(), remount: vi.fn(), onUnauthorized: vi.fn(),
@@ -585,7 +585,7 @@ it("gives the item panel title search only with item.title_search and find_items
     const mounted = (methods: string[]) => {
       const withManifest = { ...client, manifest: { features: ["item.title_search"], methods } } as unknown as ApiClient;
       MultiBoardItemPanel({
-        client: withManifest, identity: "signed-in", entry, stream, streamState: () => "live", state: createMultiBoardPanelState(withManifest),
+        client: withManifest, identity: "signed-in", entry, stream, state: createMultiBoardPanelState(withManifest),
         number: 1, mount: 0, kind: "task", slug: () => "board", boardSlug: () => undefined,
         agents: () => [], presence: null, notify: vi.fn(), relocate: vi.fn(), close: vi.fn(),
         deleted: vi.fn(), remount: vi.fn(), onUnauthorized: vi.fn(),

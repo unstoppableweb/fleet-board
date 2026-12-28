@@ -322,11 +322,9 @@ export default function ListView(props: {
       ariaLabel={ctx.kind === "project" ? "Project list" : "Task list"}
       groups={groups}
       keepEmpty={(id) => {
-        ctx.view.board();
         ctx.view.column(id);
-        const { store } = ctx;
-        return props.keepEmpty(id) || store.outOfSync || store.reloading || store.isStale(id) ||
-          (ctx.filterHasMore?.(id) === undefined && (store.hasMore(id) || store.isLoading(id) || store.pageError(id)));
+        return props.keepEmpty(id) ||
+          (ctx.filterHasMore?.(id) === undefined && (ctx.store.hasMore(id) || ctx.store.pageError(id)));
       }}
       card={(id) => { ctx.view.card(id); return ctx.store.card(id); }}
       label={(id) => { ctx.view.labels(); return ctx.store.label(id); }}

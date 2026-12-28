@@ -42,10 +42,6 @@ export class FavoriteQuery {
     private readonly unauthorized: () => void,
   ) {}
 
-  get complete(): boolean {
-    return this.#ready && !this.loading && !this.#events && !this.#settle && !this.failed && !this.truncated;
-  }
-
   load(params?: ItemQuery): void {
     if (this.#disposed) return;
     this.#params = params;
@@ -106,7 +102,7 @@ export class FavoriteQuery {
       this.#abort = new AbortController();
       this.#request(params, this.#abort.signal, restarts);
     }
-    this.changed();
+    if (!this.groups.size) this.changed();
   }
 
   more(key: string): void {
