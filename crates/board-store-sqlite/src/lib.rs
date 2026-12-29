@@ -26,7 +26,7 @@ mod waits;
 mod wiki;
 
 use board_core::{
-    AgentId, AttachmentId, BoardId, Cursor, Event, EventBody, ItemId, StoreId, Timestamp,
+    AgentId, AttachmentId, BoardId, Cursor, Event, EventBody, ItemId, Seq, StoreId, Timestamp,
 };
 use board_store::{FeedMessage, StoreError, WriteCtx, Written};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
@@ -160,12 +160,14 @@ impl CommitProbeSlot {
         Self::hold(&self.5);
     }
 
-    fn hold(slot: &Mutex<Option<RevokingCommitHold>>) {
+    fn hold(slot: &Mutex<Option<RevokingCommitHold>>) -> bool {
         let hold = slot.lock().ok().and_then(|mut slot| slot.take());
         if let Some((reached, release)) = hold {
             let _ = reached.send(());
             let _ = release.recv();
+            return true;
         }
+        false
     }
 
     /// Counts one board member read of the writer's read watches; `true`
@@ -1235,13 +1237,24 @@ impl Drop for SqliteStore {
 
 type WriterStop = tokio::sync::watch::Sender<bool>;
 type WriterReplies = VecDeque<(oneshot::Sender<Result<Outcome>>, Result<Outcome>)>;
-struct StopOnPanic<'a>(&'a WriterStop, Option<WriterReplies>);
+type PendingWatch = (Arc<board_store::ReadWatch>, bool, Vec<Option<Seq>>);
+struct StopOnPanic<'a>(
+    &'a WriterStop,
+    Option<WriterReplies>,
+    Vec<PendingWatch>,
+    &'a dyn Fn(bool),
+);
 
 impl Drop for StopOnPanic<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
-            signal_writer_stop(self.0, "panic", None);
-            for (reply, _) in self.1.take().into_iter().flatten() {
+            let Self(stopped, replies, pending, recover) = self;
+            recover(replies.as_ref().is_some_and(|queue| !queue.is_empty()));
+            for (watch, marked, _) in pending.drain(..) {
+                watch.finish_end(marked, true, &[None]);
+            }
+            signal_writer_stop(stopped, "panic", None);
+            for (reply, _) in replies.take().into_iter().flatten() {
                 let _ = reply.send(Err(StoreError::WriteOutcomeUnknown));
             }
         }
@@ -1287,7 +1300,26 @@ fn writer_loop(
     mut compaction: Compaction,
     stopped: &tokio::sync::watch::Sender<bool>,
 ) {
-    let mut stop_on_panic = StopOnPanic(stopped, None);
+    let request_replay = || {
+        let _ = feed.send(FeedMessage::Resync);
+        let _ = inbox_feed.send(FeedMessage::Resync);
+    };
+    let recover = |replay| {
+        let generation = redaction.read();
+        if !generation.settled() {
+            let started = generation.started;
+            redaction.committed.store(started, Ordering::SeqCst);
+            redaction
+                .committed_except_item_deletes
+                .store(started, Ordering::SeqCst);
+            redaction.finished.store(started, Ordering::SeqCst);
+            redaction.settled.notify_waiters();
+        }
+        if replay {
+            request_replay();
+        }
+    };
+    let mut stop_on_panic = StopOnPanic(stopped, None, Vec::new(), &recover);
     let mut last_pruned = None;
     // A job that must run alone and arrived while a batch was collecting:
     // it starts the next batch.
@@ -1297,7 +1329,11 @@ fn writer_loop(
         .or_else(|| next_job(conn, &mut receiver, &mut truncate, &mut compaction))
     {
         #[cfg(feature = "test-support")]
-        CommitProbeSlot::hold(&commit_probe.7);
+        let queued_at_hold = if CommitProbeSlot::hold(&commit_probe.7) {
+            receiver.len()
+        } else {
+            0
+        };
         #[cfg(feature = "test-support")]
         if let Some(probe) = first.rollback_probe {
             probe.install(conn);
@@ -1306,7 +1342,10 @@ fn writer_loop(
         let start = Instant::now();
         let alone = first.alone;
         let mut batch = vec![first];
-        while !alone && batch.len() < 64 && start.elapsed() < Duration::from_millis(2) {
+        let within_window = |_| start.elapsed() < Duration::from_millis(2);
+        #[cfg(feature = "test-support")]
+        let within_window = |len| len <= queued_at_hold || within_window(len);
+        while !alone && batch.len() < 64 && within_window(batch.len()) {
             match receiver.try_recv() {
                 Ok(job) if job.alone => {
                     held = Some(job);
@@ -1459,7 +1498,7 @@ fn writer_loop(
         };
         // Each watch that a revocation ends, with the seqs of the writes
         // that end it: one that ended already is marked as ending again.
-        let mut pending = Vec::new();
+        let pending = &mut stop_on_panic.2;
         if let Some(watches) = &fence {
             // The members of a board, or `None` when any member read of
             // that board in this batch failed.
@@ -1558,6 +1597,10 @@ fn writer_loop(
             fault.take()
         });
         #[cfg(feature = "test-support")]
+        if matches!(fault, Some(test_support::CommitFault::PanicBeforeCommit)) {
+            commit_probe.hold_after_revoking_commit();
+        }
+        #[cfg(feature = "test-support")]
         let injected = fault.map(|fault| fault.commit(conn));
         #[cfg(not(feature = "test-support"))]
         let injected = None;
@@ -1588,6 +1631,11 @@ fn writer_loop(
         } else {
             &mut replies
         };
+        #[cfg(feature = "test-support")]
+        if matches!(fault, Some(test_support::CommitFault::PanicAfterCommit)) {
+            commit_probe.hold_after_revoking_commit();
+            panic!("stop before settling the watches");
+        }
         // The counters before the watches settle: a reader that a settled
         // watch wakes sees the outcome of this batch's redaction.
         if redacting {
@@ -1619,7 +1667,7 @@ fn writer_loop(
         if !pending.is_empty() {
             commit_probe.hold_after_revoking_commit();
         }
-        for (watch, marked, seqs) in pending {
+        while let Some((watch, marked, seqs)) = pending.pop() {
             // An uncertain event number can be used by a new write.
             let seqs = if unknown { &[None][..] } else { &seqs };
             watch.finish_end(marked, may_have_committed, seqs);
@@ -1652,7 +1700,15 @@ fn writer_loop(
                 // Exact for each job of the batch: only this thread raises
                 // `started`, and a redacting job runs alone in its batch.
                 let generation = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
+                #[cfg(feature = "test-support")]
+                let mut sent_reply = false;
                 while let Some((_, result)) = replies.front_mut() {
+                    #[cfg(feature = "test-support")]
+                    if sent_reply
+                        && matches!(fault, Some(test_support::CommitFault::PanicBetweenReplies))
+                    {
+                        panic!("stop between the replies");
+                    }
                     if let Ok(outcome) = result {
                         outcome.generation = generation;
                         for event in &outcome.inbox_events {
@@ -1665,6 +1721,10 @@ fn writer_loop(
                     if let Some((reply, result)) = replies.pop_front() {
                         let _ = reply.send(result);
                     }
+                    #[cfg(feature = "test-support")]
+                    {
+                        sent_reply = true;
+                    }
                 }
                 if redacting {
                     truncate.run(conn);
@@ -1675,8 +1735,7 @@ fn writer_loop(
             Err(error) => {
                 let class = error.sqlite_error_code();
                 let error = if unknown {
-                    let _ = feed.send(FeedMessage::Resync);
-                    let _ = inbox_feed.send(FeedMessage::Resync);
+                    request_replay();
                     StoreError::WriteOutcomeUnknown
                 } else {
                     StoreError::Unavailable(error.to_string())
@@ -2305,6 +2364,8 @@ pub mod test_support {
         OpenTransaction,
         OpenItemTransaction,
         PanicBeforeCommit,
+        PanicAfterCommit,
+        PanicBetweenReplies,
         IoAfterCommit,
         Full,
     }
@@ -2329,6 +2390,9 @@ pub mod test_support {
                     ffi::SQLITE_IOERR_FSYNC
                 }
                 Self::PanicBeforeCommit => panic!("stop before the commit"),
+                Self::PanicAfterCommit | Self::PanicBetweenReplies => {
+                    return conn.execute_batch("COMMIT");
+                }
                 Self::Full => ffi::SQLITE_FULL,
             };
             Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
