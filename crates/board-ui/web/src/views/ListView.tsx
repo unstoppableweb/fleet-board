@@ -341,7 +341,7 @@ export default function ListView(props: {
         const filtered = () => filterMore() !== undefined;
         const paging = () => filterMore() ?? ctx.store.hasMore(column());
         const loading = () => filtered() ? ctx.filterLoading?.(group.id) : ctx.store.isLoading(column());
-        const failed = () => filtered() ? ctx.filterGroupFailed?.(group.id) : ctx.store.pageError(column());
+        const failed = () => filtered() ? ctx.filterGroupError?.(group.id) !== undefined : ctx.store.pageError(column());
         const stale = () => !filtered() && ctx.store.isStale(column());
         const [reloading, setReloading] = createSignal(false);
         const refreshing = () => !filtered() && reloading();

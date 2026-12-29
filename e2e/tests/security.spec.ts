@@ -3312,7 +3312,7 @@ test("unified board names and list row links redact token-shaped text", async ({
   }
 });
 
-test("board filter module failures show a generic paging error", async ({ page }) => {
+test("board filter module failures show a generic notice with Retry", async ({ page }) => {
   const state = readState();
   const message = "Filter module test error";
   await page.route("**/assets/boardFilter-*.js", (route) => route.fulfill({
@@ -3321,7 +3321,7 @@ test("board filter module failures show a generic paging error", async ({ page }
   }));
   await openBoard(page, state, await createBoard(state, "filter-module"));
   await page.getByTestId("board-search").fill("needle");
-  await expect(page.getByTestId("page-error")).toHaveText("Could not load more tasks. Retry");
+  await expect(page.getByTestId("filter-load-error")).toHaveText("Could not load the filter. Retry");
   await expect(page.getByText(message)).toHaveCount(0);
 });
 

@@ -275,7 +275,7 @@ export function BoardView(props: {
     titleSearch: hasTitleSearch(props.client.manifest),
     filterHasMore: serverFilterEnabled ? (status: StatusId): boolean | undefined => {
       filterVersion();
-      return filtering() ? boardFilter?.hasMore(status) ?? (filterRetryStatus() === status) : undefined;
+      return filtering() ? boardFilter?.hasMore(status) ?? false : undefined;
     } : undefined,
     filterTotal: serverFilterEnabled ? (status: StatusId): number | undefined => {
       filterVersion();
@@ -283,16 +283,15 @@ export function BoardView(props: {
       return boardFilter.total(status);
     } : undefined,
     loadMoreFiltered: serverFilterEnabled ? (status: StatusId, force?: boolean): void => {
-      if (boardFilter !== null) void boardFilter.loadMoreFiltered(status, force);
-      else if (force && filtering()) ensureBoardFilter();
+      void boardFilter?.loadMoreFiltered(status, force);
     } : undefined,
-    filterGroupFailed: serverFilterEnabled ? (status: StatusId): boolean => {
+    filterGroupError: serverFilterEnabled ? (status: StatusId): string | undefined => {
       filterVersion();
-      return filterLoadFailed() || boardFilter?.groupError(status) !== undefined;
+      return boardFilter?.groupError(status);
     } : undefined,
     filterError: serverFilterEnabled ? (): string | null => {
       filterVersion();
-      return boardFilter?.error ?? null;
+      return filterLoadFailed() ? "Could not load the filter." : boardFilter?.error ?? null;
     } : undefined,
     filterLoading: serverFilterEnabled ? (status?: StatusId): boolean => {
       filterVersion();
@@ -415,11 +414,6 @@ export function BoardView(props: {
       return !store.hidesColumn(status.id);
     }),
   );
-  const filterRetryStatus = createMemo(() => {
-    if (!filterLoadFailed()) return;
-    const shown = shownStatuses();
-    return (shown.find(({ id }) => (view.column(id), store.hasMore(id))) ?? shown[0])?.id;
-  });
   const columnIds = mapArray(shownStatuses, (status) => {
     const ids = createMemo((): readonly string[] => {
       view.column(status.id);
@@ -1058,6 +1052,14 @@ export function BoardView(props: {
       <Show when={deleted()}>
         <div class="notice error" role="alert" data-testid="board-deleted">
           This board was deleted. <a href="#/">All boards</a>
+        </div>
+      </Show>
+      <Show when={filterLoadFailed() && filtering() && !deleted() && !unavailable() && !settingsOpen()}>
+        <div class="notice error" role="alert" data-testid="filter-load-error" inert={pageOpen()}>
+          Could not load the filter.{" "}
+          <button type="button" class="tool" data-testid="filter-retry" onClick={ensureBoardFilter}>
+            Retry
+          </button>
         </div>
       </Show>
       <Show when={membershipFailed() && !deleted() && !unavailable() && !settingsOpen()}>
