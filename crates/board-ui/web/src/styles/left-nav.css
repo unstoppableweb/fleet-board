@@ -1,3 +1,12 @@
+.nav-heading {
+  margin: var(--space-group) 0 var(--space-tight);
+  font: inherit;
+}
+
+.nav-heading .nav-row { font-size: var(--text-2xs); }
+
+#nav-boards .entity-icon { margin-inline-end: var(--space-tight); }
+
 #nav-boards {
   flex: 1;
   min-height: 100px;

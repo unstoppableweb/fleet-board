@@ -51,9 +51,9 @@ magnifier. Within a board, Tasks uses a checklist, Projects a box, and
 Settings a gear. Preferences uses sliders, My Activity a pulse on the
 identity button, and sign-in help an arrow into a door.
 
-The Workspace, Favorites and Your teams headings use a small filled triangle
-after the label, as do the board rows. Use the full row to toggle each group.
-The triangle points right when the group is closed and down when it is open.
+The Boards heading and board rows use a small filled triangle after the
+label. The Waiting on me quick view uses the same triangle. It points
+right when closed and down when open.
 Tasks, Projects and Settings have a 12 px inset under their board row.
 
 ## Board identity

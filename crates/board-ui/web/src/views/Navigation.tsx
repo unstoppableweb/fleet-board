@@ -20,8 +20,6 @@ import { navWidth, WIDTH_KEY } from "./navWidth";
 const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the board tree");
 export const SECTIONS = "board.nav.sections.v1";
 
-export const NavTriangle = () => <svg class="nav-disclosure" viewBox="0 0 8 8" aria-hidden="true"><path d="M0 2h8L4 7Z" fill="currentColor" /></svg>;
-
 interface Account {
   pageOpen?: () => boolean;
   connection: ConnectionState | undefined;
@@ -100,8 +98,7 @@ export function Shell(props: {
     queueMicrotask(() => {
       if (!navVisible()) return;
       const current = nav.querySelector<HTMLElement>('[aria-current="page"], [data-current][aria-expanded="false"]');
-      const collapsed = current?.closest("details:not([open])")?.querySelector("summary");
-      (collapsed ?? current ?? nav.querySelector<HTMLElement>(".nav-row:not([aria-disabled=true])"))?.focus();
+      (current ?? nav.querySelector<HTMLElement>(".nav-row:not([aria-disabled=true])"))?.focus();
     });
   };
   const resize = (): void => {
@@ -177,23 +174,15 @@ export function Shell(props: {
               <a class="brand" href="#/" aria-label="Board list" title="All boards"><BoardsIcon />fleet-board</a>
               <Show when={drawer()}><IconButton label="Close navigation" icon={CloseIcon} onClick={close} /></Show>
             </div>
-            <details open onToggle={(event) => { if (!event.currentTarget.open) inbox?.setOpen(false); }}>
-              <summary class="nav-row nav-heading">Workspace<NavTriangle /></summary>
-              {inbox && <InboxButton inbox={inbox} />}
-              {agent && viewLink("mine", "My tasks", MyTasksIcon)}
-              <WaitingEntry waiting={waiting} identity={identity} manifest={manifest} current={view() === "waiting"} />
-              {viewLink("unified", "All tasks", AllTasksIcon)}
-              <Show when={hasPullRequests(manifest) && hasFindItems(manifest) && searchKey()} keyed>
-                {(_scope) => <FindPr rpc={client.rpc} remember={allowsBoardSelfJoin(manifest?.features)} onUnauthorized={onUnauthorized} />}
-              </Show>
-            </details>
+            {inbox && <InboxButton inbox={inbox} />}
+            {agent && viewLink("mine", "My tasks", MyTasksIcon)}
+            <WaitingEntry waiting={waiting} identity={identity} manifest={manifest} current={view() === "waiting"} />
+            {viewLink("unified", "All tasks", AllTasksIcon)}
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
-            <Show when={agent && inbox && hasFavoritesView(manifest)}>
-              <details open>
-                <summary class="nav-row nav-heading">Favorites<NavTriangle /></summary>
-                {viewLink("favorites", "Favorites", () => StarIcon(false))}
-              </details>
+            <Show when={hasPullRequests(manifest) && hasFindItems(manifest) && searchKey()} keyed>
+              {(_scope) => <FindPr rpc={client.rpc} remember={allowsBoardSelfJoin(manifest?.features)} onUnauthorized={onUnauthorized} />}
             </Show>
+            {agent && inbox && hasFavoritesView(manifest) && viewLink("favorites", "Favorites", () => StarIcon(false))}
             <Show when={loaded()}>
               <LeftNav client={client} inbox={inbox} view={props.alias ?? props.route.view} route={props.route} wide={wide()} pageOpen={pageOpen()}
                 visible={navVisible()} connection={account()?.connection} setSearchScope={setSearchScope}

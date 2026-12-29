@@ -109,7 +109,6 @@
 }
 
 .nav-head,
-.left-nav .waiting,
 .topbar .tool,
 .brand {
   display: flex;
@@ -138,18 +137,7 @@
   color: var(--fg-secondary);
 }
 
-.nav-heading {
-  margin: var(--space-inline) 0 var(--space-tight);
-  font: inherit;
-}
-
-.nav-heading .nav-row,
-.nav-row.nav-heading { font-size: var(--text-2xs); }
-
-.nav-row.nav-heading { min-height: var(--space-section); }
-
-.nav-row[aria-controls^="nav-"],
-summary.nav-row { column-gap: var(--space-tight); }
+.nav-row:has(> .nav-disclosure) { column-gap: var(--space-tight); }
 
 .nav-disclosure {
   flex: none;
@@ -157,10 +145,7 @@ summary.nav-row { column-gap: var(--space-tight); }
   block-size: var(--space-inline);
 }
 
-.nav-row[aria-expanded="false"] > .nav-disclosure,
-details:not([open]) > summary > .nav-disclosure { transform: rotate(-90deg); }
-
-.nav-row > .ui-count { margin-inline-start: auto; }
+.nav-row[aria-expanded="false"] > .nav-disclosure { transform: rotate(-90deg); }
 
 .nav-row {
   display: flex;
@@ -179,24 +164,42 @@ details:not([open]) > summary > .nav-disclosure { transform: rotate(-90deg); }
   text-align: start;
 }
 
-button.nav-row,
-summary.nav-row {
+button.nav-row {
   cursor: pointer;
 }
 
+.waiting:has(.waiting-link) {
+  display: grid;
+  grid-template-columns: auto auto var(--space-section) 1fr;
+}
+
+.waiting-link {
+  display: grid;
+  grid-area: 1 / 1 / 2 / -1;
+  grid-template-columns: subgrid;
+  column-gap: 0;
+}
+
+.waiting-link > span { grid-column: 4; }
+.waiting .ui-count { margin-inline-start: auto; }
+.waiting-toggle > .ui-icon { margin-inline-end: var(--space-tight); }
+.waiting-link > .ui-icon { margin-inline-end: var(--space-inline); }
+
 .waiting-link + .waiting-toggle {
-  width: auto;
+  grid-area: 1 / 3;
+  min-width: 0;
+  padding-inline: var(--space-tight) 0;
 }
 
 .nav-row:not(span):hover {
   background: var(--overlay-hover);
 }
 
-.nav-row:is(:hover, :focus-visible) { color: var(--fg-secondary); }
+.nav-row:is(:hover, :focus-visible) { color: var(--fg-primary); }
 
-.left-nav :is([aria-current="page"], [data-current], .inbox-toggle[aria-expanded="true"], details:not([open]):has([aria-current="page"]) > summary) {
+.left-nav :is([aria-current="page"], [data-current], .inbox-toggle[aria-expanded="true"]) {
   background: var(--overlay-selected);
-  color: var(--fg-secondary);
+  color: var(--fg-primary);
 }
 
 .left-nav :focus-visible {
