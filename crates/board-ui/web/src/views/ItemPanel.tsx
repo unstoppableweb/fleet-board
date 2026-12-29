@@ -807,6 +807,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     write={write}
                     beginWrite={beginWrite}
                     agents={props.agents}
+                    rpc={props.rpc}
+                    presence={props.presence}
                     self={props.self}
                     account={props.account ?? "signed-in"}
                     readOnly={readOnly()}
