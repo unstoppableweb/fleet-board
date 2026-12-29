@@ -877,6 +877,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       labelCatalog={props.labelCatalog}
                       labelsTick={props.labelsTick}
                       agents={props.agents}
+                      presence={props.presence}
                       tap={props.tap}
                       onReload={props.onReload}
                       href={(num) => itemHash(addressBoard(), "task", num)}

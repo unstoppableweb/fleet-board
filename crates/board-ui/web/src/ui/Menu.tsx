@@ -101,6 +101,7 @@ export interface MenuListProps {
   /** An editable filter in the menu, including on touch devices. */
   searchLabel?: string;
   pinSearch?: boolean;
+  pinSearchReady?: boolean;
   /** The filter text from the caller's field (listbox mode). */
   query?: () => string;
   /** Several choices (listbox mode: `aria-multiselectable`). */
@@ -156,7 +157,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   };
   const setTyped = (value: string): void => {
     const next = normalize(value);
-    if (props.pinSearch && (next === "") !== (typed() === "")) {
+    if (props.pinSearch && (next === "" || props.pinSearchReady !== false) && (next === "") !== (typed() === "")) {
       const layer = listEl?.closest<HTMLElement>(".ui-popover");
       if (layer) {
         const { width, height } = layer.getBoundingClientRect();
