@@ -19,7 +19,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | Path | What |
 |---|---|
 | `crates/board-ui/web/src/api/` | `types.ts` (wire types, protocol 4, snake_case as serialized), `client.ts` (token, `hello`'s signed-in agent and manifest, `rpc`, `ApiError`, the `X-Board-Unread` hook, `uploadAttachment` and `downloadAttachment`), `sse.ts` (fetch-based SSE parser and reconnecting stream, for the board stream and the private inbox stream) |
-| `crates/board-ui/web/src/store/` | `board.ts` (normalised store of one board view: one item kind, the label catalog, the signed-in agent's membership, the task view's project list) and `controller.ts` (snapshot, events, paging, optimistic moves, membership reads, `join_board`): framework-agnostic, unit-tested; `inbox.ts` (the signed-in agent's loaded messages, read state and unread count) and `inboxController.ts` (`list_inbox` paging, `inbox_counts`, private stream events, `read_messages`, `mark_read`, sender names, ref links), unit-tested the same way; `item.ts` (one item's card, description and links, comments and history, with the version and seq rules below) and `itemController.ts` (`get_item`, comment and history paging, the panel's writes, description revisions), unit-tested; `feed.ts` (the panel's activity feed: history and comments merged, see "Activity history" below) and `threads.ts` (comment threads: replies by root, resolutions by seq, pending replies; see "Comment threads") with `threadReader.ts` (a long task's thread reads: comment pages first, then `list_thread`; a lazy chunk) and `activity.ts` (the board activity panel's `activity` paging, kind filter and live events), unit-tested; `attachments.ts` (one item's attachments by id with tombstones, sizes, the preview allowlist, removal and refusal wording; see "Attachments" below); `agents.ts` (`list_agents` for the pickers); `waiting.ts` (the "Waiting on you" feed: `find_items { waiting_on }`, its re-reads and board slugs); `members.ts` (`list_members` pages for the Members panel and the settings page, role changes by seq) and `statuses.ts` (the settings page's status sets of both kinds, by seq, with the optimistic reorder; see "Board settings"), unit-tested in `board.test.ts` |
+| `crates/board-ui/web/src/store/` | `board.ts` (normalised store of one board view: one item kind, the label catalog, the signed-in agent's membership, the task view's project list) and `controller.ts` (snapshot, events, paging, optimistic moves, membership reads, `join_board`): framework-agnostic, unit-tested; `inbox.ts` (the signed-in agent's inbox cursor, read count tracking and unread count) and `inboxController.ts` (initial cursor read, `inbox_counts`, private stream events, access checks and `X-Board-Unread`), with `inboxList.ts` (`list_inbox` paging, message list, sort and body cache) and `inboxDetails.ts` (`read_messages`, `mark_read`, sender names and ref links) in the lazy inbox panel chunk, unit-tested the same way; `item.ts` (one item's card, description and links, comments and history, with the version and seq rules below) and `itemController.ts` (`get_item`, comment and history paging, the panel's writes, description revisions), unit-tested; `feed.ts` (the panel's activity feed: history and comments merged, see "Activity history" below) and `threads.ts` (comment threads: replies by root, resolutions by seq, pending replies; see "Comment threads") with `threadReader.ts` (a long task's thread reads: comment pages first, then `list_thread`; a lazy chunk) and `activity.ts` (the board activity panel's `activity` paging, kind filter and live events), unit-tested; `attachments.ts` (one item's attachments by id with tombstones, sizes, the preview allowlist, removal and refusal wording; see "Attachments" below); `agents.ts` (`list_agents` for the pickers); `waiting.ts` (the "Waiting on you" feed: `find_items { waiting_on }`, its re-reads and board slugs); `members.ts` (`list_members` pages for the Members panel and the settings page, role changes by seq) and `statuses.ts` (the settings page's status sets of both kinds, by seq, with the optimistic reorder; see "Board settings"), unit-tested in `board.test.ts` |
 | `crates/board-ui/web/src/navGuard.ts`, `views/prompts.ts` | the tab's draft registry (see "Unsaved drafts"), the confirmed-leave pass and the history positions App gives each entry; one lazy chunk for App's modal prompts: the switch question (`TokenSwitch.tsx`) and the unsaved-changes question (`UnsavedPrompt.tsx`) |
 | `crates/board-ui/web/src/route.ts` | hash routes: `#/b/<slug>` (a board's task view), `#/b/<slug>/projects` (its project view), either followed by `/i/<number>` (that item's detail panel over the view), `#/b/<slug>/settings[/<section>]` (the board settings page, over the task view's key), `#/unified[/b/<slug>/i/<number>]` (the unified view), `#/waiting[/b/<slug>/i/<number>]` (the "Waiting on you" view and its selected item), anything else the board picker |
 | `crates/board-ui/web/src/markdown.ts`, `markdownDom.ts` | the markdown parser (a tree, never HTML) and the DOM builder (`createElement`/`createTextNode` only); see "Markdown" below |
@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content at most 169,552 B**: what a typical task open loads (the first load,
+- **Task content at most 169,001 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 169,552 B
-  content cap (169,452 B measured, plus 100 B of room).
+  Count all other files against the 169,001 B
+  content cap (168,901 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -195,7 +195,7 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40,960 B** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 399,917 B** (about 390.5 KB) covers all JS and CSS in
+- **Total at most 400,495 B** (about 391.1 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts

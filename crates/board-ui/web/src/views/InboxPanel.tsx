@@ -7,6 +7,7 @@ import { createEffect, createMemo, createResource, createSignal, For, onCleanup,
 import { Button } from "../ui/Button";
 import type { BoardSummary, Message, MessageSummary, Topic } from "../api/types";
 import { inboxDetails } from "../store/inboxDetails";
+import { inboxList } from "../store/inboxList";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { ago } from "../time";
 import type { InboxUi } from "./Inbox";
@@ -56,12 +57,20 @@ function InboxSubject(props: { message: MessageSummary; activeBoard?: string; bo
 export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null; activeBoard?: string }): JSX.Element {
   const controller = props.inbox.controller;
   const board = useBoardInventory();
+  const list = inboxList(controller);
   const { senderName, markAllRead, deniedBoards } = inboxDetails(controller);
   const store = controller.store;
   const [selected, setSelected] = createSignal<string | null>(null);
   const [now, setNow] = createSignal(Date.now());
   const [busy, setBusy] = createSignal(false);
   const [failure, setFailure] = createSignal<string | null>(null);
+
+  if (props.inbox.open()) list.activate();
+  createEffect(() => {
+    if (!props.inbox.open()) return;
+    list.activate();
+    onCleanup(() => list.deactivate());
+  });
 
   // Relative times move on while the panel is open.
   createEffect(() => {
@@ -77,7 +86,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
 
   const messages = (): readonly MessageSummary[] => {
     props.inbox.tick();
-    return store.list();
+    return list.list();
   };
   const unread = (): number => {
     props.inbox.tick();
@@ -96,17 +105,17 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
   );
   const failed = (): boolean => {
     props.inbox.tick();
-    return controller.pageFailed;
+    return list.pageFailed;
   };
   // An empty list still offers the control when a page failed: the read
   // history may exist even though nothing has loaded yet.
   const more = (): boolean => {
     props.inbox.tick();
-    return controller.hasMore && (store.size > 0 || controller.pageFailed);
+    return list.hasMore && (list.size > 0 || list.pageFailed);
   };
   const paging = (): boolean => {
     props.inbox.tick();
-    return controller.isPaging;
+    return list.isPaging;
   };
 
   let closeButton: HTMLButtonElement | undefined;
@@ -203,7 +212,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
                     class="tool inbox-more"
                     data-testid="inbox-more"
                     disabled={paging()}
-                    onClick={() => void controller.loadMore()}
+                    onClick={() => void list.loadMore()}
                   >
                     {paging() ? "Loading…" : failed() ? "Retry" : "Older messages"}
                   </button>
@@ -228,6 +237,7 @@ function MessageView(props: {
   back: () => void;
 }): JSX.Element {
   const controller = props.inbox.controller;
+  const list = inboxList(controller);
   const details = inboxDetails(controller);
   const accessEpoch = createMemo(() => {
     props.inbox.tick();
@@ -244,7 +254,7 @@ function MessageView(props: {
     props.inbox.tick();
     return details.message(props.id);
   };
-  const summary = () => full() ?? controller.store.get(props.id);
+  const summary = () => full() ?? list.get(props.id);
   const request = new AbortController();
   onCleanup(() => request.abort());
   const ref = createMemo(() => !opened.loading && opened() === accessEpoch() ? full()?.ref : undefined);

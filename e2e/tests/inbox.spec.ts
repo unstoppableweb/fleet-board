@@ -23,6 +23,7 @@ async function inboxReady(page: Page, count: number): Promise<void> {
 async function openPanel(page: Page): Promise<void> {
   await badge(page).click();
   await expect(panel(page)).toBeVisible();
+  await expect(panel(page).locator('[data-testid="inbox-empty"]', { hasText: /^Loading/ })).toHaveCount(0);
 }
 
 /** Marks the document so a reload (which would drop the mark) is detectable. */

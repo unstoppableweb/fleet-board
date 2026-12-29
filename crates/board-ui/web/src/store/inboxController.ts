@@ -1,21 +1,18 @@
-// Drives an InboxStore: the first `list_inbox` page and `inbox_counts`, the
-// private stream's events, paging (unread messages first, then the rest),
-// reads, "mark all read", count corrections. Framework-agnostic and unit-tested.
+// Drives an InboxStore: the initial cursor read, `inbox_counts`, the private
+// stream's events, access checks, and count corrections. Message paging,
+// sorting, and body caching attach from the lazy inbox panel chunk.
 import { errorCode } from "../api/client";
 import {
   cursorStoreId,
   type Cursor,
   type InboxEventEnvelope,
-  type Message,
-  type MessageId,
   type ParamsOf,
   type ResultOf,
   type Rpc,
 } from "../api/types";
-import { InboxStore, ids, inboxEventMessage } from "./inbox";
+import { InboxStore, inboxEventMessage } from "./inbox";
 
 export interface InboxOptions {
-  pageSize?: number;
   /** How many requests the API client has sent (`ApiClient.sent`), for dropping stale counts. */
   sent?: () => number;
   /** Delay after the last event before the count is confirmed with `inbox_counts`. */
@@ -27,8 +24,13 @@ export interface InboxOptions {
   onGateChange?: (open: boolean) => void;
 }
 
+export interface InboxSink {
+  onEvent(event: InboxEventEnvelope): void;
+  onReset(cursor: Cursor): void;
+  onAccessInvalidated(): void;
+}
+
 type InboxMethod = "list_inbox" | "inbox_counts" | "read_messages" | "mark_read" | "get_agent" | "get_item" | "get_board";
-type Phase = "unread" | "all" | "done";
 
 const RELOAD_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -37,7 +39,6 @@ const CHECK_LIMIT_MS = 60_000;
 
 export class InboxController {
   readonly store = new InboxStore();
-  private readonly pageSize: number;
   private readonly sent: () => number;
   private readonly confirmDelay: number;
   readonly now: () => number;
@@ -49,10 +50,7 @@ export class InboxController {
   private readonly abort = new AbortController();
   private loadAbort?: AbortController;
   readonly signal = this.abort.signal;
-  private phase: Phase = "unread";
-  private next: string | undefined;
-  private paging = false;
-  private pageError = false;
+  private loadError = false;
   private loading = false;
   private reloadQueued = false;
   private overflowRuns = 0;
@@ -62,14 +60,12 @@ export class InboxController {
   private confirmTimer: unknown = null;
   /** `sent()` when the last event was applied: a count from a request sent before it is stale. */
   private eventMark = 0;
-  // Read by the lazy Inbox panel and cleared here as soon as access changes.
-  readonly bodies = new Map<MessageId, Message>();
   /** Requests sent by this controller, the request clock when no `sent` is given. */
   private ownSent = 0;
   private readonly reloadListeners = new Set<(cursor: Cursor) => void>();
+  private sink: InboxSink | null = null;
 
   constructor(private readonly rpc: Rpc, private readonly options: InboxOptions = {}) {
-    this.pageSize = options.pageSize ?? 50;
     this.sent = options.sent ?? (() => this.ownSent);
     this.confirmDelay = options.confirmDelay ?? 250;
     this.now = options.now ?? Date.now;
@@ -90,17 +86,16 @@ export class InboxController {
     return this.epoch;
   }
 
-  /** Whether older messages remain to be paged in. */
-  get hasMore(): boolean {
-    return this.phase !== "done";
+  get isLoading(): boolean {
+    return this.loading;
   }
 
-  get isPaging(): boolean {
-    return this.paging;
+  get loadFailed(): boolean {
+    return this.loadError;
   }
 
-  get pageFailed(): boolean {
-    return this.pageError;
+  attach(sink: InboxSink | null): void {
+    this.sink = sink;
   }
 
   /** Called with the list's cursor after every (re)load: (re)open the private stream from it. */
@@ -119,12 +114,12 @@ export class InboxController {
     if (this.reloadTimer !== null) this.clearTimer(this.reloadTimer);
     if (this.confirmTimer !== null) this.clearTimer(this.confirmTimer);
     this.reloadListeners.clear();
+    this.sink = null;
   }
 
   /**
-   * Lists the first page (unread messages) and reads the count, then tells
-   * the view to stream from the list's cursor. Also the reset path: a
-   * stream `reset`, a 410 or an event from another store.
+   * Reads the initial stream cursor and count, then tells the view to stream
+   * from that cursor. Also runs on a stream `reset`, a 410 or a foreign store.
    */
   async load(retry = false): Promise<void> {
     if (this.disposed || this.boardCheckStopped !== retry) return;
@@ -141,9 +136,6 @@ export class InboxController {
     this.loadAbort = request;
     if (request && this.store.cursor) this.startAccessCheck();
     this.loading = true;
-    // A page in flight belongs to the old epoch, and its `finally` leaves
-    // `paging` alone; the new epoch starts with no page loading.
-    this.paging = false;
     if (this.reloadTimer !== null) {
       this.clearTimer(this.reloadTimer);
       this.reloadTimer = null;
@@ -152,7 +144,7 @@ export class InboxController {
     this.invalidateAccess();
     this.store.changed();
     try {
-      const read = (signal?: AbortSignal) => this.call("list_inbox", { unread_only: true, limit: this.pageSize }, signal);
+      const read = (signal?: AbortSignal) => this.call("list_inbox", { unread_only: true, limit: 1 }, signal);
       const limit = this.store.cursor || this.reloadFailures || this.accessTimer !== null ? CHECK_LIMIT_MS : READ_LIMIT_MS;
       const page = await (request ? this.withDeadline(request, read, limit) : read());
       if (epoch !== this.epoch) return;
@@ -167,17 +159,12 @@ export class InboxController {
       }
       if (this.accessTimer !== null) this.clearTimer(this.accessTimer);
       this.accessTimer = null;
-      this.phase = page.next ? "unread" : "all";
-      this.next = page.next;
-      this.pageError = false;
-      this.store.reset(page.cursor);
-      this.store.applyPage(page.items);
+      this.loadError = false;
       this.loading = false;
       this.reloadFailures = 0;
+      this.store.reset(page.cursor, () => this.sink?.onReset(page.cursor));
       for (const fn of [...this.reloadListeners]) fn(page.cursor);
       void this.refreshCount();
-      // Few unread messages: show the newest read ones under them.
-      if (this.phase === "all") void this.loadMore();
     } catch (error) {
       if (epoch !== this.epoch || this.disposed) return;
       this.loading = false;
@@ -186,7 +173,7 @@ export class InboxController {
       this.reloadQueued = false;
       if (request && !this.store.cursor) {
         this.options.onGateChange?.(true);
-        this.pageError = true;
+        this.loadError = true;
         this.store.changed();
       }
       this.reloadFailures += 1;
@@ -230,7 +217,7 @@ export class InboxController {
 
   private invalidateAccess(): void {
     this.accessGeneration += 1;
-    this.bodies.clear();
+    this.sink?.onAccessInvalidated();
   }
 
   /** Applies one private stream event; an event from another store re-lists. */
@@ -245,18 +232,11 @@ export class InboxController {
       if (this.loading) this.store.changed();
     }
     if (this.loading) return;
-    if (event.kind === "reset") {
+    if (event.kind === "reset" || (storeId !== null && !currentStore)) {
       void this.load().catch(() => undefined);
       return;
     }
-    if (storeId !== null && !currentStore) {
-      void this.load().catch(() => undefined);
-      return;
-    }
-    if (this.store.applyEvent(event) === "duplicate" || event.kind === "favorites_changed") return;
-    if (event.kind === "messages_removed") {
-      for (const id of ids(event.data)) this.bodies.delete(id);
-    }
+    if (this.store.applyEvent(event, () => this.sink?.onEvent(event)) === "duplicate" || event.kind === "favorites_changed") return;
     this.eventMark = this.sent();
     this.scheduleConfirm();
   }
@@ -269,45 +249,6 @@ export class InboxController {
   unreadFromHeader(count: number, request: number): void {
     if (this.disposed || this.loading || request <= this.eventMark) return;
     this.store.setUnread(count);
-  }
-
-  /** Reads the next page: unread messages first, then every message, newest first. */
-  async loadMore(): Promise<void> {
-    if (this.options.compareBoards && this.pageError && !this.store.cursor) return this.load().catch(() => undefined);
-    if (this.disposed || this.paging || this.loading || this.phase === "done") return;
-    const epoch = this.epoch;
-    const phase = this.phase;
-    this.paging = true;
-    this.pageError = false;
-    this.store.changed();
-    try {
-      const page = await this.call("list_inbox", {
-        ...(phase === "unread" ? { unread_only: true } : {}),
-        limit: this.pageSize,
-        ...(this.next ? { after: this.next } : {}),
-      });
-      if (epoch !== this.epoch) return;
-      if (cursorStoreId(page.cursor) !== this.store.storeId) {
-        void this.load().catch(() => undefined);
-        return;
-      }
-      this.store.applyPage(page.items);
-      if (page.next) {
-        this.next = page.next;
-      } else {
-        this.next = undefined;
-        this.phase = phase === "unread" ? "all" : "done";
-      }
-    } catch {
-      if (epoch === this.epoch) this.pageError = true;
-    } finally {
-      if (epoch === this.epoch) {
-        this.paging = false;
-        this.store.changed();
-      }
-    }
-    // The unread pages just ran out: go on with the newest read ones.
-    if (epoch === this.epoch && phase === "unread" && this.phase === "all") void this.loadMore();
   }
 
   call<M extends InboxMethod>(method: M, params: ParamsOf<M>, signal = this.signal): Promise<ResultOf<M>> {

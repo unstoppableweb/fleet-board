@@ -130,9 +130,9 @@ it("opens hosted views on the first inbox error or after five seconds and compar
     }
     await vi.advanceTimersByTimeAsync(outcome === "delay" ? 1 : 0);
     expect(inbox.ready()).toBe(true);
-    expect(inbox.controller.pageFailed).toBe(true);
+    expect(inbox.controller.loadFailed).toBe(true);
     inbox.client.shownBoards?.add(crypto.randomUUID());
-    if (outcome === "error") void inbox.controller.loadMore();
+    if (outcome === "error") void inbox.controller.load();
     else await vi.advanceTimersByTimeAsync(1_000);
     answer({ items: [], cursor: cursor(3), next: "next" });
     const clears = closePage.mock.calls.length;
@@ -156,7 +156,7 @@ it("ends a stalled first inbox read at five seconds and retries to start the pri
   expect(first?.aborted).toBe(false);
   await vi.advanceTimersByTimeAsync(1);
   expect(inbox.ready()).toBe(true);
-  expect(inbox.controller.pageFailed).toBe(true);
+  expect(inbox.controller.loadFailed).toBe(true);
   expect(first?.aborted).toBe(true);
   await vi.advanceTimersByTimeAsync(1_000);
   expect(EventStream).toHaveBeenCalledWith(expect.objectContaining({ after: cursor(1) }));

@@ -2,6 +2,7 @@ import { anySignal, isApiError } from "../api/client";
 import { kindOfId, type ItemDetail, type Message, type MessageId, type MessageRef } from "../api/types";
 import { boardHash, itemHash, parseRoute } from "../route";
 import type { InboxController } from "./inboxController";
+import { inboxList } from "./inboxList";
 
 /** The board link of a message's `ref`. */
 interface RefLink {
@@ -22,6 +23,7 @@ export function inboxDetails(controller: InboxController) {
 }
 
 function createDetails(controller: InboxController) {
+  const list = inboxList(controller);
   const names = new Map<string, string | undefined>();
   const deniedBoards = new Set<string>();
 
@@ -79,7 +81,7 @@ function createDetails(controller: InboxController) {
 
   /** The full message, once `open` has read it. */
   function message(id: MessageId): Message | undefined {
-    if (!controller.store.isRemoved(id)) return controller.bodies.get(id);
+    if (!list.isRemoved(id)) return list.bodies.get(id);
   }
 
   /** Opens a message: `read_messages` returns it whole and marks it read. */
@@ -87,18 +89,18 @@ function createDetails(controller: InboxController) {
     if (controller.isDisposed) return undefined;
     const accessEpoch = controller.accessEpoch;
     const result = await controller.call("read_messages", { ids: [id] }).catch((error: unknown) => {
-      if (accessEpoch === controller.accessEpoch && isMissingOrDenied(error) && controller.bodies.delete(id)) controller.store.changed();
+      if (accessEpoch === controller.accessEpoch && isMissingOrDenied(error) && list.bodies.delete(id)) controller.store.changed();
       throw error;
     });
     if (controller.isDisposed || accessEpoch !== controller.accessEpoch) return undefined;
     const message = result.messages.find((m) => m.id === id);
-    if (message && !controller.store.isRemoved(id)) controller.bodies.set(id, message);
-    else controller.bodies.delete(id);
+    if (message && !list.isRemoved(id)) list.bodies.set(id, message);
+    else list.bodies.delete(id);
     // `inbox_cursor` is present only when the read changed something: an
     // already read message is not counted down again.
     if (result.inbox_cursor !== undefined) {
-      const newly = result.messages.filter((m) => !controller.store.isRead(m.id)).map((m) => m.id);
-      controller.store.markRead(newly, message?.read_at ?? controller.now());
+      const newly = result.messages.filter((m) => !list.isRead(m.id)).map((m) => m.id);
+      list.markRead(newly, message?.read_at ?? controller.now());
     }
     controller.store.changed();
     return message;
@@ -110,7 +112,7 @@ function createDetails(controller: InboxController) {
     const epoch = controller.snapshotEpoch;
     const result = await controller.call("mark_read", { all: true });
     if (epoch !== controller.snapshotEpoch) return;
-    controller.store.markRead(result.ids, controller.now());
+    list.markRead(result.ids, controller.now());
   }
 
   return { senderName, refLink, message, open, markAllRead, deniedBoards };
