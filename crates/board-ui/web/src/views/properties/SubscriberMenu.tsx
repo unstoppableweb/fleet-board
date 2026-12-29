@@ -102,6 +102,7 @@ export function PanelMenu(p: {
   return <Menu open waiting={p.waiting()} items={items()} anchor={anchor} returnFocus={anchor}
     label={adding ? "Add subscriber" : "Subscription level"}
     searchLabel={adding ? "Search agents" : undefined}
+    pinSearch={adding}
     autoFocus={adding ? "first" : "checked"}
     emptyText="No agents to add."
     onOpenChange={(open) => { if (!open) p.closed(false); }}

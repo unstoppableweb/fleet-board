@@ -26,12 +26,12 @@ pub fn runtime_grants_sql(schema: &str, role: &str) -> Result<String, GrantsErro
     }
     Ok(format!(
         r#"GRANT SELECT, INSERT, UPDATE, DELETE ON
-    "{schema}".attachments, "{schema}".blob_erasures, "{schema}".comments,
-    "{schema}".item_relations, "{schema}".item_subscribers, "{schema}".items,
-    "{schema}".project_milestones TO "{role}";
+    "{schema}".attachments, "{schema}".blob_erasures, "{schema}".item_relations,
+    "{schema}".item_subscribers, "{schema}".items, "{schema}".project_milestones TO "{role}";
 GRANT SELECT, INSERT, UPDATE ON
-    "{schema}".blob_states, "{schema}".item_waits, "{schema}".mention_events, "{schema}".mention_sources,
-    "{schema}".wiki_pages, "{schema}".wiki_vault_usage TO "{role}";
+    "{schema}".blob_states, "{schema}".comments, "{schema}".item_waits,
+    "{schema}".mention_events, "{schema}".mention_sources, "{schema}".wiki_pages,
+    "{schema}".wiki_vault_usage TO "{role}";
 GRANT SELECT, INSERT, DELETE ON
     "{schema}".favorites,
     "{schema}".comment_reaction_notices, "{schema}".comment_reactions,

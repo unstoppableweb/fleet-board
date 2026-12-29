@@ -29,7 +29,7 @@ table:comment_reaction_notices SELECT INSERT DELETE
 table:comment_reactions SELECT INSERT DELETE
 table:comment_revisions SELECT INSERT DELETE
 table:comment_thread_participants SELECT INSERT DELETE
-table:comments SELECT INSERT UPDATE DELETE
+table:comments SELECT INSERT UPDATE
 table:deliveries SELECT INSERT DELETE
 table:delivery_channels SELECT INSERT UPDATE DELETE
 table:event_scope_boards SELECT INSERT
@@ -83,7 +83,8 @@ column:idempotency.result UPDATE
 column:inbox_events.data UPDATE";
 
 // Read ACLs to keep direct column grants separate from table grants. Include
-// PUBLIC and the owner's default ACLs. Report direct role memberships too.
+// grants to PUBLIC and other roles, plus the owner's default ACLs.
+// Report direct role memberships too.
 const PRIVILEGES: &str = "
     WITH workspace AS (
         SELECT oid, nspowner, nspacl FROM pg_namespace WHERE nspname = $1
@@ -113,10 +114,14 @@ const PRIVILEGES: &str = "
         FROM pg_default_acl d JOIN workspace w ON d.defaclrole = w.nspowner
         WHERE d.defaclnamespace IN (0, w.oid)
     )
-    SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC/' ELSE '' END || o.name || ' ' ||
+    SELECT CASE
+               WHEN a.grantee = 0 THEN 'PUBLIC/'
+               WHEN a.grantee = (SELECT oid FROM runtime) THEN ''
+               ELSE pg_get_userbyid(a.grantee) || '/'
+           END || o.name || ' ' ||
            a.privilege_type || CASE WHEN a.is_grantable THEN '*' ELSE '' END
     FROM objects o CROSS JOIN LATERAL aclexplode(o.acl) a
-    WHERE a.grantee = 0 OR a.grantee = (SELECT oid FROM runtime)
+    WHERE a.grantee <> (SELECT nspowner FROM workspace)
     UNION ALL
     SELECT 'membership:' || r.rolname || ' MEMBER'
     FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid

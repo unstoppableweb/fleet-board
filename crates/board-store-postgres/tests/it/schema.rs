@@ -3046,8 +3046,13 @@ fn version_five_enforces_the_item_graph_and_blob_fences() -> TestResult {
         );
     }
 
-    runtime
-        .batch_execute(&sql("DELETE FROM {schema}.comments WHERE id = 'reply'"))
+    let delete_reply = sql("DELETE FROM {schema}.comments WHERE id = 'reply'");
+    assert_eq!(
+        sqlstate(runtime.batch_execute(&delete_reply)).as_deref(),
+        Some(INSUFFICIENT_PRIVILEGE)
+    );
+    migrator
+        .batch_execute(&delete_reply)
         .map_err(safe("delete a resolving reply"))?;
     let cascaded: bool = runtime.query_one(&sql(
         "SELECT NOT EXISTS (SELECT 1 FROM {schema}.attachments)

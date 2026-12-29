@@ -496,6 +496,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       items={items()}
       label={LABEL[p.kind]}
       searchLabel={p.searchable ? SEARCH[p.kind] : undefined}
+      pinSearch={p.kind === "owner" && p.searchable}
       autoFocus={p.kind === "project" || p.kind === "parent" ? "first" : "checked"}
       returnFocus={p.returnFocus}
       onSelect={select}
