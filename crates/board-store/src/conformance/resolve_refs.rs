@@ -61,14 +61,14 @@ fn expected(
 /// unreadable items and aliases out with no error.
 #[doc(hidden)]
 pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
-    resolve_items_cases(store, true).await
+    Box::pin(resolve_items_cases(store, true)).await
 }
 
 /// The `resolve_items` contract without its `delete_item` assertion, for
 /// a store that serves reference resolution without item deletion.
 #[doc(hidden)]
 pub async fn resolve_items_without_delete_contract(store: Arc<dyn Store>) -> CaseResult {
-    resolve_items_cases(store, false).await
+    Box::pin(resolve_items_cases(store, false)).await
 }
 
 async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> CaseResult {
@@ -96,6 +96,52 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
         .await?
         .value
         .item;
+    let mut styled_task = item_input(
+        home.board.id,
+        None,
+        "Styled task",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    styled_task.appearance.icon = Some("folder".into());
+    assert!(matches!(
+        store.create_item(&actor, styled_task, None).await,
+        Err(StoreError::Invalid(_))
+    ));
+    for appearance in [
+        ProjectAppearancePatch {
+            icon: Some(Some("folder".into())),
+            color: None,
+        },
+        ProjectAppearancePatch {
+            icon: None,
+            color: Some(Some(Color::parse("#112233")?)),
+        },
+        ProjectAppearancePatch {
+            icon: Some(None),
+            color: None,
+        },
+        ProjectAppearancePatch {
+            icon: None,
+            color: Some(None),
+        },
+    ] {
+        assert!(matches!(
+            store
+                .update_item(
+                    &actor,
+                    task.id,
+                    ItemPatch {
+                        appearance,
+                        ..Default::default()
+                    },
+                    Precondition::default()
+                )
+                .await,
+            Err(StoreError::Invalid(_))
+        ));
+    }
     let mut project_input = item_input(
         home.board.id,
         None,
@@ -438,5 +484,23 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
         resolved.value[0].item.appearance,
         winner.value.item.appearance
     );
+    let before = store.head().await?;
+    let unchanged = store
+        .update_item(
+            &actor,
+            project.id,
+            ItemPatch {
+                appearance: ProjectAppearancePatch {
+                    icon: Some(winner.value.item.appearance.icon.clone()),
+                    color: Some(None),
+                },
+                ..Default::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(unchanged.events, []);
+    assert_eq!(unchanged.value.item.version, winner.value.item.version);
+    assert_eq!(store.head().await?, before);
     Ok(())
 }

@@ -1555,6 +1555,86 @@ fn mcp_tools_list_follows_the_connection_after_a_reconnect() -> Result<()> {
 }
 
 #[test]
+fn project_appearance_cli_checks_the_daemon_that_runs_the_write() -> Result<()> {
+    let home = setup()?;
+    home.ok(
+        Some("alice"),
+        &["-b", "web", "project", "create", "Release"],
+    )?;
+    let older = OlderDaemon::replace(home.path())?;
+    for (method, args) in [
+        (
+            "create_item",
+            &[
+                "-b", "web", "project", "create", "Design", "--icon", "folder",
+            ][..],
+        ),
+        (
+            "update_item",
+            &["project", "update", "web#1", "--clear-color"],
+        ),
+    ] {
+        older.pass_next(1);
+        let mut full = vec!["--json"];
+        full.extend_from_slice(args);
+        let out = home.run(Some("alice"), &full)?;
+        assert!(
+            !older
+                .requests()
+                .iter()
+                .any(|request| request.contains(method))
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("project.appearance"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn project_appearance_mcp_checks_the_daemon_that_runs_the_write() -> Result<()> {
+    let home = setup()?;
+    home.ok(
+        Some("alice"),
+        &["-b", "web", "project", "create", "Release"],
+    )?;
+    let mut mcp = home.mcp_env(Some("alice"), &[], &[])?;
+    let older = OlderDaemon::replace(home.path())?;
+    for (tool, method, arguments) in [
+        (
+            "board_item_create",
+            "create_item",
+            json!({"board":"web","kind":"project","title":"Design","color":"#abc"}),
+        ),
+        (
+            "board_item_update",
+            "update_item",
+            json!({"item":"web#1","icon":null}),
+        ),
+    ] {
+        let reply = mcp.request("tools/call", json!({"name":tool,"arguments":arguments}))?;
+        assert!(
+            !older
+                .requests()
+                .iter()
+                .any(|request| request.contains(method))
+        );
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("project.appearance"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn board_appearance_cli_checks_the_daemon_that_runs_the_write() -> Result<()> {
     let home = setup()?;
     let older = OlderDaemon::replace(home.path())?;
@@ -2577,6 +2657,7 @@ fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
                         "wait.multi",
                         "delivery.lanes",
                         "board.appearance",
+                        "project.appearance",
                     ]
                     .contains(&feature.as_str().unwrap_or_default())
                 });

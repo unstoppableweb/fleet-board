@@ -209,6 +209,10 @@ upgrading to version 14, grant the runtime role access to
 GRANT SELECT, INSERT, UPDATE, DELETE ON SCHEMA.project_milestones TO RUNTIME;
 ```
 
+**Version 15 (project appearance).** Migration `0015` checks item JSON
+for the reserved `icon` and `color` keys and advances the SQLite format
+marker to 52. It preserves item rows and needs no additional grant.
+
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
 creates or upgrades the schema. A run on a current schema changes
@@ -224,7 +228,7 @@ The command prints these lines on stdout:
 ```text
 schema: SCHEMA
 store_id: dbs_...
-version: 0 -> 14 (created)       # or "13 -> 14 (upgraded)", or "14 -> 14 (already current)"
+version: 0 -> 15 (created)       # or "14 -> 15 (upgraded)", or "15 -> 15 (already current)"
 ```
 
 The `store_id` stays the same on every next run.
