@@ -10,6 +10,7 @@
 import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX, type Setter } from "solid-js";
 import { reloadOnAccessEnd } from "../accessEnd";
 import { Button } from "../ui/Button";
+import { SelectTrigger } from "../ui/Select";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
 import { errorCode, errorReason, newIdempotencyKey, type ApiClient } from "../api/client";
 import { allowsBoardSelfJoin, boardMembershipGuidance, hasDeleteBoard } from "../features";
@@ -574,6 +575,8 @@ function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; control
   );
 }
 
+const AddMemberPicker = lazyPanel(() => import("./properties/MemberPicker").then((m) => m.BoardMemberPicker), "the member picker");
+
 function Members(props: {
   ctx: SettingsCtx;
   rpc: ApiClient["rpc"];
@@ -588,6 +591,7 @@ function Members(props: {
   const [error, setError] = createSignal<string | null>(null);
   const [adding, setAdding] = createSignal("");
   const [addRole, setAddRole] = createSignal<"member" | "admin">("member");
+  let roleField: HTMLSelectElement | undefined;
   const [removing, setRemoving] = createSignal<Member | null>(null);
   /** The viewer's own demotion, waiting for its confirmation (M3), with the picker to put back on Cancel. */
   const [demoting, setDemoting] = createSignal<{ member: Member; select: HTMLSelectElement } | null>(null);
@@ -602,6 +606,10 @@ function Members(props: {
   const candidates = (): Agent[] => {
     props.tick();
     return (agents() ?? []).filter((agent) => agent.state === "active" && !props.list.rows.some((row) => row.agent.id === agent.id));
+  };
+  const chosenLabel = (): string | undefined => {
+    const chosen = candidates().find((agent) => agent.id === adding());
+    return chosen && agentLabel(chosen);
   };
   const add = async (): Promise<void> => {
     const agent = adding();
@@ -741,11 +749,22 @@ function Members(props: {
               void add();
             }}
           >
-            <select class="settings-add-agent" data-testid="member-add-agent" aria-label="Agent to add" value={adding()} onChange={(e) => setAdding(e.currentTarget.value)}>
-              <option value="">{agents.loading ? "Loading agents…" : "Choose an agent"}</option>
-              <For each={candidates()}>{(agent) => <option value={agent.id}>{agentLabel(agent)}</option>}</For>
-            </select>
-            <select class="settings-role" data-testid="member-add-role" aria-label="Role" value={addRole()} onChange={(e) => setAddRole(e.currentTarget.value === "admin" ? "admin" : "member")}>
+            <div class="settings-add-agent">
+              <SelectTrigger label="Agent to add" hideLabel testid="member-add-agent"
+                value={chosenLabel()} placeholder={agents.loading ? "Loading agents…" : "Choose an agent"}
+                menu={(state) => <Show when={state.open}>
+                  <AddMemberPicker {...state} agents={candidates()} ready={agents() !== undefined} self={null}
+                    presence={props.presence} selected={adding() ? [adding()] : []} optionTestid="member-add-option"
+                    onPick={(id) => {
+                      if (id === null) return;
+                      setAdding(id);
+                      queueMicrotask(() => {
+                        if (document.activeElement === state.anchor()) roleField?.focus();
+                      });
+                    }} />
+                </Show>} />
+            </div>
+            <select ref={roleField} class="settings-role" data-testid="member-add-role" aria-label="Role" value={addRole()} onChange={(e) => setAddRole(e.currentTarget.value === "admin" ? "admin" : "member")}>
               <option value="member">member</option>
               <option value="admin">admin</option>
             </select>
