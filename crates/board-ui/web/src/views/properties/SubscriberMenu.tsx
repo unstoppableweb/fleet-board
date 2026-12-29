@@ -95,7 +95,7 @@ export function PanelMenu(p: {
   if (adding) {
     const members = pickerMembers(p.target);
     return <MemberPicker open anchor={anchor} returnFocus={anchor} label="Add subscriber"
-      agents={available()} ready={p.agents() !== undefined} self={p.target.self} selected={[]}
+      agents={available()} ready={p.agents() !== undefined} self={p.target.self}
       presence={p.presence} members={members} waiting={p.waiting()}
       onOpenChange={close} onPick={(id) => { if (id !== null) pick(id); }}
       emptyText="No agents to add." testid="subscriber-menu" optionTestid="subscriber-option" />;

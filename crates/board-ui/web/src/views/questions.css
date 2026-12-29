@@ -34,8 +34,14 @@
   margin-top: var(--space-inline);
 }
 
-.waiting-form .picker-select {
+.waiting-recipient {
   justify-self: start;
+  max-inline-size: 100%;
+}
+
+.waiting-recipient > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .qg {
