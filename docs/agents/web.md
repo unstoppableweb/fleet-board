@@ -3373,9 +3373,10 @@ status, else its first; never the Duplicate status), a project (tasks), labels
 `create_item` with `position: "top"` through `BoardController.createItem`.
 Its fields are the kit's (docs/design/forms.md): `TextField` and `TextArea`
 (the `MentionField` wraps the kit field and finds its textarea), `Select`
-for Status (with its glyph), Project and Owner, and `SelectMany` (checkbox
-rows that stay open while picking) for Labels (led by their dot) and
-Subscribers. The optional fields say so in their labels. Cancel shows `Esc`
+for Status (with its glyph) and Project, `SelectMany` for Labels (led by
+their dot), and the shared searchable `MemberPicker` for Owner and
+Subscribers. The form starts loading the member picker when it opens.
+The optional fields say so in their labels. Cancel shows `Esc`
 and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are in
 `styles/create-form.css`, loaded through `views/sidePanelStyles.ts`.
 One idempotency key covers a draft: a double submit or a retry after a lost
@@ -3385,9 +3386,10 @@ counts it, in either order, so the card shows once and the column total
 moves once (`store/board.test.ts`); the item panel then opens on it. A
 refusal for want of membership shows the join prompt and, in the form, a
 note with its own Join board button (the draft is kept); a 401 signs the session out; other errors show in the form. Focus
-stays in the dialog (Tab wraps), Escape closes it (not while a create is in
-flight: its answer opens the new item), Ctrl+Enter submits, and
-focus goes back to what opened it. `board.spec.ts` ("create: …") covers a
+stays in the dialog (Tab wraps), Escape closes an open or loading picker
+before the dialog, and Ctrl/⌘ Enter submits even from a picker's search field.
+A create in flight keeps the form open until its answer. Closing the form
+returns focus to its trigger. `board.spec.ts` ("create: …") covers a
 task from the board view, a column's "+", `c`, and a project from the
 projects view.
 

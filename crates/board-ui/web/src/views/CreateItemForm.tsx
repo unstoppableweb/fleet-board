@@ -13,7 +13,7 @@
 // (docs/design/buttons.md, "Dialog actions").
 import { HiddenDialog, wrapTab } from "../ui/Popover";
 import { isComposing, keepFocusOnChange } from "../ui/layers";
-import { createEffect, createMemo, createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { TextArea, TextField } from "../ui/Field";
 import { Select, SelectMany, SelectTrigger, type SelectManyOption, type SelectOption } from "../ui/Select";
@@ -100,10 +100,12 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   let dialog: HTMLFormElement | undefined;
   let titleInput: HTMLInputElement | undefined;
   let joinButton: HTMLButtonElement | undefined;
+  let closeMemberPicker: (() => void) | undefined;
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   // A form closed while its create is in flight (the view navigated away)
   // ignores the answer: it must not close a later form or open the panel.
   let alive = true;
+  onMount(LazyMemberPicker.preload);
   createEffect(() => { if (!props.hidden) titleInput?.focus(); });
   createEffect(() => { if (!props.readOnly) setGrantRequired(false); });
   keepFocusOnChange(() => props.readOnly, (element) => dialog?.contains(element) === true, () =>
@@ -161,12 +163,21 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     <SelectTrigger label={label} size="md" testid={`create-${field}`} placeholder={multiple ? "No subscribers" : undefined}
       value={selected().length === 0 && !multiple ? "Unowned" :
         choices().filter((agent) => selected().includes(agent.id)).map(agentLabel).join(", ") || undefined}
-      menu={(state) => <Show when={state.open}>
-        <LazyMemberPicker {...state} scope={{ rpc: ctx.rpc, boardId: ctx.store.board()?.id ?? ctx.slug() }} self={ctx.self}
-          agents={choices()} presence={ctx.presence} selected={selected()} ready={props.agents() !== undefined}
-          multiple={multiple} nobody={multiple ? undefined : "Unowned"} onPick={pick}
-          optionTestid={multiple ? "create-subscriber-option" : "create-owner-option"} />
-      </Show>} />
+      menu={(state) => {
+        createEffect(() => {
+          if (!state.open) return;
+          closeMemberPicker?.();
+          const close = () => state.onOpenChange(false);
+          closeMemberPicker = close;
+          onCleanup(() => { if (closeMemberPicker === close) closeMemberPicker = undefined; });
+        });
+        return <Show when={state.open}>
+          <LazyMemberPicker {...state} scope={{ rpc: ctx.rpc, boardId: ctx.store.board()?.id ?? ctx.slug() }} self={ctx.self}
+            agents={choices()} presence={ctx.presence} selected={selected()} ready={props.agents() !== undefined}
+            multiple={multiple} nobody={multiple ? undefined : "Unowned"} onPick={pick}
+            optionTestid={multiple ? "create-subscriber-option" : "create-owner-option"} />
+        </Show>;
+      }} />
   );
   const draft = (): CreateDraft => {
     const text = description().trim();
@@ -219,7 +230,8 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
       e.stopPropagation();
       // A create in flight finishes first (as Cancel and the backdrop wait):
       // its answer opens the new item.
-      if (!busy()) props.onCancel();
+      if (closeMemberPicker) closeMemberPicker();
+      else if (!busy()) props.onCancel();
     } else if (e.key === "Tab" && dialog !== undefined) {
       // Focus stays in the dialog: Tab and Shift+Tab wrap around.
       wrapTab(e, dialog);
