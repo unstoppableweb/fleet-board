@@ -6149,6 +6149,100 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
+    "description": "Add a readable task or project to your private favorites.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "idempotency_key": {
+          "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",
+          "type": "string"
+        },
+        "item": {
+          "description": "A readable task or project.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "name": "board_item_favorite",
+    "x-toolset": "items"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Remove a task or project from your private favorites.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "idempotency_key": {
+          "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",
+          "type": "string"
+        },
+        "item": {
+          "description": "A readable task or project.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "name": "board_item_unfavorite",
+    "x-toolset": "items"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List your readable favorite task and project IDs in ID order.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "description": "Opaque continuation token from the previous page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "item": {
+          "description": "Exact task or project ID. Omit limit and after for this lookup.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Page size, 1 to 200, default 50.",
+          "format": "uint32",
+          "maximum": 200,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "board_favorites_list",
+    "x-toolset": "items"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "Create a board, optionally with its statuses, instructions, icon and color.",
     "inputSchema": {
       "additionalProperties": false,

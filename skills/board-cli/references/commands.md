@@ -103,6 +103,26 @@ See [the operator guide](../../../docs/macos-launchd.md).
 
 `boardd redact-tokens --count DB` is an operator tool: it counts the agent tokens in the stored text of a database copy, prints counts per column only (never text, an id or a token) and exits without starting the daemon. It refuses a path inside the data root, a hard link to the live database, a path that is not a regular file, a copy with a `-wal`, `-journal` or `-shm` file next to it or whose sidecar files it cannot check (take the copy with the SQLite online backup, `.backup`), a path that names another file when it opens it, and a file that is not a board database or that has a table or column it does not know. A usage error prints a fixed usage text with no argument. It opens the copy read-only and immutable, so it makes no `-wal` or `-shm` file next to it, and you can count the same copy again.
 
+## Favorites
+
+```bash
+board favorite add <item>
+board favorite remove <item>
+board favorite list [--item ID | [--limit N] [--after TOKEN]]
+```
+
+Add and remove accept a task or project reference. Repeating either in the
+same state succeeds without another change. Use the same stable ID and
+`--idempotency-key` to retry a keyed write. JSON writes return `cursor`,
+`replayed` and, when changed, `inbox_cursor`. Missing or unreadable targets
+return `not_found` (exit 5). A daemon without favorites returns `unsupported`
+(exit 1).
+
+List returns your readable favorite IDs across boards in ID order, with
+`inbox_cursor` and optional `next`. Pages default to 50 and allow 1 to 200
+IDs. Use `--item` with a stable ID for zero or one result, without the page
+options.
+
 ## Boards and membership
 
 Only board admins may update `--slug`, `--name`, `--description`, instructions, move policy or estimate scale (`forbidden/admin_required`, exit 7 for a non-admin member). Renames keep former slugs resolving in every board and item reference. `get_board` exposes former aliases in case-insensitive order; `alias list` prints them. Alias listing and release require `board.alias_release`; when a daemon lacks it, the CLI returns `unsupported` (exit 1). Aliases reserve their slugs until released or the board is deleted; another board gets `conflict/slug_reserved` (exit 4, owning board id in details). A board can reclaim its own alias. Up to 32 aliases are retained; a rename past the cap returns `conflict/too_many_aliases` (exit 8), so an admin can release an old slug before retrying. `alias release` is admin-only (exit 7), removes that board's alias with one `board_updated` event, and frees the slug for any board. The event has `fields: ["aliases"]` and `released_alias: "<slug>"`; `changes` is omitted so protocol-4 clients can decode it.

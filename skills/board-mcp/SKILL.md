@@ -69,13 +69,14 @@ hosted change that returns board data gets this check after it commits.
 A toolset decides only what is listed. It grants nothing: the daemon checks every call exactly as it checks the CLI's.
 
 - `core` (default): boards, items, filter queries (`board_item_query`), claims, owners, subscribers, waiting, comments, the inbox, cursors and the two waits.
-- `items`: deletes, relations, description revisions, activity, mentions, attachment metadata, board watches, moving an item to another board, checking a filter's text (`board_filter_parse`).
+- `items`: deletes, relations, description revisions, activity, mentions, attachment metadata, board watches, private favorites, moving an item to another board, checking a filter's text (`board_filter_parse`).
 - `board_admin`: board, member, status and label administration (board admins only).
 - `agents`: the agent directory, presence, your display name and delivery preferences (`board_agent_update` `delivery_prefs`: let routine notices wait for one digest batch), settings, daemon status.
 
-The protocol methods `resolve_items`, `favorite`, `unfavorite` and
-`list_favorites` are not MCP tools. Use `board_item_query` with
-`favorite:me` for favorite filtering.
+With `favorites.v1`, use `board_item_favorite` and `board_item_unfavorite` for
+your private task and project favorites. `board_favorites_list` lists their IDs
+across readable boards. Use `board_item_query` with `favorite:me` for filtering.
+The protocol method `resolve_items` has no MCP tool.
 
 `--toolsets all` lists everything. The full list, with each tool's method, is in [references/tools.md](references/tools.md).
 

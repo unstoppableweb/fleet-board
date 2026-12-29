@@ -270,6 +270,66 @@ fn mcp_refuses_to_start_without_an_identity() -> Result<()> {
 }
 
 #[test]
+fn favorites_mcp_round_trip() -> Result<()> {
+    let home = setup()?;
+    let created = home.ok(Some("alice"), &["-b", "web", "task", "create", "Pinned"])?;
+    let item = &created["item"]["id"];
+    let mut mcp = home.mcp_env(Some("alice"), &[], &["--toolsets", "items"])?;
+    let args = json!({ "item": item, "idempotency_key": "pin" });
+    let added = mcp.ok("board_item_favorite", args.clone())?;
+    assert_eq!(added["replayed"], false);
+    assert_eq!(mcp.ok("board_item_favorite", args)?["replayed"], true);
+    let page = mcp.ok("board_favorites_list", json!({ "item": item }))?;
+    assert_eq!(page["items"], json!([item]));
+    assert_eq!(page["inbox_cursor"], added["inbox_cursor"]);
+    mcp.ok("board_item_unfavorite", json!({ "item": item }))?;
+    assert_eq!(
+        mcp.ok("board_favorites_list", json!({}))?["items"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn favorites_writes_check_the_connection_that_sends_them() -> Result<()> {
+    let home = setup()?;
+    home.ok(Some("alice"), &["-b", "web", "task", "create", "Pinned"])?;
+    let older = OlderDaemon::replace(home.path())?;
+    older.pass_next(1);
+    let mut mcp = home.mcp_env(Some("alice"), &[], &["--toolsets", "items"])?;
+    for (verb, method) in [("add", "favorite"), ("remove", "unfavorite")] {
+        older.pass_next(1);
+        let out = home.run(Some("alice"), &["--json", "favorite", verb, "web#1"])?;
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported");
+        let reply = mcp.request(
+            "tools/call",
+            json!({ "name": format!("board_item_{method}"), "arguments": { "item": "web#1" } }),
+        )?;
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("favorites.v1")),
+            "{reply}"
+        );
+        assert!(
+            !older
+                .requests()
+                .iter()
+                .any(|request| request.contains(&format!("\"method\":\"{method}\"")))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn mcp_stdio_smoke() -> Result<()> {
     let home = setup()?;
     let mut mcp = home.mcp(Some("alice"))?;
@@ -2658,6 +2718,7 @@ fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
                         "delivery.lanes",
                         "board.appearance",
                         "project.appearance",
+                        "favorites.v1",
                     ]
                     .contains(&feature.as_str().unwrap_or_default())
                 });

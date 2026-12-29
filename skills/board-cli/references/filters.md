@@ -82,6 +82,10 @@ prints as `owner:@alice`).
 | `is:blocked` | has open dependencies; `-is:blocked` has none | `is:blocked` |
 | `has:pr`, `has:attachments`, `has:subtasks` | has at least one; `-has:` has none | `-has:pr` |
 
+Make a task or project a favorite with `board favorite add <item>` and undo it
+with `board favorite remove <item>`. The filter accepts only `favorite:me`.
+It refuses `-favorite:me` and value lists such as `favorite:me,other`.
+
 - **Durations:** a number and `m`, `h`, `d` or `w` (`30m`, `12h`, `7d`,
   `2w`). `updated<7d` is "in the last 7 days"; `updated>7d` is "more than 7
   days ago".

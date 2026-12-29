@@ -91,6 +91,9 @@ case. Pass `from` if neither default exists or to name another source.
 | `board_watch_add` | `watch_board` | Watch a board you are not a member of, to be notified of new items. |
 | `board_watch_remove` | `unwatch_board` | Stop watching a board. |
 | `board_watch_list` | `list_board_watches` | List the boards you watch. |
+| `board_item_favorite` | `favorite` | Add a readable task or project to your private favorites. Takes an `item` reference and an optional retry key. Requires `favorites.v1`. |
+| `board_item_unfavorite` | `unfavorite` | Remove a task or project from your private favorites. Takes the same arguments. Both writes return `cursor`, `replayed` and an `inbox_cursor` on a change. |
+| `board_favorites_list` | `list_favorites` | List your readable favorite IDs. Exact `item` lookup takes a stable ID and excludes `limit` and `after`. Otherwise the limit defaults to 50, with a range of 1–200. Pass `next` as `after` to continue. |
 
 If the daemon refuses an attachment operation because the blob root has entries but no marker, check which database owns the files. If you do not know the origin of the files, do not write the marker. Do not write it if the files belong to another database. Stop the daemon. Move the blob files and every other entry of the object directory (`attachments/sha256/`) outside the data root. This includes a file, a folder or a link that is not a blob. Start the daemon.
 

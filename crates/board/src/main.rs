@@ -1024,6 +1024,21 @@ async fn value<M: Method>(client: &Client, params: M::Params) -> Result<Value> {
     Ok(serde_json::to_value(client.call::<M>(params).await?)?)
 }
 
+async fn favorite_call<M: Method>(client: &Client, params: M::Params) -> Result<Value> {
+    let result = client
+        .call_checked::<M>(params, |manifest| {
+            if manifest.has_feature(board_protocol::feature::FAVORITES) {
+                Ok(())
+            } else {
+                Err(ClientError::Unsupported(
+                    "daemon does not support favorites.v1".into(),
+                ))
+            }
+        })
+        .await?;
+    Ok(serde_json::to_value(result)?)
+}
+
 async fn task_answer(
     app: &App,
     client: &Client,
@@ -2370,6 +2385,40 @@ async fn dispatch(
         Command::Attach { .. } | Command::Admin { .. } => {
             bail!("attachment command escaped its command handler")
         }
+        Command::Favorite { command } => match command {
+            args::Favorite::Add { item } => (
+                favorite_call::<rpc::FavoriteMethod>(
+                    client,
+                    rpc::FavoriteParams {
+                        item: app.item(&item)?,
+                    },
+                )
+                .await?,
+                "favorited",
+            ),
+            args::Favorite::Remove { item } => (
+                favorite_call::<rpc::UnfavoriteMethod>(
+                    client,
+                    rpc::FavoriteParams {
+                        item: app.item(&item)?,
+                    },
+                )
+                .await?,
+                "unfavorited",
+            ),
+            args::Favorite::List { item, limit, after } => (
+                favorite_call::<rpc::ListFavoritesMethod>(
+                    client,
+                    rpc::ListFavoritesParams {
+                        item,
+                        limit,
+                        after: after.map(board_core::PageToken),
+                    },
+                )
+                .await?,
+                "favorites",
+            ),
+        },
         Command::Wiki { .. } => bail!("wiki command escaped its command handler"),
         Command::View {
             board_ref,

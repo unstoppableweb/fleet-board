@@ -4,9 +4,9 @@ use board_core::filter::QueryOrder;
 use board_core::{
     ActivityKind, ActivitySince, AgentKind, AgentLookup, AgentName, AgentState, AttachmentId,
     BoardRef, BoardRole, BoardSlug, Color, CommentId, Cursor, DueDate, Estimate, EstimateScale,
-    FieldFilter, Harness, IdempotencyKey, ItemKey, ItemSort, ItemTitle, LabelAppliesTo, LabelName,
-    LabelRef, Link, LinkFilter, MovePolicy, Priority, PullRequestRef, RepoRef, StatusCategory,
-    StatusName, StatusRef, Timestamp, WaitId, id::WikiPageId,
+    FieldFilter, Harness, IdempotencyKey, ItemId, ItemKey, ItemSort, ItemTitle, LabelAppliesTo,
+    LabelName, LabelRef, Link, LinkFilter, MovePolicy, Priority, PullRequestRef, RepoRef,
+    StatusCategory, StatusName, StatusRef, Timestamp, WaitId, id::WikiPageId,
 };
 use clap::parser::ValueSource;
 use clap::{
@@ -143,6 +143,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: Option<Inbox>,
     },
+    /// Manage your private task and project favorites.
+    Favorite {
+        #[command(subcommand)]
+        command: Favorite,
+    },
     /// List current mentions addressed to an agent.
     Mentions {
         #[arg(long)]
@@ -267,6 +272,7 @@ impl Command {
             Self::Agent { .. } => "agent",
             Self::Whoami => "whoami",
             Self::Inbox { .. } => "inbox",
+            Self::Favorite { .. } => "favorite",
             Self::Mentions { .. } => "mentions",
             Self::Settings { .. } => "settings",
             Self::Board { .. } => "board",
@@ -345,6 +351,26 @@ pub(crate) struct Page {
     /// Opaque continuation token from the previous page.
     #[arg(long)]
     pub after: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Favorite {
+    /// Add a readable task or project to your favorites.
+    Add { item: String },
+    /// Remove a task or project from your favorites.
+    Remove { item: String },
+    /// List IDs of your readable favorites across boards.
+    List {
+        /// Look up one stable task or project ID.
+        #[arg(long, conflicts_with_all = ["limit", "after"])]
+        item: Option<ItemId>,
+        /// Maximum page size (default 50, maximum 200).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+        /// Opaque continuation token from the previous page.
+        #[arg(long)]
+        after: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

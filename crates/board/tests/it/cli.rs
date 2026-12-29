@@ -2632,6 +2632,48 @@ fn board_alias_json_golden_and_admin_refusal() -> Result<()> {
 }
 
 #[test]
+fn favorites_json_and_exit_codes() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let project = board.json(&["-b", "web", "project", "create", "Pinned project"])?;
+    let task = board.json(&["-b", "web", "task", "create", "Pinned task"])?;
+    let project = project["item"]["id"].as_str().context("project id")?;
+    let task = task["item"]["id"].as_str().context("task id")?;
+
+    let add = ["--idempotency-key", "pin-task", "favorite", "add", task];
+    let added = board.json_as("test", &add)?;
+    assert_eq!(added["replayed"], false);
+    assert!(added["cursor"].is_string());
+    assert!(added["inbox_cursor"].is_string());
+    assert_eq!(board.json_as("test", &add)?["replayed"], true);
+    let added_project = board.json_as("test", &["favorite", "add", project])?;
+    assert_eq!(added_project["cursor"], added["cursor"]);
+
+    let first = board.json_as("test", &["favorite", "list", "--limit", "1"])?;
+    assert_eq!(first["items"], serde_json::json!([project]));
+    assert_eq!(first["inbox_cursor"], added_project["inbox_cursor"]);
+    let next = first["next"].as_str().context("continuation")?;
+    let second = board.json_as("test", &["favorite", "list", "--after", next])?;
+    assert_eq!(second["items"], serde_json::json!([task]));
+    assert!(second.get("next").is_none());
+
+    let removed = board.json_as("test", &["favorite", "remove", task])?;
+    assert!(removed["inbox_cursor"].is_string());
+    let exact = board.json_as("test", &["favorite", "list", "--item", task])?;
+    assert_eq!(exact["items"], serde_json::json!([]));
+    let bad_page = board.output_as(
+        "test",
+        &["favorite", "list", "--item", task, "--limit", "1"],
+        64,
+    )?;
+    assert_eq!(bad_page.stdout, [] as [u8; 0]);
+    let missing = board.output_as("test", &["--json", "favorite", "add", "web#999"], 5)?;
+    let error: Value = serde_json::from_slice(&missing.stderr)?;
+    assert_eq!(error["error"]["code"], "not_found");
+    Ok(())
+}
+
+#[test]
 fn board_watch_json_membership_and_topic_filter() -> Result<()> {
     let board = Board::new()?;
     board.board()?;
