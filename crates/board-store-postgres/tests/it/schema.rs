@@ -3857,6 +3857,69 @@ fn runtime_open_refuses_a_malformed_meta_table() -> TestResult {
 }
 
 #[test]
+fn runtime_open_reports_row_security_on_meta_as_corrupt() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let mut runtime = workspace.runtime()?;
+    migrator
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.meta ENABLE ROW LEVEL SECURITY"
+        ))
+        .map_err(safe("enable row security on meta"))?;
+    let enabled = open_runtime(&mut runtime, schema, None);
+    migrator
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.meta DISABLE ROW LEVEL SECURITY;
+             ALTER TABLE {schema}.meta FORCE ROW LEVEL SECURITY;
+             UPDATE {schema}.meta SET value = '2' WHERE key = 'postgres_schema'"
+        ))
+        .map_err(safe("force row security on meta and set an older version"))?;
+    let forced = open_runtime(&mut runtime, schema, None);
+    assert_eq!([enabled, forced], [Err(RuntimeOpenError::SchemaCorrupt); 2]);
+    Ok(())
+}
+
+#[test]
+fn runtime_open_reports_noncanonical_versions_as_corrupt() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let mut runtime = workspace.runtime()?;
+    let results = ["02".to_owned(), format!("0{}", CURRENT_VERSION + 1)].map(|value| {
+        migrator
+            .execute(
+                &format!("UPDATE {schema}.meta SET value = $1 WHERE key = 'postgres_schema'"),
+                &[&value],
+            )
+            .map_err(safe("set a noncanonical version"))?;
+        Ok::<_, String>(open_runtime(&mut runtime, schema, None))
+    });
+    let [older, newer] = results;
+    assert_eq!([older?, newer?], [Err(RuntimeOpenError::SchemaCorrupt); 2]);
+    Ok(())
+}
+
+#[test]
+fn runtime_open_reports_a_meta_view_as_corrupt() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    workspace
+        .migrator()?
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.meta RENAME TO meta_table;
+             CREATE VIEW {schema}.meta AS SELECT key, value FROM {schema}.meta_table;
+             GRANT SELECT ON {schema}.meta TO {schema}_rt"
+        ))
+        .map_err(safe("replace meta with a view"))?;
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, schema, None),
+        Err(RuntimeOpenError::SchemaCorrupt)
+    );
+    Ok(())
+}
+
+#[test]
 fn runtime_open_lock_waits_time_out_and_can_retry() -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;

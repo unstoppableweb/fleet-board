@@ -2487,7 +2487,8 @@ pub(crate) fn lock_runtime_tables(
 }
 
 /// The stored schema version in `meta`, which is at least 1. With
-/// `meta_oid`, only a row of that relation counts.
+/// `meta_oid`, only a row of that relation counts, and its version must use
+/// canonical decimal spelling.
 pub(crate) fn read_version(
     transaction: &mut impl Sql,
     meta: &str,
@@ -2504,11 +2505,18 @@ pub(crate) fn read_version(
     let [row] = rows.as_slice() else {
         return Err(MigrateError::VersionUnreadable);
     };
-    row.try_get::<_, &str>(0)
+    let value: &str = row
+        .try_get(0)
+        .map_err(|_| MigrateError::VersionUnreadable)?;
+    let version = value
+        .parse::<i64>()
         .ok()
-        .and_then(|value| value.parse::<i64>().ok())
         .filter(|&version| version >= 1)
-        .ok_or(MigrateError::VersionUnreadable)
+        .ok_or(MigrateError::VersionUnreadable)?;
+    if meta_oid.is_some() && value != version.to_string() {
+        return Err(MigrateError::SchemaCorrupt);
+    }
+    Ok(version)
 }
 
 /// Checks the workspace against the facts of `version` and returns its
