@@ -539,10 +539,7 @@ pub fn event_scope_index_contract(new: NewFixture<'_>) -> TestResult {
     assert_eq!(refused, Some(RuntimeOpenError::Older { found: 9 }));
     let outcome = crate::migrate::migrate(&fixture.migrator, NoTls, schema)?;
     assert_eq!(outcome.from_version, 9);
-    migrator.batch_execute(&format!(
-        "GRANT SELECT, INSERT ON {schema}.event_scope_boards TO {role}; \
-         GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.project_milestones TO {role}"
-    ))?;
+    migrator.batch_execute(&crate::runtime_grants_sql(schema, role)?)?;
     assert_eq!(event_scope_rows(&fixture.migrator, schema)?, expected);
     drop(PgStore::open(&fixture.runtime, NoTls, schema, None)?);
     Ok(())

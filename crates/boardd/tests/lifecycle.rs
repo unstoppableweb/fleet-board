@@ -1266,6 +1266,81 @@ async fn finished(mut command: Command) -> TestResult<(Option<i32>, String, Stri
     ))
 }
 
+#[tokio::test]
+async fn migrate_prints_grants_without_database_settings() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let mut command = migrate_command(home.path());
+    command.args([
+        "migrate",
+        "--database-schema",
+        "workspace",
+        "--print-grants",
+        "runtime",
+    ]);
+    let (code, stdout, stderr) = finished(command).await?;
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.starts_with("GRANT "));
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrate_prints_the_store_grants_with_invalid_database_settings() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let mut command = migrate_command(home.path());
+    command
+        .args(["migrate", "--print-grants", "select"])
+        .env("BOARD_DATABASE_SCHEMA", "workspace")
+        .env("BOARD_DATABASE_SSLMODE", "invalid")
+        .env("BOARD_DATABASE_OWNER_URL", "invalid")
+        .env("BOARD_DATABASE_OWNER_URL_FILE", home.path().join("missing"));
+    let (code, stdout, stderr) = finished(command).await?;
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(
+        stdout,
+        board_store_postgres::runtime_grants_sql("workspace", "select")?
+    );
+    assert!(stdout.contains(r#""workspace".meta,"#));
+    assert!(stdout.contains(r#" TO "select";"#));
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrate_refuses_invalid_grant_names_with_fixed_text() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let long = "a".repeat(64);
+    for (schema, role, message) in [
+        (
+            "bad.schema",
+            "runtime",
+            "the workspace schema name is not valid",
+        ),
+        (
+            "workspace",
+            "bad;role",
+            "the runtime role name is not valid",
+        ),
+        ("workspace", "public", "the runtime role name is not valid"),
+        (
+            "workspace",
+            long.as_str(),
+            "the runtime role name is not valid",
+        ),
+    ] {
+        let mut command = migrate_command(home.path());
+        command.args([
+            "migrate",
+            "--database-schema",
+            schema,
+            "--print-grants",
+            role,
+        ]);
+        let (code, stdout, stderr) = finished(command).await?;
+        assert_eq!((code, stdout.as_str()), (Some(2), ""));
+        assert_eq!(stderr, format!("boardd: {message}\n"));
+    }
+    Ok(())
+}
+
 /// Security boundary: a failed `migrate` prints a fixed text that holds no
 /// part of the URL (user, password, host, database) and no port, with and
 /// without `--log trace`; mode `disable` adds the one fixed warning line.
@@ -1852,16 +1927,13 @@ fn percent_encode(bytes: &[u8]) -> String {
     })
 }
 
-/// The operator runbook. Its SQL blocks make the roles and the
-/// grants of the live workspace: the runbook is a tested artifact.
+/// The operator runbook. Its first SQL block makes the roles and schema.
 const RUNBOOK: &str = include_str!("../../../docs/postgres.md");
 
-/// The `n`th fenced SQL block of the runbook, with the placeholders
-/// replaced by the names of one live workspace.
-fn runbook_sql(n: usize, schema: &str, owner: &str, runtime: &str) -> TestResult<String> {
+fn runbook_setup_sql(schema: &str, owner: &str, runtime: &str) -> TestResult<String> {
     let block = RUNBOOK
         .split("```sql\n")
-        .nth(n + 1)
+        .nth(1)
         .and_then(|rest| rest.split("```").next())
         .ok_or("the runbook has no such SQL block")?;
     Ok(block
@@ -1914,7 +1986,7 @@ impl LiveWorkspace {
         let schema = format!("fbt_boardd_{}_{}", std::process::id(), unique_nanos());
         let (owner, runtime) = (format!("{schema}_own"), format!("{schema}_rt"));
         admin
-            .batch_execute(&runbook_sql(0, &schema, &owner, &runtime)?)
+            .batch_execute(&runbook_setup_sql(&schema, &owner, &runtime)?)
             .map_err(|_| setup)?;
         let url = |role: &str| format!("postgresql://{role}@{host}:{port}/{database}");
         Ok(Self {
@@ -1927,10 +1999,22 @@ impl LiveWorkspace {
         })
     }
 
-    /// Runs the grants of the runbook for the runtime role, as
-    /// the owner. The schema must be migrated.
+    /// Prints the grants with the runbook command and applies them as the owner.
     fn grant_runtime(&mut self) -> TestResult {
-        let grants = runbook_sql(1, &self.schema, &self.owner, &self.runtime)?;
+        let home = tempfile::tempdir()?;
+        let mut command = migrate_command(home.path());
+        command.args([
+            "migrate",
+            "--database-schema",
+            &self.schema,
+            "--print-grants",
+            &self.runtime,
+        ]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (code, grants, stderr) = runtime.block_on(finished(command))?;
+        assert_eq!((code, stderr.as_str()), (Some(0), ""));
         self.admin
             .batch_execute(&format!("SET ROLE {}; {grants} RESET ROLE;", self.owner))
             .map_err(|_| "could not grant the runtime role its privileges")?;
