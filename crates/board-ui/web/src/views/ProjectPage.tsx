@@ -167,12 +167,9 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const milestonesEnabled = props.features?.includes(PROJECT_MILESTONES_FEATURE) ?? false;
   const milestones = milestonesEnabled ? new ProjectMilestonesController(props.rpc, projectId, props.onUnauthorized) : null;
   const [msTick, setMsTick] = createSignal(0, { equals: false });
-  const [showMsLoading, setShowMsLoading] = createSignal(false);
   if (milestones !== null) {
     onCleanup(milestones.subscribe(() => setMsTick(0)));
     onCleanup(() => milestones.dispose());
-    const msTimer = setTimeout(() => setShowMsLoading(true), 200);
-    onCleanup(() => clearTimeout(msTimer));
     void milestones.load();
   }
 
@@ -310,7 +307,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const showMilestonesSection = () =>
     milestones !== null &&
     !msHidden() &&
-    (msHasRows() || (!msHasSucceeded() && (msFailed() || (!msLoaded() && showMsLoading()))));
+    (msHasRows() || (!msHasSucceeded() && msFailed()));
   keepFocusOnChange(
     () => `${showMilestonesSection()}:${msFailed()}`,
     (el) => el.closest('[data-testid="project-milestones"]') !== null,
@@ -322,7 +319,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     <p class="notice error page-error" role={refresh ? undefined : "alert"} data-testid="milestones-error">
       <span>{refresh ? "Could not refresh milestones." : "Could not load milestones."}</span>
       <Button variant="secondary" size="sm" testid="milestones-retry" busy={msBusy()} onClick={() => void milestones?.load()}>
-        {msBusy() ? "Loading…" : "Retry"}
+        Retry
       </Button>
     </p>
   );
@@ -331,14 +328,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     <Show when={showMilestonesSection()}>
       <section class="item-section project-summary" aria-labelledby="project-milestones-head" data-testid="project-milestones" data-loaded={msLoaded() ? "true" : "false"}>
         <h3 id="project-milestones-head">Milestones</h3>
-        <Show
-          when={msHasRows()}
-          fallback={
-            <Show when={!msFailed()} fallback={msError(false)}>
-              <p class="muted" role="status" data-testid="milestones-loading">Loading…</p>
-            </Show>
-          }
-        >
+        <Show when={msHasRows()} fallback={msError(false)}>
           <Show when={msFailed()}>{msError(true)}</Show>
           <ul class="column-list project-milestones-list">
             <For each={milestoneRows.shown()}>

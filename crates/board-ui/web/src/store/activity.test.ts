@@ -622,6 +622,8 @@ describe("ProjectMilestonesController", () => {
       await Promise.resolve();
       expect(ctrl.rows).toEqual([]);
       expect(ctrl.unassigned.scope).toBe(2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(rpc).toHaveBeenCalledTimes(2);
       ctrl.dispose();
     } finally {
       vi.useRealTimers();
