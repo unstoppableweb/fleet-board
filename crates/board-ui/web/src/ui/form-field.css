@@ -1,4 +1,4 @@
-/* Form field wrappers, labels, hints, errors, and multiline/md inputs
+/* Form field wrappers, labels, hints, and errors
    (docs/design/forms.md), loaded with the lazy form primitives. */
 .ui-field {
   display: flex;
@@ -24,18 +24,4 @@
 
 .ui-field-error {
   color: var(--fg-destructive);
-}
-
-.ui-input[data-size="md"] {
-  height: 36px;
-  border-radius: var(--radius-lg);
-  font-size: var(--text-s);
-  line-height: var(--text-s--line-height);
-}
-
-.ui-textarea,
-.ui-textarea[data-size="md"] {
-  height: auto;
-  padding: var(--space-inline);
-  resize: vertical;
 }

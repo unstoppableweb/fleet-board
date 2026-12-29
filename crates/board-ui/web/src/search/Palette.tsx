@@ -20,7 +20,6 @@ import { prepare } from "./fuzzy";
 import { boards, loadedCards, PROVIDER_LIMIT, titleSearch, type KnownCard, type PaletteItemDetail, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
 import { redactText } from "../safeLinks";
 import "../ui/field.css";
-import "../ui/form-field.css";
 import "../ui/dialog.css";
 import "./palette.css";
 

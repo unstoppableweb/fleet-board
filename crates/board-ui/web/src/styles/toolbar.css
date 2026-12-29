@@ -98,6 +98,20 @@
   color: var(--fg-secondary);
 }
 
+.panel {
+  position: fixed;
+  top: 52px;
+  right: 0;
+  bottom: 0;
+  width: min(460px, 100vw);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-secondary);
+  border-left: 1px solid var(--line-primary);
+  box-shadow: var(--shadow-surface-lg);
+  z-index: var(--z-index-drawer);
+}
+
 .panel-body {
   flex: 1 1 auto;
   overflow: auto;
