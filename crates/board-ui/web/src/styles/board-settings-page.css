@@ -53,6 +53,13 @@
   padding: var(--space-item) var(--space-group);
 }
 
+.settings-appearance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-inline);
+}
+
 .settings-field {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);

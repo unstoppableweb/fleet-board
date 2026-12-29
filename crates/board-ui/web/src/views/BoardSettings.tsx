@@ -26,6 +26,7 @@ import { projectTokens, type Projection } from "../tokenProjection";
 import type { Appearance } from "../ui/IconColorPicker";
 import { uid } from "../ui/ids";
 import { FOCUSABLE, isComposing } from "../ui/layers";
+import { boardMark } from "./BoardMark";
 import { InstructionsText } from "./BoardView";
 import { saveInstructions } from "../store/boardWrites";
 import { lazyPanel } from "./lazy";
@@ -389,8 +390,9 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
             </select>
           </label>
         </Show>
-        <Show when={anchor() || mayEdit()}>
-          <div class="settings-form">
+        <div class="settings-form settings-appearance">
+          {boardMark({ id: props.board().id, ...shownAppearance() }, 20)}
+          <Show when={anchor() || mayEdit()} fallback={<span class="muted">Icon and color</span>}>
             <Button ref={(element) => { appearanceTrigger = element; }} size="sm" aria-haspopup="dialog" aria-expanded={!!anchor()} disabled={!canOpen()}
               onClick={() => anchor() ? closePicker() : openPicker(appearanceTrigger)}>
               Icon and color
@@ -415,14 +417,17 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
                   fallback={props.board().id} busy={!canOpen()} onPick={pickAppearance} onClose={closePicker} />;
               }}
             </Show>
-          </div>
-        </Show>
+          </Show>
+          <Show when={draft()}>
+            <span class="muted" role="status" data-testid="general-unsaved">Not saved</span>
+          </Show>
+        </div>
         <Show when={conflict()}>
           <p class="settings-form" role="alert">The board icon or color changed.</p>
         </Show>
         <Show when={ctx.editable()}>
           <div class="settings-form editor-actions">
-            <Show when={dirty() || saved()}>
+            <Show when={!draft() && (dirty() || saved())}>
               <span class="muted" role="status" data-testid={dirty() ? "general-unsaved" : "general-saved"}>
                 {dirty() ? "Not saved" : "Saved."}
               </span>
@@ -432,6 +437,9 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
               <Button size="sm" disabled={busy()} onClick={discardAppearance}>Use current</Button>
               <Button variant="primary" size="sm" disabled={!canOpen()} onClick={() => save(true)}>Save mine</Button>
             </>}>
+              <Show when={draft()}>
+                <Button size="sm" disabled={busy()} onClick={() => { discardAppearance(); appearanceTrigger?.focus(); }}>Cancel</Button>
+              </Show>
               <Button variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || hexError() || !readyToSave() || !dirty()}>
                 {busy() ? "Saving…" : "Save"}
               </Button>

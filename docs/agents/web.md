@@ -2580,8 +2580,10 @@ left and one section at a time, each with its own address.
   the daemon announces `board.appearance` and `board.appearance_guard`.
   The board icon in the header opens the picker in place from General, or
   links to General from another view. The picker and its CSS load when it
-  opens. A valid pick updates the General draft and previews the icon in the
-  header. Escape and outside presses close the picker and keep the draft.
+  opens. General shows the board mark beside the picker. A valid pick
+  previews the draft there and in the header. The mark in General has a
+  "Not saved" label during the draft. Cancel restores the saved appearance.
+  Escape and outside presses close the picker and keep the draft.
   General's Save and leave check handle saving and discarding. Save checks
   the daemon's manifest before sending the changed fields with `if_appearance` through
   `update_board`. If an older daemon takes over between the check and write,
