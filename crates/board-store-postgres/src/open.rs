@@ -378,9 +378,9 @@ pub(crate) fn validate(
             Some(&SqlState::UNDEFINED_TABLE) => RuntimeOpenError::Older { found: 0 }.into(),
             _ => SetupError::from(error),
         })?;
-    let (meta_oid, layout_valid) =
+    let (meta_oid, meta_valid) =
         locked_meta(&mut transaction, schema)?.ok_or(RuntimeOpenError::SchemaCorrupt)?;
-    if !layout_valid {
+    if !meta_valid {
         return Err(RuntimeOpenError::SchemaCorrupt.into());
     }
     // Every version has the first migration's tables.
@@ -414,15 +414,16 @@ pub(crate) fn validate(
     Ok(store_id)
 }
 
-/// The OID of the `meta` relation that `schema` names, if this transaction
-/// holds a lock on it, and whether it has text `key` and `value` columns.
+/// The OID of the locked `meta` table in `schema`. The Boolean checks for
+/// text `key` and `value` columns and both row security flags off.
 fn locked_meta(
     transaction: &mut impl Sql,
     schema: &str,
 ) -> Result<Option<(u32, bool)>, SetupError> {
     let Some(row) = transaction
         .query_opt(
-            "SELECT c.oid, (SELECT pg_catalog.count(*) OPERATOR(pg_catalog.=) 2 \
+            "SELECT c.oid, NOT c.relrowsecurity AND NOT c.relforcerowsecurity \
+             AND (SELECT pg_catalog.count(*) OPERATOR(pg_catalog.=) 2 \
                  FROM pg_catalog.pg_attribute a \
                  WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid AND NOT a.attisdropped \
                    AND a.attname OPERATOR(pg_catalog.=) ANY (ARRAY['key', 'value']::pg_catalog.name[]) \
@@ -431,6 +432,7 @@ fn locked_meta(
              JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
              WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name \
                AND c.relname OPERATOR(pg_catalog.=) 'meta'::pg_catalog.name \
+               AND c.relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog.\"char\" \
                AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
                    WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'::pg_catalog.text \
                      AND l.relation OPERATOR(pg_catalog.=) c.oid \
