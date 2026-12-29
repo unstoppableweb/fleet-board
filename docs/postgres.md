@@ -106,6 +106,8 @@ statements succeed. After the commit,
 `has_column_privilege('RUNTIME', 'SCHEMA.deliveries', 'state', 'UPDATE')`
 must be true and
 `has_table_privilege('RUNTIME', 'SCHEMA.deliveries', 'UPDATE')` must be false.
+`has_table_privilege('RUNTIME', 'SCHEMA.comments', 'DELETE')` must also be
+false.
 
 The grants let the runtime role do these operations.
 

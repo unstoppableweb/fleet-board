@@ -39,8 +39,9 @@ and existing rows.
 
 After each migration, print the runtime table grants with
 `boardd migrate --database-schema SCHEMA --print-grants ROLE`. Apply the
-printed SQL as the schema owner. For older push delivery setups, see the
-`REVOKE` step in [Runtime table grants](../../docs/postgres.md#runtime-table-grants).
+printed SQL as the schema owner. A workspace with `DELETE` on `comments` or
+with table-level `UPDATE` on `deliveries` needs the `REVOKE` steps in
+[Runtime table grants](../../docs/postgres.md#runtime-table-grants).
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
@@ -219,7 +220,7 @@ columns accept validated UTF-8 bytes as `bytea`.
 
 | Privileges | Tables |
 | --- | --- |
-| `SELECT, INSERT, UPDATE, DELETE` | `attachments`, `blob_erasures`, `comments`, `item_relations`, `item_subscribers`, `items`, `project_milestones` |
-| `SELECT, INSERT, UPDATE` | `blob_states`, `item_waits`, `mention_events`, `mention_sources`, `wiki_pages`, `wiki_vault_usage` |
+| `SELECT, INSERT, UPDATE, DELETE` | `attachments`, `blob_erasures`, `item_relations`, `item_subscribers`, `items`, `project_milestones` |
+| `SELECT, INSERT, UPDATE` | `blob_states`, `comments`, `item_waits`, `mention_events`, `mention_sources`, `wiki_pages`, `wiki_vault_usage` |
 | `SELECT, INSERT, DELETE` | `comment_reaction_notices`, `comment_reactions`, `comment_revisions`, `comment_thread_participants`, `item_description_revisions`, `item_fields`, `item_labels`, `item_links`, `item_pull_requests`, `mentions`, `task_deps`, `wiki_revisions` |
 | `SELECT, INSERT` | `blob_erasure_sources`, `event_scope_boards`, `item_aliases`, `item_key_aliases` |
