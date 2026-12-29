@@ -131,7 +131,7 @@ describe("InboxStore", () => {
     const { c, s, l } = fresh();
     l.applyPage([message("msg_a", 1)]);
     c.applyEvent(read(1, ["msg_a"]));
-    s.reset(cursor(9, "dbs_b"), () => l.reset());
+    s.reset(cursor(9, "dbs_b"));
     expect(l.size).toBe(0);
     expect(l.isRead("msg_a")).toBe(false);
     expect(s.storeId).toBe("dbs_b");
@@ -255,29 +255,34 @@ describe("InboxController", () => {
     expect(r.calls[0]?.params).toEqual({ unread_only: true, limit: 2 });
 
     // Events arrive on the stream while the first list page is in flight.
-    c.applyEvent(received(4, message("msg_live_only", 40)));
-    c.applyEvent(received(5, message("msg_in_both", 30)));
-    c.applyEvent(read(6, ["msg_read_in_flight"]));
-    c.applyEvent(removed(7, ["msg_removed_in_flight"]));
-    expect(c.store.unread).toBe(3);
+    c.applyEvent(received(4, message("msg_live", 40)));
+    c.applyEvent(read(5, ["msg_read_in_flight"]));
+    c.applyEvent(removed(6, ["msg_digest"], "superseded"));
+    expect(c.store.unread).toBe(1);
 
-    // The first page answers from an inbox snapshot taken before seq 4.
+    // The first page answers from a valid limit-2 snapshot at seq 3.
     await r.answer("list_inbox", {
-      items: [
-        message("msg_in_both", 30),
-        message("msg_read_in_flight", 20),
-        message("msg_removed_in_flight", 15),
-        message("msg_base", 10),
-      ],
+      items: [message("msg_read_in_flight", 20), message("msg_digest", 15)],
       next: "page2",
       cursor: cursor(3),
     });
 
-    expect(l.list().map((m) => m.id)).toEqual(["msg_live_only", "msg_in_both", "msg_base", "msg_read_in_flight"]);
-    expect(l.get("msg_read_in_flight")?.read_at).toBe(1006);
-    expect(l.get("msg_removed_in_flight")).toBeUndefined();
-    expect(l.isRemoved("msg_removed_in_flight")).toBe(true);
-    expect(c.store.unread).toBe(3);
+    expect(l.list().map((m) => m.id)).toEqual(["msg_live", "msg_read_in_flight"]);
+    expect(l.get("msg_read_in_flight")?.read_at).toBe(1005);
+    expect(l.get("msg_digest")).toBeUndefined();
+    expect(l.isRemoved("msg_digest")).toBe(true);
+    expect(c.store.unread).toBe(1);
+
+    // A page taken at seq 4 includes msg_live without duplicating it or changing unread.
+    void l.loadMore();
+    await r.answer("list_inbox", {
+      items: [message("msg_live", 40), message("msg_base", 10)],
+      next: "page3",
+      cursor: cursor(4),
+    });
+    expect(l.list().map((m) => m.id)).toEqual(["msg_live", "msg_base", "msg_read_in_flight"]);
+    expect(l.size).toBe(3);
+    expect(c.store.unread).toBe(1);
     c.dispose();
   });
 
@@ -479,9 +484,8 @@ describe("InboxController", () => {
 
     const pending = inboxDetails(c).markAllRead();
     void c.load();
-    await r.answer("list_inbox", { items: [], cursor: cursor(6) });
-    await r.answer("inbox_counts", { unread: 1 });
     await r.answer("list_inbox", { items: [message("msg_new", 7)], next: "page2", cursor: cursor(6) });
+    await r.answer("inbox_counts", { unread: 1 });
     await r.answer("mark_read", { ids: ["msg_new"], cursor: "dbs_a.8.x", inbox_cursor: cursor(5), replayed: false });
     await pending;
     expect(c.store.unread).toBe(1);
@@ -491,7 +495,6 @@ describe("InboxController", () => {
   it("an event from another store re-lists and restreams", async () => {
     const { r, c, l, reloads } = await loaded([message("msg_a", 2)], 1);
     c.applyEvent(received(1, message("msg_x", 1), "dbs_new"));
-    await r.answer("list_inbox", { items: [], cursor: cursor(2, "dbs_new") });
     await r.answer("list_inbox", { items: [message("msg_y", 1)], next: "page2", cursor: cursor(2, "dbs_new") });
     expect(reloads).toEqual([cursor(3), cursor(2, "dbs_new")]);
     expect(c.store.storeId).toBe("dbs_new");
@@ -502,10 +505,9 @@ describe("InboxController", () => {
     const { r, c, l } = await loaded([message("msg_a", 2)], 1);
     void l.loadMore();
     void c.load();
-    // The reset's cursor read answers first; then the stale page lands.
+    // The reset's list answers first; then the stale page lands.
     const stale = r.calls.findIndex((call) => (call.params as { after?: string }).after === "page2");
     const [old] = r.calls.splice(stale, 1);
-    await r.answer("list_inbox", { items: [], cursor: cursor(5) });
     await r.answer("list_inbox", { items: [], cursor: cursor(5) });
     old?.resolve({ items: [message("msg_stale", 1)], cursor: cursor(3) });
     for (let i = 0; i < 5; i += 1) await Promise.resolve();

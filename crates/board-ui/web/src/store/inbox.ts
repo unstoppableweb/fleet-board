@@ -14,6 +14,11 @@ import {
 /** What `applyEvent` did with an event. */
 export type InboxApply = "applied" | "duplicate" | "skipped" | "foreign";
 
+export interface InboxStoreSink {
+  onReset(cursor: Cursor): void;
+  onEvent(event: InboxEventEnvelope): void;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -42,6 +47,7 @@ export class InboxStore {
   /** Unread message ids tracked for removal count updates. */
   private readonly unreadIds = new Set<MessageId>();
   private readonly listeners = new Set<() => void>();
+  private sink: InboxStoreSink | null = null;
 
   get storeId(): StoreId | null {
     return this.storeIdValue;
@@ -61,6 +67,10 @@ export class InboxStore {
     return this.unreadValue;
   }
 
+  attach(sink: InboxStoreSink | null): void {
+    this.sink = sink;
+  }
+
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
@@ -72,7 +82,7 @@ export class InboxStore {
   }
 
   /** Forgets everything and starts over at a fresh `list_inbox` cursor. */
-  reset(cursor: Cursor, after?: () => void): void {
+  reset(cursor: Cursor): void {
     this.counted.clear();
     this.removed.clear();
     this.unreadIds.clear();
@@ -80,7 +90,7 @@ export class InboxStore {
     this.seqValue = cursorSeq(cursor);
     this.cursorValue = cursor;
     this.unreadValue = 0;
-    after?.();
+    this.sink?.onReset(cursor);
     this.changed();
   }
 
@@ -106,7 +116,7 @@ export class InboxStore {
    * Applies one private stream event. `foreign` means its cursor is from
    * another store: the caller re-lists. Unknown kinds advance the cursor.
    */
-  applyEvent(event: InboxEventEnvelope, after?: () => void): InboxApply {
+  applyEvent(event: InboxEventEnvelope): InboxApply {
     if (this.storeIdValue === null || cursorStoreId(event.cursor) !== this.storeIdValue) return "foreign";
     if (event.seq <= this.seqValue) return "duplicate";
     this.seqValue = event.seq;
@@ -123,14 +133,14 @@ export class InboxStore {
         this.markRead(ids(event.data), false);
         break;
       case "messages_removed":
-        this.remove(ids(event.data));
+        this.remove(event.data);
         break;
       case "favorites_changed":
         return "applied";
       default:
         result = "skipped";
     }
-    if (result === "applied") after?.();
+    if (result === "applied") this.sink?.onEvent(event);
     this.changed();
     return result;
   }
@@ -157,11 +167,13 @@ export class InboxStore {
     }
   }
 
-  private remove(list: readonly MessageId[]): void {
-    for (const id of list) {
+  private remove(data: unknown): void {
+    const superseded = isRecord(data) && data.reason === "superseded";
+    for (const id of ids(data)) {
       if (this.removed.has(id)) continue;
       this.removed.add(id);
-      if (this.unreadIds.delete(id) && !this.counted.has(id)) {
+      const knownUnread = this.unreadIds.delete(id);
+      if ((knownUnread || superseded) && !this.counted.has(id)) {
         this.unreadValue = Math.max(0, this.unreadValue - 1);
       }
       this.counted.delete(id);

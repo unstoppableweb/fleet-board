@@ -6,6 +6,7 @@ import {
   type Message,
   type MessageId,
   type MessageSummary,
+  type ResultOf,
   type Timestamp,
 } from "../api/types";
 import { ids, inboxEventMessage } from "./inbox";
@@ -31,16 +32,25 @@ export class InboxList {
   private paging = false;
   private pageError = false;
   private loaded = false;
+  private allStarted = false;
   private active = false;
 
   constructor(private readonly controller: InboxController, private readonly pageSize = 50) {
     controller.attach({
       onEvent: (event) => this.applyEvent(event),
       onReset: () => this.reset(),
+      onLoadStart: () => {
+        this.paging = false;
+        this.pageError = false;
+      },
       onAccessInvalidated: () => this.bodies.clear(),
+      activePageSize: () => (this.active ? this.pageSize : 1),
+      onInitialPage: (page) => this.applyInitialPage(page),
     });
     controller.onReloaded(() => {
-      if (this.active) void this.loadMore();
+      if (this.active && (!this.loaded || (this.phase === "all" && !this.allStarted))) {
+        void this.loadMore();
+      }
     });
   }
 
@@ -49,7 +59,7 @@ export class InboxList {
   }
 
   get hasMore(): boolean {
-    return this.phase !== "done";
+    return this.phase !== "done" || this.controller.loadFailed;
   }
 
   get isPaging(): boolean {
@@ -57,7 +67,7 @@ export class InboxList {
   }
 
   get pageFailed(): boolean {
-    return this.pageError || (this.controller.store.cursor === null && this.controller.loadFailed);
+    return this.pageError || this.controller.loadFailed;
   }
 
   list(): readonly MessageSummary[] {
@@ -79,7 +89,7 @@ export class InboxList {
 
   activate(): void {
     this.active = true;
-    if (!this.loaded && !this.paging && !this.controller.isLoading && this.controller.store.cursor !== null) {
+    if (!this.paging && !this.controller.isLoading && this.controller.store.cursor !== null && (!this.loaded || (this.phase === "all" && !this.allStarted))) {
       void this.loadMore();
     }
   }
@@ -124,7 +134,7 @@ export class InboxList {
 
   /** Reads the next page: unread messages first, then every message, newest first. */
   async loadMore(): Promise<void> {
-    if (this.controller.loadFailed && !this.controller.store.cursor) return this.controller.load().catch(() => undefined);
+    if (this.controller.loadFailed) return this.controller.load().catch(() => undefined);
     if (this.controller.isDisposed || this.paging || this.controller.isLoading || this.controller.store.cursor === null || this.phase === "done") return;
     const epoch = this.controller.snapshotEpoch;
     const phase = this.phase;
@@ -144,6 +154,7 @@ export class InboxList {
         return;
       }
       this.loaded = true;
+      if (phase === "all") this.allStarted = true;
       this.applyPage(page.items);
       if (page.next) {
         this.next = page.next;
@@ -163,16 +174,24 @@ export class InboxList {
     }
   }
 
-  reset(): void {
+  private applyInitialPage(page: ResultOf<"list_inbox">): void {
+    this.loaded = true;
+    this.allStarted = false;
+    this.next = page.next;
+    this.phase = page.next ? "unread" : "all";
+    this.applyPage(page.items);
+  }
+
+  private reset(): void {
     this.messages.clear();
     this.read.clear();
-    this.bodies.clear();
     this.sorted = null;
     this.phase = "unread";
     this.next = undefined;
     this.paging = false;
     this.pageError = false;
     this.loaded = false;
+    this.allStarted = false;
   }
 
   private applyEvent(event: InboxEventEnvelope): void {

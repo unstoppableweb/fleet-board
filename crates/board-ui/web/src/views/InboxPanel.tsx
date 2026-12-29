@@ -206,6 +206,11 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
                     </For>
                   </ul>
                 </Show>
+                <Show when={messages().length > 0 && failed()}>
+                  <p class="notice error inbox-failure" role="alert" data-testid="inbox-page-error">
+                    Messages could not be loaded.
+                  </p>
+                </Show>
                 <Show when={more()}>
                   <button
                     type="button"

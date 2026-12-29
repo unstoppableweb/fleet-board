@@ -10,7 +10,7 @@ import {
   type ResultOf,
   type Rpc,
 } from "../api/types";
-import { InboxStore, inboxEventMessage } from "./inbox";
+import { InboxStore, inboxEventMessage, type InboxStoreSink } from "./inbox";
 
 export interface InboxOptions {
   /** How many requests the API client has sent (`ApiClient.sent`), for dropping stale counts. */
@@ -24,10 +24,11 @@ export interface InboxOptions {
   onGateChange?: (open: boolean) => void;
 }
 
-export interface InboxSink {
-  onEvent(event: InboxEventEnvelope): void;
-  onReset(cursor: Cursor): void;
+export interface InboxSink extends InboxStoreSink {
+  onLoadStart(): void;
   onAccessInvalidated(): void;
+  activePageSize(): number;
+  onInitialPage(page: ResultOf<"list_inbox">): void;
 }
 
 type InboxMethod = "list_inbox" | "inbox_counts" | "read_messages" | "mark_read" | "get_agent" | "get_item" | "get_board";
@@ -96,6 +97,7 @@ export class InboxController {
 
   attach(sink: InboxSink | null): void {
     this.sink = sink;
+    this.store.attach(sink);
   }
 
   /** Called with the list's cursor after every (re)load: (re)open the private stream from it. */
@@ -114,7 +116,7 @@ export class InboxController {
     if (this.reloadTimer !== null) this.clearTimer(this.reloadTimer);
     if (this.confirmTimer !== null) this.clearTimer(this.confirmTimer);
     this.reloadListeners.clear();
-    this.sink = null;
+    this.attach(null);
   }
 
   /**
@@ -136,6 +138,8 @@ export class InboxController {
     this.loadAbort = request;
     if (request && this.store.cursor) this.startAccessCheck();
     this.loading = true;
+    this.loadError = false;
+    this.sink?.onLoadStart();
     if (this.reloadTimer !== null) {
       this.clearTimer(this.reloadTimer);
       this.reloadTimer = null;
@@ -143,8 +147,9 @@ export class InboxController {
     // A gap in the stream can hide a change in board access.
     this.invalidateAccess();
     this.store.changed();
+    const pageSize = this.sink?.activePageSize() ?? 1;
     try {
-      const read = (signal?: AbortSignal) => this.call("list_inbox", { unread_only: true, limit: 1 }, signal);
+      const read = (signal?: AbortSignal) => this.call("list_inbox", { unread_only: true, limit: pageSize }, signal);
       const limit = this.store.cursor || this.reloadFailures || this.accessTimer !== null ? CHECK_LIMIT_MS : READ_LIMIT_MS;
       const page = await (request ? this.withDeadline(request, read, limit) : read());
       if (epoch !== this.epoch) return;
@@ -162,7 +167,8 @@ export class InboxController {
       this.loadError = false;
       this.loading = false;
       this.reloadFailures = 0;
-      this.store.reset(page.cursor, () => this.sink?.onReset(page.cursor));
+      this.store.reset(page.cursor);
+      if (pageSize > 1) this.sink?.onInitialPage(page);
       for (const fn of [...this.reloadListeners]) fn(page.cursor);
       void this.refreshCount();
     } catch (error) {
@@ -171,11 +177,9 @@ export class InboxController {
       if (errorCode(error) === "unauthorized") throw error;
       if (this.finishOverflowRun()) return;
       this.reloadQueued = false;
-      if (request && !this.store.cursor) {
-        this.options.onGateChange?.(true);
-        this.loadError = true;
-        this.store.changed();
-      }
+      if (request && !this.store.cursor) this.options.onGateChange?.(true);
+      this.loadError = true;
+      this.store.changed();
       this.reloadFailures += 1;
       const delay = Math.min(MAX_BACKOFF_MS, RELOAD_BACKOFF_MS * 2 ** (this.reloadFailures - 1));
       this.reloadTimer = this.setTimer(() => {
@@ -236,7 +240,7 @@ export class InboxController {
       void this.load().catch(() => undefined);
       return;
     }
-    if (this.store.applyEvent(event, () => this.sink?.onEvent(event)) === "duplicate" || event.kind === "favorites_changed") return;
+    if (this.store.applyEvent(event) === "duplicate" || event.kind === "favorites_changed") return;
     this.eventMark = this.sent();
     this.scheduleConfirm();
   }
