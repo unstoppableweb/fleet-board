@@ -497,9 +497,13 @@ impl PgStart {
 /// The refusal of a database fault, with the TLS class line when
 /// the last handshake failed.
 fn database_fault(error: &RuntimeOpenError, failure: Option<TlsFailure>) -> Refused {
+    const DATABASE_FAULT: &str = "could not open the database: connection, authentication or server error; check the runtime URL, the role and the network";
     let tls = failure.map_or_else(String::new, |failure| {
         format!("\nboardd: TLS: {}", tls_line(failure))
     });
+    if matches!(error, RuntimeOpenError::Database) {
+        return Refused::new(1, format!("{DATABASE_FAULT}{tls}"));
+    }
     Refused::new(1, format!("{error}{tls}"))
 }
 

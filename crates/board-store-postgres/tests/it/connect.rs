@@ -102,12 +102,8 @@ async fn connection_failures_have_fixed_text() -> TestResult {
         ("57P03", "database error"),
     ] {
         let first = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let second = TcpListener::bind("127.0.0.1:0")?;
-        second.set_nonblocking(true)?;
-        let mut hosts = first.local_addr()?.to_string();
-        if code.starts_with("28") {
-            write!(hosts, ",{}", second.local_addr()?)?;
-        }
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let hosts = format!("{},{}", first.local_addr()?, second.local_addr()?);
         let raw = format!("postgresql://{USER}:{PASSWORD}@{hosts}/{DATABASE}?connect_timeout=2");
         let endpoint = Endpoint::new(&raw, TlsMode::Disable, None)?;
         let server = async {
@@ -123,6 +119,9 @@ async fn connection_failures_have_fixed_text() -> TestResult {
             socket.write_u32(u32::try_from(payload.len())? + 4).await?;
             socket.write_all(payload.as_bytes()).await?;
             socket.shutdown().await?;
+            if expected == "database error" {
+                second.accept().await?;
+            }
             Ok::<_, Box<dyn Error>>(())
         };
         let open = tokio::task::spawn_blocking(move || {
@@ -139,8 +138,8 @@ async fn connection_failures_have_fixed_text() -> TestResult {
             "SQLSTATE {code}"
         );
         assert!(
-            matches!(second.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
-            "SQLSTATE {code}: no connection to the second host"
+            second.into_std()?.accept().is_err(),
+            "SQLSTATE {code}: extra connection to the second host"
         );
     }
     Ok(())

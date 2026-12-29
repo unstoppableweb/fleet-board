@@ -1578,24 +1578,34 @@ async fn connection_failures_have_fixed_text() -> TestResult {
 
     const UNREACHABLE: &str = "boardd: PostgreSQL server is unreachable";
     const AUTHENTICATION: &str = "boardd: PostgreSQL authentication failed";
-    const DATABASE: &str = "boardd: database error";
+    const DATABASE: &str = "boardd: could not open the database: connection, authentication or server error; check the runtime URL, the role and the network";
     const SCHEMA: &str = "sentinel_schema";
     let home = tempfile::Builder::new().prefix("fb-pg-log-").tempdir()?;
     for (response, expected) in [
+        (Some("tls_off"), DATABASE),
+        (Some("password"), DATABASE),
         (None, UNREACHABLE),
         (Some(""), UNREACHABLE),
         (Some("tls"), UNREACHABLE),
         (Some("28P01"), AUTHENTICATION),
+        (Some("migrate:28P01"), "boardd: database error"),
         (Some("28000"), AUTHENTICATION),
         (Some("3D000"), DATABASE),
         (Some("57P03"), DATABASE),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let (url, mode) = if response == Some("tls") {
+        let (url, mode) = if matches!(response, Some("tls" | "tls_off")) {
             (
                 format!("{}&connect_timeout=1", sentinel_url(port)),
                 "verify-full",
+            )
+        } else if response == Some("password") {
+            (
+                format!(
+                    "postgresql://{SENTINEL_USER}@127.0.0.1:{port}/{SENTINEL_DATABASE}?connect_timeout=1"
+                ),
+                "disable",
             )
         } else {
             (
@@ -1625,7 +1635,10 @@ async fn connection_failures_have_fixed_text() -> TestResult {
                     socket.write_all(b"S").await?;
                     socket.read_u8().await?;
                 }
+                "tls_off" => socket.write_all(b"N").await?,
+                "password" => socket.write_all(b"R\0\0\0\x08\0\0\0\x03").await?,
                 code => {
+                    let code = code.strip_prefix("migrate:").unwrap_or(code);
                     let payload = format!("SFATAL\0C{code}\0M{SENTINEL_USER} {SCHEMA}\0\0");
                     socket.write_u8(b'E').await?;
                     socket.write_u32(u32::try_from(payload.len())? + 4).await?;
@@ -1636,11 +1649,17 @@ async fn connection_failures_have_fixed_text() -> TestResult {
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         };
         let mut command = migrate_command(home.path());
+        command.args(["--log", "trace"]);
+        if response == Some("migrate:28P01") {
+            command.arg("migrate").env("BOARD_DATABASE_OWNER_URL", &url);
+        } else {
+            command
+                .args(["--store", "postgres"])
+                .env("BOARD_DATABASE_URL", &url);
+        }
         command
-            .args(["--log", "trace", "--store", "postgres"])
             .args(["--database-schema", SCHEMA, "--database-sslmode", mode])
-            .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
-            .env("BOARD_DATABASE_URL", &url);
+            .env("BOARD_EXIT_WITH_PID", std::process::id().to_string());
         let (reply, result) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(10), server),
             finished(command)

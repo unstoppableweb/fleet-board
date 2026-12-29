@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    error::Error as _,
     future::poll_fn,
     net::{IpAddr, ToSocketAddrs},
     sync::{Condvar, Mutex, mpsc},
@@ -23,6 +24,7 @@ use rand::seq::SliceRandom;
 use tokio::{runtime::Runtime, task::JoinHandle};
 use tokio_postgres::{Client, Error, SimpleQueryMessage, Transaction, error::SqlState};
 
+use crate::connect::is_transport;
 use crate::open::{RuntimeOpenError, SetupError, Sql};
 
 /// The same settings as `tokio-postgres` configurations, one for each host
@@ -304,7 +306,7 @@ impl PgClient {
     /// Each address shares its time between startup and setup. The final
     /// address can use the attempt deadline for setup. A failed primary
     /// probe or setup transport failure advances to the next address.
-    /// Authentication, workspace and policy failures end the attempt.
+    /// Authentication stops host fallback. Workspace and policy failures end the attempt.
     pub(crate) fn connect<T, S>(
         configs: &[tokio_postgres::Config],
         tls: &T,
@@ -342,6 +344,7 @@ impl PgClient {
                 _ => None,
             };
             let count = ips.as_ref().map_or(1, ExactSizeIterator::len);
+            let mut authentication_failed = false;
             for remaining in (1..=count).rev() {
                 let start = Instant::now();
                 if start >= window {
@@ -377,7 +380,8 @@ impl PgClient {
                 let mut client = match opened {
                     Ok(client) => client,
                     Err(ConnectFailure::Authentication) => {
-                        return Err(RuntimeOpenError::AuthenticationFailed);
+                        authentication_failed = true;
+                        continue;
                     }
                     Err(ConnectFailure::Database | ConnectFailure::Limit) => {
                         failure = RuntimeOpenError::Database;
@@ -407,6 +411,9 @@ impl PgClient {
                         return Err(error.into());
                     }
                 }
+            }
+            if authentication_failed {
+                return Err(RuntimeOpenError::AuthenticationFailed);
             }
         }
         Err(failure)
@@ -440,11 +447,14 @@ impl PgClient {
             failed => {
                 runtime.shutdown_background();
                 let error = failed.ok().and_then(Result::err);
+                let transport = error.as_ref().is_none_or(|error| {
+                    error.is_closed() || error.source().is_some_and(is_transport)
+                });
                 return Err(match error.as_ref().and_then(Error::code) {
                     Some(&SqlState::TOO_MANY_CONNECTIONS) => ConnectFailure::Limit,
                     Some(state) if state.code().starts_with("28") => ConnectFailure::Authentication,
-                    Some(_) => ConnectFailure::Database,
-                    None => ConnectFailure::Unavailable,
+                    None if transport => ConnectFailure::Unavailable,
+                    _ => ConnectFailure::Database,
                 });
             }
         };
@@ -712,6 +722,82 @@ impl Drop for Tx<'_> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn connection_failures_try_addresses_of_one_host()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn startup(listener: TcpListener) -> std::io::Result<TcpStream> {
+            let (mut socket, _) = listener.accept().await?;
+            let size = socket.read_u32().await?.saturating_sub(4);
+            tokio::io::copy(&mut (&mut socket).take(size.into()), &mut tokio::io::sink()).await?;
+            Ok(socket)
+        }
+
+        let first = TcpListener::bind("[::1]:0").await?;
+        let port = first.local_addr()?.port();
+        let second = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+        let addresses = [first.local_addr()?.ip(), second.local_addr()?.ip()];
+        let mut open = tokio::task::spawn_blocking(move || {
+            let mut host = tokio_postgres::Config::new();
+            host.host("localhost")
+                .port(port)
+                .user("fixture")
+                .ssl_mode(postgres::config::SslMode::Disable);
+            let budget = Duration::from_secs(5);
+            PgClient::connect(
+                &[host],
+                &postgres::NoTls,
+                budget,
+                Instant::now() + budget,
+                &|_, _, _| addresses.to_vec(),
+                |_| Ok(()),
+            )
+            .map(|(client, ())| client.abort())
+        });
+        let server = async {
+            let mut refused = startup(first).await?;
+            refused
+                .write_all(b"E\0\0\0\x1cSFATAL\0C28000\0Mrefused\0\0")
+                .await?;
+            refused.shutdown().await?;
+
+            let mut accepted = startup(second).await?;
+            accepted
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await?;
+            assert_eq!(accepted.read_u8().await?, b'Q');
+            let size = accepted.read_u32().await?.saturating_sub(4);
+            tokio::io::copy(
+                &mut (&mut accepted).take(size.into()),
+                &mut tokio::io::sink(),
+            )
+            .await?;
+            // One text column, its value, the command tag and the ready state.
+            accepted
+                .write_all(
+                    concat!(
+                        "T\0\0\0\x1a\0\x01v\0\0\0\0\0\0\0\0\0\0\x19\0\x03\0\0\0\0\0\0",
+                        "D\0\0\0\x0d\0\x01\0\0\0\x03offC\0\0\0\x09SHOW\0Z\0\0\0\x05I",
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            tokio::io::copy(&mut accepted, &mut tokio::io::sink()).await?;
+            Ok::<_, std::io::Error>(())
+        };
+        tokio::pin!(server);
+        tokio::select! {
+            result = &mut open => result??,
+            result = &mut server => {
+                result?;
+                open.await??;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn windows_share_time_with_addresses_later_hosts_and_setup() {

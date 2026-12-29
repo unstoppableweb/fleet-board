@@ -627,7 +627,7 @@ A second line can identify a TLS problem. Use the text to select the checks.
 |---|---|
 | `PostgreSQL server is unreachable` | Check that PostgreSQL is running. Check the host and port in the runtime URL. Check network access. If a TLS line appears, check the TLS problem it describes. |
 | `PostgreSQL authentication failed` | Check the runtime role name and password. Check that PostgreSQL permits the role to log in from the daemon's address. |
-| `database error` | Check the database name in the runtime URL. Check the PostgreSQL server log. |
+| `could not open the database: connection, authentication or server error; check the runtime URL, the role and the network` | Check the database name and password in the runtime URL. Check that PostgreSQL accepts writes and supports the selected TLS mode. If a TLS line appears, check the problem it describes. Check the PostgreSQL server log. |
 
 To upgrade: stop boardd, run `boardd migrate` with the owner
 role, start the new boardd. A schema at another version is exit 4: never
