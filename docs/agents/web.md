@@ -195,7 +195,7 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40,960 B** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 401,963 B** (about 392.5 KB) covers all JS and CSS in
+- **Total at most 402,089 B** (about 392.7 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -2580,8 +2580,10 @@ left and one section at a time, each with its own address.
   the daemon announces `board.appearance` and `board.appearance_guard`.
   The board icon in the header opens the picker in place from General, or
   links to General from another view. The picker and its CSS load when it
-  opens. A valid pick updates the General draft and previews the icon in the
-  header. Escape and outside presses close the picker and keep the draft.
+  opens. General shows the board mark beside the picker. A valid pick
+  previews the draft there and in the header. The mark in General has a
+  "Not saved" label during the draft. Cancel restores the saved appearance.
+  Escape and outside presses close the picker and keep the draft.
   General's Save and leave check handle saving and discarding. Save checks
   the daemon's manifest before sending the changed fields with `if_appearance` through
   `update_board`. If an older daemon takes over between the check and write,
