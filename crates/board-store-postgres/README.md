@@ -35,6 +35,7 @@ and existing rows.
 | `0012_items_title_fold.sql` | Adds `title_fold` column (Unicode-lowercase title, written by the Rust runtime; backfilled on upgrade) and moves the GIN trigram index onto it. No new grant is required. |
 | `0013_board_appearance.sql` | Checks existing board JSON for the reserved `icon` and `color` keys. Advances the stored format to 50 without changing board rows. See the [downgrade procedure](../../docs/postgres.md#downgrade-from-version-13-to-version-12). |
 | `0014_project_milestones.sql` | Project milestones catalog (`project_milestones`), nullable `items.milestone_id` (`ON DELETE RESTRICT`), indexes, and integrity triggers, matching SQLite schema 51. |
+| `0015_project_appearance.sql` | Checks item JSON for the reserved `icon` and `color` keys and advances the stored format to 52. See the [downgrade procedure](../../docs/postgres.md#downgrade-from-version-15-to-version-14). |
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
