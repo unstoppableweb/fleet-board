@@ -146,6 +146,32 @@ export const ITEM_ESTIMATE_FEATURE = "item.estimate";
 
 /** Items have an optional `due` date, `YYYY-MM-DD` with no time or zone. */
 export const ITEM_DUE_FEATURE = "item.due";
+export const PROJECT_MILESTONES_FEATURE = "project.milestones";
+
+export type MilestoneId = string;
+
+export interface ProjectMilestone {
+  id: MilestoneId;
+  project_id: ProjectId;
+  name: string;
+  position: number;
+}
+
+export interface MilestoneRef {
+  id: MilestoneId;
+  name: string;
+}
+
+export interface MilestoneCounts {
+  scope: number;
+  started: number;
+  completed: number;
+}
+
+export interface MilestoneRow {
+  milestone: ProjectMilestone;
+  counts: MilestoneCounts;
+}
 
 /**
  * A board's estimate scale: which points an item may be estimated
@@ -262,6 +288,8 @@ export interface ItemCard {
   labels?: LabelId[];
   /** Task only: its project. */
   project_id?: ProjectId;
+  /** Task only: its project milestone (`project.milestones`). */
+  milestone?: MilestoneRef;
   /** Task only: its parent task. */
   parent_id?: TaskId;
   /**
@@ -1365,6 +1393,7 @@ export type ItemChange =
   | { field: "due"; from?: string | null; to?: string | null }
   | { field: "title"; from?: string; to?: string }
   | { field: "project_id"; from?: ItemSnapshot; to?: ItemSnapshot }
+  | { field: "milestone_id"; from?: MilestoneId | null; to?: MilestoneId | null }
   | { field: "parent_id"; from?: ItemSnapshot; to?: ItemSnapshot }
   | { field: "owner"; from?: AgentRef; to?: AgentRef }
   | { field: "description"; revision: number }
@@ -1515,6 +1544,14 @@ export interface Methods {
   create_item: { params: CreateItemParams; result: ItemWritten };
   move_item: { params: MoveItemParams; result: ItemWritten };
   update_item: { params: UpdateItemParams; result: ItemWritten };
+  list_project_milestones: {
+    params: { project: string };
+    result: { milestones: MilestoneRow[]; unassigned: MilestoneCounts; cursor: Cursor };
+  };
+  set_task_milestone: {
+    params: { task: string; project: string; milestone?: MilestoneId | null; if_version?: number };
+    result: ItemWritten;
+  };
   /**
    * Absent `owner` clears it. Another agent's item is refused with
    * `conflict/already_owned` (its `owner` in the details) unless `steal`

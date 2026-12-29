@@ -160,8 +160,8 @@ export function MenuList(props: MenuListProps): JSX.Element {
   const searching = (): boolean => search !== undefined && document.activeElement === search;
   const query = (): string => (mode() === "listbox" ? (props.query?.() ?? "") : typed());
 
-  /** An end asked for before an async source's rows arrived (true: the last row): it takes the current row when they do. */
-  let pendingEnd: boolean | null = null;
+  /** An end asked for before an async source's rows arrived: it takes the current row when they do. */
+  let pendingEnd: "first" | "last" | "checked" | null = null;
   /**
    * Enter or Space pressed on stale rows: the text it was pressed on. The pick waits for the
    * answer to exactly that text, so rows answering other text never take it, whatever order
@@ -279,7 +279,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
     const list = enabled();
     const item = last ? list[list.length - 1] : list[0];
     setPainted(true);
-    pendingEnd = item === undefined ? last : null;
+    pendingEnd = item === undefined ? (last ? "last" : "first") : null;
     if (item !== undefined) setCurrent(item.id, true);
     // No row yet (an async source still loading): the list holds focus, and the asked-for
     // end takes it when the rows arrive (below), so the keys never fall back to a parent menu.
@@ -312,11 +312,18 @@ export function MenuList(props: MenuListProps): JSX.Element {
     const waiting = pendingEnd;
     if (id === null && waiting !== null) {
       const live = enabled();
-      const end = waiting ? live[live.length - 1] : live[0];
+      const end = waiting === "checked"
+        ? (live.find((item) => item.checked === true) ?? live[0])
+        : waiting === "last" ? live[live.length - 1] : live[0];
       if (end !== undefined) {
         pendingEnd = null;
         setActive(end.id);
-        queueMicrotask(() => setCurrent(end.id, true));
+        queueMicrotask(() => {
+          const at = document.activeElement;
+          if (active() === end.id && (at === listEl || at === null || at === document.body)) {
+            setCurrent(end.id, true);
+          }
+        });
         return;
       }
     }
@@ -339,14 +346,26 @@ export function MenuList(props: MenuListProps): JSX.Element {
         if (!kept) setActive(enabled()[0]?.id ?? null);
         return;
       }
+      const next = kept ? id : (enabled()[0]?.id ?? null);
+      if (next !== null) setCurrent(next, true);
+      else listEl?.focus();
       queueMicrotask(() => {
-        const next = kept ? id : (enabled()[0]?.id ?? null);
         if (next !== null) setCurrent(next, true);
         else listEl?.focus();
       });
       return;
     }
-    if (kept) return;
+    const lost = mode() === "menu" && (document.activeElement === null || document.activeElement === document.body);
+    if (kept) {
+      if (lost && !searching() && listEl?.isConnected === true) {
+        const restore = (): void => {
+          if (active() === id && (document.activeElement === null || document.activeElement === document.body)) setCurrent(id, true);
+        };
+        restore();
+        queueMicrotask(restore);
+      }
+      return;
+    }
     // The list itself holds focus, waiting for rows (opened from the keyboard on an async
     // source): the first row takes it now.
     if (mode() === "menu" && id === null && painted() && listEl !== undefined && document.activeElement === listEl) {
@@ -354,12 +373,11 @@ export function MenuList(props: MenuListProps): JSX.Element {
       if (first !== undefined) queueMicrotask(() => setCurrent(first.id, true));
       return;
     }
-    const hadFocus = mode() === "menu" && (document.activeElement === null || document.activeElement === document.body);
     const before = id === null ? -1 : prev.indexOf(id);
     const live = enabled();
     // The first enabled row at or after the gone row's place, else the last one.
     const heir = before < 0 ? live[0] : (live.find((item) => list.indexOf(item) >= before) ?? live[live.length - 1]);
-    if (!hadFocus || id === null) {
+    if (!lost || id === null) {
       setActive(heir?.id ?? null);
       return;
     }
@@ -367,6 +385,11 @@ export function MenuList(props: MenuListProps): JSX.Element {
       setActive(heir?.id ?? null);
       props.returnFocus?.()?.focus();
       return;
+    }
+    if (heir !== undefined) setCurrent(heir.id, true);
+    else {
+      setActive(null);
+      listEl?.focus();
     }
     queueMicrotask(() => {
       if (heir !== undefined) setCurrent(heir.id, true);
@@ -494,7 +517,11 @@ export function MenuList(props: MenuListProps): JSX.Element {
     else if (props.autoFocus === "checked") {
       const chosen = enabled().find((item) => item.checked === true);
       if (chosen !== undefined) setCurrent(chosen.id, true);
-      else toEnd(false);
+      else if (enabled().length === 0) {
+        setPainted(true);
+        pendingEnd = "checked";
+        listEl?.focus();
+      } else toEnd(false);
     }
     else if (props.autoFocus !== "none") listEl?.focus();
   };

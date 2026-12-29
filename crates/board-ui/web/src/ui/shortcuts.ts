@@ -97,7 +97,8 @@ const onKeyDown = (event: KeyboardEvent): void => {
   const typing = isTypingTarget(event.target);
   // A dialog, or an open menu or list (its keys are its own: a menu without type-to-filter
   // leaves printable keys alone, and `c` must not open "New task" behind it).
-  const inDialog = event.target instanceof Element && event.target.closest("[role=dialog], [role=alertdialog], [role=menu], [role=listbox]") !== null;
+  const inDialog = (event.target instanceof Element && event.target.closest("[role=dialog], [role=alertdialog], [role=menu], [role=listbox]") !== null)
+    || document.querySelector("[data-ui-layer] [role=menu], [data-ui-layer] [role=listbox]") !== null;
   for (const spec of registry.values()) {
     const chord = parseChord(spec.key);
     if (!matches(event, chord)) continue;

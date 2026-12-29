@@ -238,6 +238,16 @@
   white-space: nowrap;
 }
 
+.milestone-badge {
+  flex: 0 1 auto;
+}
+
+.milestone-badge > svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
 .card-meta .label:not(.more) {
   flex: 0 1 auto;
   max-width: 96px;

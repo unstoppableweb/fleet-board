@@ -255,6 +255,8 @@ export function readChange(value: unknown): ItemChange | undefined {
     case "project_id":
     case "parent_id":
       return { field: v.field, ...scalar(readItem) };
+    case "milestone_id":
+      return { field: "milestone_id", ...scalar((x) => (str(x) ? x : undefined)) };
     case "owner":
       return { field: "owner", ...scalar(readAgent) };
     case "description":
@@ -364,6 +366,8 @@ export function changeRow(change: ItemChange, viewKind: ItemKind = "task"): Part
       if (change.from) return [text(change.field === "project_id" ? "removed from project" : "removed parent"), item(change.from)];
       return null;
     }
+    case "milestone_id":
+      return change.from && change.to ? [text("changed milestone")] : change.to ? [text("set milestone")] : change.from ? [text("cleared milestone")] : null;
     case "owner":
       return [text("owner"), agentPart(change.from), text("→"), agentPart(change.to)];
     case "description":

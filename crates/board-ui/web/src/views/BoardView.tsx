@@ -1200,6 +1200,7 @@ export function BoardView(props: {
             rpc={props.client.rpc}
             self={props.client.agent?.id ?? null}
             member={member}
+            membershipConfirmed={(view.board(), store.membershipConfirmed)}
             membershipMark={() => store.membershipMark}
             refusedNotMember={(mark) => controller.refusedNotMember(mark)}
             admin={admin}
