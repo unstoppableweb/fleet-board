@@ -118,3 +118,45 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
     await expect(panel).toHaveAttribute("data-layout", "page");
   });
 });
+
+test("a project page shows milestones with server counts and updates live", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const state = readState();
+  const board = await createBoard(state, "proj-ms");
+  const project = await rpc(state, "create_item", { board, kind: "project", title: "Release 2.0", status: "Active" });
+  const m1 = await rpc(state, "create_project_milestone", { project: project.item.id, name: "Beta launch" });
+  const m2 = await rpc(state, "create_project_milestone", { project: project.item.id, name: "GA" });
+  const t1 = await rpc(state, "create_item", { board, kind: "task", title: "Cut beta", status: "Done", project: project.item.id });
+  const t2 = await rpc(state, "create_item", { board, kind: "task", title: "Verify beta", status: "Queued", project: project.item.id });
+  await rpc(state, "create_item", { board, kind: "task", title: "Unassigned cleanup", status: "Backlog", project: project.item.id });
+  await rpc(state, "set_task_milestone", { task: t1.item.id, project: project.item.id, milestone: m1.milestone.id });
+  await rpc(state, "set_task_milestone", { task: t2.item.id, project: project.item.id, milestone: m1.milestone.id });
+
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board, "project")}/i/${project.item.number}`);
+  const section = page.getByTestId("project-milestones");
+  await expect(section).toBeVisible({ timeout: 15_000 });
+  await expect(section).toHaveAttribute("data-loaded", "true");
+
+  const rows = section.getByTestId("project-milestone-row");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText("Beta launch");
+  await expect(rows.nth(0).getByTestId("project-milestone-count")).toHaveText("1/2");
+  await expect(rows.nth(0).getByTestId("project-milestone-percent")).toHaveText("50%");
+  await expect(rows.nth(1)).toContainText("GA");
+  await expect(rows.nth(1).getByTestId("project-milestone-count")).toHaveText("0/0");
+  await expect(rows.nth(1).getByTestId("project-milestone-percent")).toHaveText("0%");
+
+  const unassigned = section.getByTestId("project-milestone-unassigned");
+  await expect(unassigned).toContainText("No milestone");
+  await expect(unassigned.getByTestId("project-milestone-count")).toHaveText("0/1");
+  await expect(unassigned.getByTestId("project-milestone-percent")).toHaveText("0%");
+  await expect(section.locator("button, a")).toHaveCount(0);
+
+  await rpc(state, "move_item", { item: t2.item.id, to: { status: "Done" } });
+  await rpc(state, "rename_project_milestone", { project: project.item.id, milestone: m2.milestone.id, name: "General availability" });
+  await expect(rows.nth(0).getByTestId("project-milestone-count")).toHaveText("2/2");
+  await expect(rows.nth(0).getByTestId("project-milestone-percent")).toHaveText("100%");
+  await expect(rows.nth(0)).toHaveAttribute("data-done", "true");
+  await expect(rows.nth(1)).toContainText("General availability");
+});
