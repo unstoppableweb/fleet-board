@@ -3,7 +3,7 @@
 //!
 //! A tool's arguments are exactly its RPC method's params, plus
 //! `idempotency_key` on a mutating tool. Schemas are derived from the
-//! `board-protocol` types, so they cannot drift from what the daemon accepts.
+//! `board-protocol` types where available.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -93,6 +93,14 @@ impl ToolSpec {
     where
         M::Params: JsonSchema,
     {
+        Self::rpc_with_schema::<M, M::Params>(toolset, name, description)
+    }
+
+    const fn rpc_with_schema<M: Method, S: JsonSchema>(
+        toolset: Toolset,
+        name: &'static str,
+        description: &'static str,
+    ) -> Self {
         Self {
             name,
             toolset,
@@ -105,8 +113,8 @@ impl ToolSpec {
             required: &[],
             gated: &[],
             gated_any: &[],
-            schema: schema_for::<M::Params>,
-            validate: validate_as::<M::Params>,
+            schema: schema_for::<S>,
+            validate: validate_as::<M::Params, S>,
         }
     }
 
@@ -153,6 +161,8 @@ impl ToolSpec {
                         .has_feature(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT))
                     && (!matches!(method, "list_thread" | "resolve_thread" | "reopen_thread")
                         || manifest.has_feature(board_protocol::feature::COMMENT_THREADS))
+                    && (!matches!(method, "favorite" | "unfavorite" | "list_favorites")
+                        || manifest.has_feature(board_protocol::feature::FAVORITES))
             }
             Kind::AgentUpdate => manifest.has_method(UpdateAgentMethod::NAME),
             Kind::InboxWait => {
@@ -218,6 +228,31 @@ impl ToolSpec {
         }
         tool
     }
+}
+
+#[derive(JsonSchema)]
+#[expect(
+    dead_code,
+    reason = "fields define the tool schema; the RPC type decodes them"
+)]
+struct FavoriteSchema {
+    /// A readable task or project.
+    item: ItemRef,
+}
+
+#[derive(JsonSchema)]
+#[expect(
+    dead_code,
+    reason = "fields define the tool schema; the RPC type decodes them"
+)]
+struct ListFavoritesSchema {
+    /// Exact task or project ID. Omit limit and after for this lookup.
+    item: Option<board_core::ItemId>,
+    /// Page size, 1 to 200, default 50.
+    #[schemars(range(min = 1, max = 200))]
+    limit: Option<u32>,
+    /// Opaque continuation token from the previous page.
+    after: Option<board_core::PageToken>,
 }
 
 /// Arguments of `board_agent_update`: the caller's own display name and
@@ -289,8 +324,14 @@ pub(crate) struct TaskWaitArgs {
 pub(crate) fn decode<T: DeserializeOwned + JsonSchema>(
     arguments: JsonObject,
 ) -> Result<T, ApiError> {
+    decode_with_schema::<T, T>(arguments)
+}
+
+fn decode_with_schema<T: DeserializeOwned, S: JsonSchema>(
+    arguments: JsonObject,
+) -> Result<T, ApiError> {
     serde_path_to_error::deserialize(Value::Object(arguments)).map_err(|error| {
-        let field = schema_path(error.path(), schema_for::<T>().as_value());
+        let field = schema_path(error.path(), schema_for::<S>().as_value());
         ApiError::malformed_request(field.as_deref())
     })
 }
@@ -355,8 +396,8 @@ fn declared<'a>(
     })
 }
 
-fn validate_as<T: DeserializeOwned + JsonSchema>(arguments: &JsonObject) -> Result<(), ApiError> {
-    decode::<T>(arguments.clone()).map(drop)
+fn validate_as<T: DeserializeOwned, S: JsonSchema>(arguments: &JsonObject) -> Result<(), ApiError> {
+    decode_with_schema::<T, S>(arguments.clone()).map(drop)
 }
 
 /// Each tool's input schema, as `tools/list` serves it.
@@ -704,7 +745,7 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             gated: &[],
             gated_any: &[],
             schema: schema_for::<InboxWaitArgs>,
-            validate: validate_as::<InboxWaitArgs>,
+            validate: validate_as::<InboxWaitArgs, InboxWaitArgs>,
         },
         ToolSpec {
             name: "board_task_wait",
@@ -716,7 +757,7 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             gated: &[],
             gated_any: &[],
             schema: schema_for::<TaskWaitArgs>,
-            validate: validate_as::<TaskWaitArgs>,
+            validate: validate_as::<TaskWaitArgs, TaskWaitArgs>,
         },
         // items
         ToolSpec::rpc::<MoveItemBoardMethod>(Items, "board_item_move_board", "Move an item to another board, mapping its status and labels."),
@@ -736,6 +777,9 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         ToolSpec::rpc::<WatchBoardMethod>(Items, "board_watch_add", "Watch a board you are not a member of, to be notified of new items."),
         ToolSpec::rpc::<UnwatchBoardMethod>(Items, "board_watch_remove", "Stop watching a board."),
         ToolSpec::rpc::<ListBoardWatchesMethod>(Items, "board_watch_list", "List the boards you watch."),
+        ToolSpec::rpc_with_schema::<rpc::FavoriteMethod, FavoriteSchema>(Items, "board_item_favorite", "Add a readable task or project to your private favorites."),
+        ToolSpec::rpc_with_schema::<rpc::UnfavoriteMethod, FavoriteSchema>(Items, "board_item_unfavorite", "Remove a task or project from your private favorites."),
+        ToolSpec::rpc_with_schema::<rpc::ListFavoritesMethod, ListFavoritesSchema>(Items, "board_favorites_list", "List your readable favorite task and project IDs in ID order."),
         // board_admin
         ToolSpec::rpc::<CreateBoardMethod>(BoardAdmin, "board_create", "Create a board, optionally with its statuses, instructions, icon and color.").gate_any(BOARD_APPEARANCE_ARGS),
         ToolSpec::rpc::<UpdateBoardMethod>(BoardAdmin, "board_update", "Change a board's name, slug, description, instructions, move policy, estimate scale, icon or color (board admins). Null clears the icon or color. A scale change keeps stored estimates.").gate(&[("estimate_scale", board_protocol::feature::ITEM_ESTIMATE)]).gate_any(BOARD_APPEARANCE_ARGS),
@@ -764,7 +808,7 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             gated: &[("delivery_prefs", board_protocol::feature::DELIVERY_LANES)],
             gated_any: &[],
             schema: schema_for::<AgentUpdateArgs>,
-            validate: validate_as::<AgentUpdateArgs>,
+            validate: validate_as::<AgentUpdateArgs, AgentUpdateArgs>,
         },
         ToolSpec::rpc::<GetSettingsMethod>(Agents, "board_settings_get", "Show the daemon-wide settings."),
         ToolSpec::rpc::<DaemonStatusMethod>(Agents, "board_daemon_status", "Show the daemon's version, store and current event cursor."),
@@ -827,16 +871,13 @@ pub const NEVER_EXPOSED: [&str; 11] = [
 /// change that names their toolset; `query_items` and `parse_filter` are the
 /// tools `board_item_query` and `board_filter_parse`. `resolve_items` serves
 /// the web UI's task-reference chips; a later change can expose it as a read
-/// tool. Favorites use the query filter, not dedicated tools.
-pub const NOT_YET_EXPOSED: [&str; 14] = [
+/// tool.
+pub const NOT_YET_EXPOSED: [&str; 11] = [
     "release_board_alias",
     "facet_counts",
     "stats",
     "get_comment",
     "resolve_items",
-    "favorite",
-    "unfavorite",
-    "list_favorites",
     "list_project_milestones",
     "create_project_milestone",
     "rename_project_milestone",

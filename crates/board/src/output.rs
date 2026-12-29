@@ -821,6 +821,18 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
             "description:\n{}",
             safe_text(value["text"].as_str().unwrap_or(""))
         );
+    } else if verb == "favorites" {
+        if let Some(items) = value["items"].as_array() {
+            if items.is_empty() {
+                println!("no favorites");
+            }
+            for id in items.iter().filter_map(Value::as_str) {
+                println!("{}", safe_text(id));
+            }
+        }
+        if let Some(next) = value["next"].as_str() {
+            println!("next: --after {}", shell_quote(next));
+        }
     } else if verb == "watches" {
         if let Some(items) = value["items"].as_array() {
             if items.is_empty() {

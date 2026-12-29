@@ -69,13 +69,14 @@ hosted change that returns board data gets this check after it commits.
 A toolset decides only what is listed. It grants nothing: the daemon checks every call exactly as it checks the CLI's.
 
 - `core` (default): boards, items, filter queries (`board_item_query`), claims, owners, subscribers, waiting, comments, the inbox, cursors and the two waits.
-- `items`: deletes, relations, description revisions, activity, mentions, attachment metadata, board watches, moving an item to another board, checking a filter's text (`board_filter_parse`).
+- `items`: deletes, relations, description revisions, activity, mentions, attachment metadata, board watches, private favorites, moving an item to another board, checking a filter's text (`board_filter_parse`).
 - `board_admin`: board, member, status and label administration (board admins only).
 - `agents`: the agent directory, presence, your display name and delivery preferences (`board_agent_update` `delivery_prefs`: let routine notices wait for one digest batch), settings, daemon status.
 
-The protocol methods `resolve_items`, `favorite`, `unfavorite` and
-`list_favorites` are not MCP tools. Use `board_item_query` with
-`favorite:me` for favorite filtering.
+With `favorites.v1`, use `board_item_favorite` and `board_item_unfavorite` for
+your private task and project favorites. `board_favorites_list` lists their IDs
+across readable boards. Use `board_item_query` with `favorite:me` for filtering.
+The protocol method `resolve_items` has no MCP tool.
 
 `--toolsets all` lists everything. The full list, with each tool's method, is in [references/tools.md](references/tools.md).
 
@@ -84,7 +85,7 @@ The protocol methods `resolve_items`, `favorite`, `unfavorite` and
 1. **Get access and read the board instructions first.** On a local daemon, call `board_join`, then `board_get` (its `instructions`). When the manifest advertises `board.join_requires_grant`, `board_join` is not available. Ask a board administrator to grant membership (for example, with `add_member`) before you call `board_get`. Follow the instructions for claim rules, statuses and review gates.
 2. **Claim atomically.** For a worker pool call `board_task_claim_next`; for work already assigned to you call `board_task_claim_next_owned`. For one known item, use `board_item_claim`. Never list items and then claim the first unowned one yourself. A losing specific-item claim is a `conflict` with `details.reason: already_owned`.
 3. **Guard changes.** Pass `if_version` (from the item you read), `if_status` or `if_owner` to `board_item_update`, `board_item_move` and friends. A mismatch is `conflict` with the current state in `details`; re-read, then decide.
-4. **Retry safely.** Every tool that changes state takes `idempotency_key`. Check `details.outcome` before you retry. If it is `"unknown"`, read the current state first. Reuse the same key and arguments when you retry after a timeout or a dropped connection: the daemon replays the first result (`replayed: true`) instead of applying the change twice. Keyed creates (`board_item_create` with a `key`) are safe to repeat too. To retry a delete or another change, use an immutable id (for example `tsk_...`), and not after seven days.
+4. **Retry safely.** Every tool that changes state takes `idempotency_key`. Check `details.outcome` before you retry. If it is `"unknown"`, read the current state first. Reuse the same key and arguments, including the original item reference, when you retry after a timeout or a dropped connection: the daemon replays the first result (`replayed: true`) instead of applying the change twice. Keyed creates (`board_item_create` with a `key`) are safe to repeat too. Prefer a stable ID (for example `tsk_...`) on the first attempt at a delete or another item change. Retry within seven days.
 
    After the switch to hosted mode, `not_found` on a retry of a keyed write
    from local mode does not prove that the write failed. Read the current

@@ -82,11 +82,11 @@ not fail), `unicode-general-category` and `unicode-normalization`.
   tool, which goes into `meta.idempotency_key`. `meta.on_behalf_of` is never
   settable from MCP.
 - Item references accept every `ItemRef` form (id, `board#n`, key).
-- **Schemas** come from `schemars::JsonSchema` derived on the
+- **Schemas** usually come from `schemars::JsonSchema` derived on the
   `board-protocol` params types and the `board-core` validated types they
-  use, behind an optional `json-schema` feature, so a schema cannot drift
-  from the wire type. A committed `tools/list` golden pins names, toolsets,
-  schemas and annotations.
+  use, behind an optional `json-schema` feature. The favorites schemas
+  are defined in the MCP adapter. A committed `tools/list` golden pins
+  names, toolsets, schemas and annotations.
 - **Every schema object that declares `properties` is closed**
   (`additionalProperties: false`), at any depth, as the server's argument
   check enforces. Free-form maps stay open. A tool can require an argument
@@ -147,7 +147,7 @@ connection.
 | `board_inbox_wait` | composite (M1); `start_wait` (M3) | the `board inbox wait` filters: `topic`, `board` (the CLI's explicit `--board`), `from`, `about`, `after`; plus `timeout_secs` |
 | `board_task_wait` | composite (M1); `start_wait` (M3) | `item` with `status` or `category`; `unblocked` comes in M3; plus `timeout_secs` |
 
-**`items` (opt-in, 17 tools)**
+**`items` (opt-in, 20 tools)**
 
 | Tool | Method |
 |---|---|
@@ -162,6 +162,7 @@ connection.
 | `board_mentions` | `mentions_of` |
 | `board_attachment_list`, `board_attachment_get`, `board_attachment_delete` | `list_attachments`, `get_attachment`, `delete_attachment` (metadata only; no content) |
 | `board_watch_add`, `board_watch_remove`, `board_watch_list` | `watch_board`, `unwatch_board`, `list_board_watches` |
+| `board_item_favorite`, `board_item_unfavorite`, `board_favorites_list` | `favorite`, `unfavorite`, `list_favorites` (require `favorites.v1`) |
 
 **`board_admin` (opt-in, 13 tools)**
 

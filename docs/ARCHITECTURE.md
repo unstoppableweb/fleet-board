@@ -7170,10 +7170,13 @@ its 250 ms budget is left out of that reply).
   `board-mcp`.
 - **Tools.** Named `board_<area>_<verb>`; each tool's arguments are the RPC
   method's params, plus `idempotency_key` on mutating tools
-  (`meta.on_behalf_of` is never settable). Schemas are derived from the
-  `board-protocol` types (`schemars`, feature `json-schema`) and pinned by a
-  `tools/list` golden. A tool is listed only when the manifest lists its
-  method; `tools/list` is deterministic for a connection. The stdio server
+  (`meta.on_behalf_of` is never settable). Schemas usually derive from the
+  `board-protocol` types (`schemars`, feature `json-schema`). Favorites use
+  local `JsonSchema` types (`FavoriteSchema` and `ListFavoritesSchema` in
+  `board-mcp/src/tools.rs`) with core reference, ID and page token types.
+  The adapter still decodes the RPC params for validation. All schemas are
+  pinned by a `tools/list` golden. A tool requires its method and features in
+  the manifest. `tools/list` is deterministic for a connection. The stdio server
   lists a method or an argument only when both its startup manifest and the
   manifest of its current connection announce it. So the list cannot exceed
   the startup manifest. A reconnect to an older daemon narrows the list, and

@@ -1141,6 +1141,9 @@ async fn call_body(
 /// argument that needs it.
 fn needed_feature(body: &RequestBody) -> Option<(&'static str, &'static str)> {
     match body {
+        RequestBody::Favorite(_) | RequestBody::Unfavorite(_) | RequestBody::ListFavorites(_) => {
+            Some((board_protocol::feature::FAVORITES, body.name()))
+        }
         RequestBody::SendMessage(params) if params.urgent => Some((
             board_protocol::feature::DELIVERY_URGENCY,
             "argument `urgent` for board_inbox_send",

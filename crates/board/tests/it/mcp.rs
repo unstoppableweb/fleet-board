@@ -2,6 +2,7 @@
 //! claim race guard). A real daemon in a temporary `$BOARD_HOME`; the MCP
 //! client is plain JSON-RPC lines over the server's stdin and stdout.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -266,6 +267,108 @@ fn mcp_refuses_to_start_without_an_identity() -> Result<()> {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.stdout.is_empty(), "stdout must carry MCP frames only");
+    Ok(())
+}
+
+#[test]
+fn favorites_mcp_round_trip() -> Result<()> {
+    let home = setup()?;
+    let created = home.ok(Some("alice"), &["-b", "web", "task", "create", "Pinned"])?;
+    let item = &created["item"]["id"];
+    let mut mcp = home.mcp_env(Some("alice"), &[], &["--toolsets", "items"])?;
+    let args = json!({ "item": item, "idempotency_key": "pin" });
+    let added = mcp.ok("board_item_favorite", args.clone())?;
+    assert_eq!(added["replayed"], false);
+    assert_eq!(mcp.ok("board_item_favorite", args)?["replayed"], true);
+    let page = mcp.ok("board_favorites_list", json!({ "item": item }))?;
+    assert_eq!(page["items"], json!([item]));
+    assert_eq!(page["inbox_cursor"], added["inbox_cursor"]);
+    mcp.ok("board_item_unfavorite", json!({ "item": item }))?;
+    assert_eq!(
+        mcp.ok("board_favorites_list", json!({}))?["items"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn favorites_writes_check_the_connection_that_sends_them() -> Result<()> {
+    let home = setup()?;
+    home.ok(Some("alice"), &["-b", "web", "task", "create", "Pinned"])?;
+    let older = OlderDaemon::replace(home.path())?;
+    older.pass_next(1);
+    let mut mcp = home.mcp_env(Some("alice"), &[], &["--toolsets", "items"])?;
+    for (verb, method) in [("add", "favorite"), ("remove", "unfavorite")] {
+        older.pass_next(1);
+        let out = home.run(Some("alice"), &["--json", "favorite", verb, "web#1"])?;
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported");
+        let reply = mcp.request(
+            "tools/call",
+            json!({ "name": format!("board_item_{method}"), "arguments": { "item": "web#1" } }),
+        )?;
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("favorites.v1")),
+            "{reply}"
+        );
+        assert!(
+            !older
+                .requests()
+                .iter()
+                .any(|request| request.contains(&format!("\"method\":\"{method}\"")))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn favorites_writes_follow_a_supported_hello_on_the_same_connection() -> Result<()> {
+    let home = setup()?;
+    home.ok(Some("alice"), &["-b", "web", "task", "create", "Pinned"])?;
+    let relay = OlderDaemon::replace(home.path())?;
+    relay.pass_next(usize::MAX);
+    let mut mcp = home.mcp_env(Some("alice"), &[], &["--toolsets", "items"])?;
+    for (verb, method) in [("add", "favorite"), ("remove", "unfavorite")] {
+        home.ok(Some("alice"), &["favorite", verb, "web#1"])?;
+        mcp.ok(&format!("board_item_{method}"), json!({ "item": "web#1" }))?;
+    }
+
+    let frames = relay
+        .shared
+        .favorite_frames
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut welcomes = HashMap::new();
+    let mut writes = Vec::new();
+    for &(connection, frame) in frames.iter() {
+        match frame {
+            FavoriteFrame::Hello(supported) => {
+                welcomes.insert(connection, supported);
+            }
+            FavoriteFrame::Write(method) => {
+                writes.push((method, welcomes.get(&connection) == Some(&true)));
+            }
+        }
+    }
+    assert_eq!(
+        writes,
+        [
+            ("favorite", true),
+            ("favorite", true),
+            ("unfavorite", true),
+            ("unfavorite", true)
+        ],
+        "{frames:?}"
+    );
     Ok(())
 }
 
@@ -2464,6 +2567,8 @@ struct OlderDaemon {
 
 struct Relayed {
     log: Mutex<Vec<String>>,
+    favorite_frames: Mutex<Vec<(usize, FavoriteFrame)>>,
+    next_connection: AtomicUsize,
     /// Hellos still to relay unchanged.
     pass: AtomicUsize,
     /// The hello to cut: how many hellos to let through first, and how.
@@ -2476,6 +2581,12 @@ struct Relayed {
     /// The proxy's socket, and its mode to restore after a deny.
     socket: PathBuf,
     mode: std::fs::Permissions,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FavoriteFrame {
+    Hello(bool),
+    Write(&'static str),
 }
 
 /// How [`OlderDaemon::cut_hello`] fails a hello (the daemon gets nothing),
@@ -2516,6 +2627,8 @@ impl OlderDaemon {
         let listener = UnixListener::bind(&socket)?;
         let shared = Arc::new(Relayed {
             log: Mutex::default(),
+            favorite_frames: Mutex::default(),
+            next_connection: AtomicUsize::default(),
             pass: AtomicUsize::default(),
             cut: Mutex::default(),
             reply_cuts: Mutex::default(),
@@ -2595,17 +2708,25 @@ impl OlderDaemon {
 
 /// Relays the requests of one client connection on one daemon connection.
 fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
+    let connection = relayed.next_connection.fetch_add(1, Ordering::Relaxed);
     let mut from_client = BufReader::new(client.try_clone()?);
     let mut to_client = client;
     let mut to_daemon = UnixStream::connect(upstream)?;
     let mut from_daemon = BufReader::new(to_daemon.try_clone()?);
     while let Some((head, body)) = read_http(&mut from_client)? {
         let line = head.lines().next().unwrap_or_default().to_owned();
+        let request = format!("{line} {}", String::from_utf8_lossy(&body));
+        if let Some(method) = ["favorite", "unfavorite"]
+            .into_iter()
+            .find(|method| request.contains(&format!("\"method\":\"{method}\"")))
+        {
+            relayed.record_favorite(connection, FavoriteFrame::Write(method));
+        }
         relayed
             .log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(format!("{line} {}", String::from_utf8_lossy(&body)));
+            .push(request);
         if is_hello(&line)
             && let Some(cut) = relayed.next_cut()
         {
@@ -2658,6 +2779,7 @@ fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
                         "delivery.lanes",
                         "board.appearance",
                         "project.appearance",
+                        "favorites.v1",
                     ]
                     .contains(&feature.as_str().unwrap_or_default())
                 });
@@ -2674,6 +2796,17 @@ fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
         }
         if is_hello(&line) && relayed.deny_after_hello.swap(false, Ordering::SeqCst) {
             relayed.deny_now()?;
+        }
+        if is_hello(&line) {
+            let supported =
+                serde_json::from_slice::<board_protocol::Welcome>(&reply).is_ok_and(|welcome| {
+                    welcome
+                        .manifest
+                        .has_feature(board_protocol::feature::FAVORITES)
+                        && welcome.manifest.has_method("favorite")
+                        && welcome.manifest.has_method("unfavorite")
+                });
+            relayed.record_favorite(connection, FavoriteFrame::Hello(supported));
         }
         to_client.write_all(reply_head.as_bytes())?;
         to_client.write_all(&reply)?;
@@ -2697,6 +2830,13 @@ fn refuse(to: &mut UnixStream, status: u16, code: &str, retryable: bool) -> Resu
 }
 
 impl Relayed {
+    fn record_favorite(&self, connection: usize, frame: FavoriteFrame) {
+        self.favorite_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((connection, frame));
+    }
+
     /// The cut for the reply to `body`, if one names its method.
     fn reply_cut(&self, body: &[u8]) -> Option<Cut> {
         let body = String::from_utf8_lossy(body);

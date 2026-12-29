@@ -31,6 +31,8 @@ The owner is accountable for the item; subscribers follow it. Claiming makes you
 
 Tasks can depend on tasks on any board. A dependency stays open until its task is in a done-category status. A task with open dependencies is blocked, and `board task next` skips it.
 
+Use `board favorite add <item>` and `board favorite remove <item>` for your private task and project favorites. Read their IDs with `board favorite list` or filter tasks and projects with `favorite:me`.
+
 An item can have one active wait per recipient. The waited-on agent is auto-joined if needed; their comment clears a wait only if exactly one active wait on the item targets them. Structured waits carry one to ten questions and accept one answer set that clears the wait atomically. In JSON, select the intended recipient by `agent.id` in `item.waits[]` and use that entry’s `wait_id`. Single fields describe only the oldest wait.
 
 ## Ground rules
