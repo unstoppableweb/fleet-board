@@ -107,7 +107,7 @@ impl Drop for TemporaryDatabase {
 fn migrated() -> Result<Workspace, Box<dyn Error>> {
     let workspace = Workspace::new()?;
     migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
-    workspace.grant_runtime_access()?;
+    workspace.grant_store_access()?;
     Ok(workspace)
 }
 
@@ -190,6 +190,7 @@ fn insert_agent(schema: &str, id: &str, name: &str, token: u8) -> String {
 #[test]
 fn board_slug_triggers_reject_cross_board_conflicts_as_runtime() -> TestResult {
     let workspace = migrated()?;
+    allow_alias_update(&workspace)?;
     let schema = &workspace.schema;
     let mut runtime = workspace.runtime()?;
     seed_slug_owner(&mut runtime, schema)?;
@@ -238,6 +239,7 @@ fn board_slug_triggers_reject_cross_board_conflicts_as_runtime() -> TestResult {
 #[test]
 fn board_slug_triggers_reject_alias_owner_changes_as_runtime() -> TestResult {
     let workspace = migrated()?;
+    allow_alias_update(&workspace)?;
     let schema = &workspace.schema;
     let mut runtime = workspace.runtime()?;
     seed_slug_owner(&mut runtime, schema)?;
@@ -267,6 +269,16 @@ fn board_slug_triggers_reject_alias_owner_changes_as_runtime() -> TestResult {
         "the rejected update changed the alias owner"
     );
     Ok(())
+}
+
+fn allow_alias_update(workspace: &Workspace) -> Result<(), String> {
+    let schema = &workspace.schema;
+    workspace
+        .migrator()?
+        .batch_execute(&format!(
+            "GRANT UPDATE ON {schema}.board_aliases TO {schema}_rt"
+        ))
+        .map_err(safe("grant alias updates for the trigger test"))
 }
 
 #[test]
@@ -460,9 +472,6 @@ fn metadata_changes_and_runtime_writes_share_the_settings_lock() -> TestResult {
     let mut migrator = workspace.migrator()?;
     let mut runtime = workspace.runtime()?;
     let mut observer = workspace.admin()?;
-    migrator
-        .batch_execute(&format!("GRANT UPDATE ON {schema}.settings TO {schema}_rt"))
-        .map_err(safe("prepare the runtime write lock"))?;
     // Confirm the seeded row exists and a metadata edit restores it if removed.
     let has_lock = |client: &mut Client| -> Result<bool, String> {
         client
@@ -6142,7 +6151,7 @@ fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
     let outcome = migrate(&workspace.migrator_config(), NoTls, schema)?;
     assert_eq!(outcome.from_version, 13);
     assert_eq!(outcome.store_id.to_string(), store_id_before);
-    workspace.grant_runtime_access()?;
+    workspace.grant_store_access()?;
     let runtime_store_id = open_runtime(&mut workspace.runtime()?, schema, None)?;
     assert_eq!(runtime_store_id.to_string(), store_id_before);
     let meta_rows = meta(&mut migrator, schema)?;
@@ -6425,7 +6434,7 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
     let outcome = migrate(&workspace.migrator_config(), NoTls, schema)?;
     assert_eq!(outcome.from_version, 13);
     assert_eq!(outcome.store_id.to_string(), before["store_id"]);
-    workspace.grant_runtime_access()?;
+    workspace.grant_store_access()?;
     assert_eq!(
         open_runtime(&mut workspace.runtime()?, schema, None)?.to_string(),
         before["store_id"]

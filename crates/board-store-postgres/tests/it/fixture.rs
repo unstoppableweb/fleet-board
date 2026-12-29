@@ -9,6 +9,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use board_store_postgres::runtime_grants_sql;
 use postgres::{Client, Config};
 
 use crate::harness::{connect, safe, server_config, sqlstate_text};
@@ -122,35 +123,6 @@ impl Workspace {
         Ok(workspace)
     }
 
-    /// Grants runtime access to the ported tables after migration. The
-    /// runtime role can read `meta` but cannot change it.
-    pub(crate) fn grant_runtime_access(&self) -> Result<(), String> {
-        self.grant_v3_runtime_access()?;
-        self.migrator()?
-            .batch_execute(&format!(
-                "GRANT SELECT, INSERT, UPDATE, DELETE ON
-                     {schema}.attachments, {schema}.blob_erasures, {schema}.comments,
-                     {schema}.item_relations, {schema}.item_subscribers, {schema}.items,
-                     {schema}.project_milestones TO {runtime};
-                 GRANT SELECT, INSERT, UPDATE ON
-                     {schema}.blob_states, {schema}.item_waits, {schema}.mention_events, {schema}.mention_sources,
-                     {schema}.wiki_pages, {schema}.wiki_vault_usage TO {runtime};
-                 GRANT SELECT, INSERT, DELETE ON
-                     {schema}.favorites,
-                     {schema}.comment_reaction_notices, {schema}.comment_reactions,
-                     {schema}.comment_revisions, {schema}.comment_thread_participants,
-                     {schema}.item_description_revisions, {schema}.item_fields, {schema}.item_labels,
-                     {schema}.item_links, {schema}.item_pull_requests, {schema}.mentions,
-                     {schema}.task_deps, {schema}.wiki_revisions TO {runtime};
-                 GRANT SELECT, INSERT ON
-                     {schema}.blob_erasure_sources, {schema}.event_scope_boards,
-                     {schema}.item_aliases, {schema}.item_key_aliases TO {runtime};",
-                schema = self.schema,
-                runtime = self.runtime,
-            ))
-            .map_err(safe("grant version 5 runtime access"))
-    }
-
     /// Grants the runtime access needed by tests that start at version 3 or 4.
     pub(crate) fn grant_v3_runtime_access(&self) -> Result<(), String> {
         self.migrator()?
@@ -172,32 +144,14 @@ impl Workspace {
 
     /// Grants the runtime role the table writes that `PgStore` makes.
     pub(crate) fn grant_store_access(&self) -> Result<(), String> {
-        self.grant_runtime_access()?;
+        let grants = runtime_grants_sql(&self.schema, &self.runtime).map_err(|e| e.to_string())?;
+        // Remove version 3 writes that the current role does not have.
         self.migrator()?
             .batch_execute(&format!(
-                "REVOKE INSERT, UPDATE, DELETE ON {schema}.agents, {schema}.events, \
-                     {schema}.messages, {schema}.inbox_events, {schema}.boards, \
-                     {schema}.board_aliases FROM {runtime}; \
-                 GRANT INSERT ON {schema}.events, {schema}.inbox_events, \
-                     {schema}.instruction_revisions TO {runtime}; \
-                 GRANT UPDATE (data, redacted) ON {schema}.events TO {runtime}; \
-                 GRANT UPDATE (result) ON {schema}.idempotency TO {runtime}; \
-                 GRANT UPDATE (data) ON {schema}.inbox_events TO {runtime}; \
-                 GRANT UPDATE (state, created_at, next_at, batch_key, batch_data, attempt, \
-                     started_at, finished_at, failing_ms, interval_at, waits, lane) \
-                     ON {schema}.deliveries TO {runtime}; \
-                 GRANT DELETE ON {schema}.boards, {schema}.instruction_revisions TO {runtime}; \
-                 GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings, \
-                     {schema}.messages, {schema}.hook_cursors, {schema}.inbox_overflow_topics, \
-                     {schema}.inbox_overflow_items TO {runtime}; \
-                 GRANT DELETE ON {schema}.messages, {schema}.inbox_events, \
-                     {schema}.inbox_overflow_topics, \
-                     {schema}.inbox_overflow_items TO {runtime}; \
-                 GRANT INSERT, DELETE ON {schema}.board_aliases, {schema}.idempotency TO {runtime}; \
-                 GRANT INSERT, UPDATE, DELETE ON {schema}.board_members, {schema}.statuses, \
-                     {schema}.board_watches, {schema}.labels TO {runtime}; \
-                 GRANT INSERT, UPDATE, DELETE ON {schema}.delivery_channels TO {runtime}; \
-                 GRANT INSERT, DELETE ON {schema}.deliveries TO {runtime};",
+                "REVOKE DELETE ON {schema}.agents, {schema}.events FROM {runtime}; \
+                 REVOKE UPDATE ON {schema}.board_aliases, {schema}.events, \
+                     {schema}.inbox_events FROM {runtime}; \
+                 {grants}",
                 schema = self.schema,
                 runtime = self.runtime,
             ))

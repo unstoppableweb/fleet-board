@@ -8,6 +8,7 @@
 
 #[cfg(feature = "store")]
 mod connect;
+mod grants;
 #[cfg(feature = "store")]
 mod lock;
 mod migrate;
@@ -20,6 +21,7 @@ pub use connect::{
     Connect, Connector, ConnectorError, Endpoint, EndpointError, TlsFailure, TlsMode, TlsStream,
     UrlError,
 };
+pub use grants::{GrantsError, runtime_grants_sql};
 #[cfg(feature = "store")]
 pub use lock::{FAILSAFE, LockError, WorkspaceLock, WriteFence, lock_key, lock_probe_sql};
 pub use migrate::{CURRENT_VERSION, MigrateError, MigrateOutcome, migrate};

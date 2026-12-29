@@ -43,11 +43,9 @@ Use two login roles. The administrator makes them one time.
 - The **runtime** role has data privileges only. The daemon uses it. It
   does not change the schema.
 
-The two SQL blocks below are run by the live test of `boardd`
-(`crates/boardd/tests/lifecycle.rs`). The fixture of the crate tests
-(`crates/board-store-postgres/tests/it/fixture.rs`) makes the same
-roles and the keepalive lines are added here. Replace `SCHEMA`, `OWNER`
-and `RUNTIME`. `SCHEMA` is a plain lowercase identifier.
+Replace `SCHEMA`, `OWNER`, and `RUNTIME` with the names for your workspace.
+Use plain lowercase identifiers. This SQL gives the runtime role access
+to the schema and to sequences that the owner creates in it.
 
 ```sql
 CREATE ROLE OWNER   LOGIN NOINHERIT NOCREATEDB NOCREATEROLE;
@@ -77,93 +75,45 @@ Set each password in `psql` with `\password OWNER` and
 `\password RUNTIME`. Never write a password in SQL text: the server can
 log the statement, and `psql` keeps it in its history.
 
-Run `boardd migrate` (below). Then connect as the owner and grant the runtime
-role its table privileges:
+### Runtime table grants
 
-```sql
-GRANT SELECT, INSERT, UPDATE, DELETE ON
-    SCHEMA.attachments, SCHEMA.blob_erasures, SCHEMA.comments,
-    SCHEMA.item_relations, SCHEMA.item_subscribers, SCHEMA.items,
-    SCHEMA.project_milestones TO RUNTIME;
-GRANT SELECT, INSERT, UPDATE ON
-    SCHEMA.blob_states, SCHEMA.item_waits, SCHEMA.mention_events, SCHEMA.mention_sources,
-    SCHEMA.wiki_pages, SCHEMA.wiki_vault_usage TO RUNTIME;
-GRANT SELECT, INSERT, DELETE ON
-    SCHEMA.favorites,
-    SCHEMA.comment_reaction_notices, SCHEMA.comment_reactions,
-    SCHEMA.comment_revisions, SCHEMA.comment_thread_participants,
-    SCHEMA.item_description_revisions, SCHEMA.item_fields, SCHEMA.item_labels,
-    SCHEMA.item_links, SCHEMA.item_pull_requests, SCHEMA.mentions,
-    SCHEMA.task_deps, SCHEMA.wiki_revisions TO RUNTIME;
-GRANT SELECT, INSERT ON
-    SCHEMA.blob_erasure_sources, SCHEMA.event_scope_boards,
-    SCHEMA.item_aliases, SCHEMA.item_key_aliases TO RUNTIME;
-GRANT SELECT ON SCHEMA.agents, SCHEMA.board_aliases, SCHEMA.board_members,
-    SCHEMA.board_watches, SCHEMA.boards, SCHEMA.deliveries,
-    SCHEMA.delivery_channels, SCHEMA.events, SCHEMA.hook_cursors,
-    SCHEMA.idempotency, SCHEMA.inbox_events, SCHEMA.inbox_overflow_items,
-    SCHEMA.inbox_overflow_topics, SCHEMA.instruction_revisions, SCHEMA.labels,
-    SCHEMA.messages, SCHEMA.meta, SCHEMA.settings, SCHEMA.statuses TO RUNTIME;
-GRANT INSERT ON SCHEMA.events, SCHEMA.inbox_events,
-    SCHEMA.instruction_revisions TO RUNTIME;
-GRANT UPDATE (data, redacted) ON SCHEMA.events TO RUNTIME;
-GRANT UPDATE (result) ON SCHEMA.idempotency TO RUNTIME;
-GRANT UPDATE (data) ON SCHEMA.inbox_events TO RUNTIME;
-GRANT UPDATE (state, created_at, next_at, batch_key, batch_data, attempt,
-    started_at, finished_at, failing_ms, interval_at, waits, lane)
-    ON SCHEMA.deliveries TO RUNTIME;
-GRANT INSERT, UPDATE ON SCHEMA.agents, SCHEMA.boards, SCHEMA.settings,
-    SCHEMA.messages, SCHEMA.hook_cursors, SCHEMA.inbox_overflow_topics,
-    SCHEMA.inbox_overflow_items TO RUNTIME;
-GRANT DELETE ON SCHEMA.boards, SCHEMA.messages, SCHEMA.inbox_events,
-    SCHEMA.inbox_overflow_topics,
-    SCHEMA.inbox_overflow_items,
-    SCHEMA.instruction_revisions TO RUNTIME;
-GRANT INSERT, DELETE ON SCHEMA.board_aliases, SCHEMA.idempotency TO RUNTIME;
-GRANT INSERT, UPDATE, DELETE ON SCHEMA.board_members, SCHEMA.statuses,
-    SCHEMA.board_watches, SCHEMA.labels TO RUNTIME;
-GRANT INSERT, UPDATE, DELETE ON SCHEMA.delivery_channels TO RUNTIME;
-GRANT INSERT, DELETE ON SCHEMA.deliveries TO RUNTIME;
+After each successful migration, print the table grants with the same
+`boardd` binary. This command needs no database connection or credentials.
+Use the name of the runtime login role for `RUNTIME`. The command refuses
+`public`, which gives access to all roles.
+
+```sh
+boardd migrate --database-schema SCHEMA --print-grants RUNTIME > runtime-grants.sql
 ```
 
-The attachment tables take only the privileges that the store uses.
-`attachments` has no more than an insert, a delete and the board change
-of a move. `blob_states` has an insert, the row lock (`FOR UPDATE`) and
-the generation update, and never a delete. `blob_erasures` has an
-insert, the generation update and the delete of a handled record.
-`blob_erasure_sources` has an insert only; its rows go with the record.
+Connect with `psql` as the owner. Begin a transaction. Run
+`\i runtime-grants.sql` in that session. Commit if all grants succeed.
+The grants let the runtime role do these operations.
+
+- Read workspace metadata for the open check.
+- Read and change boards, items, milestones, comments, and their links.
+- Maintain wiki pages and their revisions. Track mentions and favorites.
+- Record attachment moves, blob state and pending erasures. The store
+  locks blob-state rows to update generations. It deletes handled erasures
+  with their source rows.
+- Record events and their board index. Update only the specified columns
+  of events, keyed results, and inbox notices for redaction.
+- Manage inbox fan-out, delivery channels, and delivery queues. The
+  delivery column grants cover queue updates and redaction.
+- Delete an unread overflow digest when a new digest replaces it. Delete
+  read messages past `inbox.read_retention` and inbox events older than 30
+  days. Delete instruction revisions when no board or pending message
+  refers to them.
 
 Keep `migration_lock`, `board_slug_locks` and `item_key_locks` private to the
-owner. A grant on one of them is refused by the schema check. When
-upgrading an existing workspace to notice fan-out, re-apply the runtime
-`GRANT` statements above so the runtime role receives `INSERT` and
-`UPDATE` on `messages`, `hook_cursors`, `inbox_overflow_topics` and
-`inbox_overflow_items`, and `DELETE` on `messages`,
-`inbox_overflow_topics`, `inbox_overflow_items`, `inbox_events` and
-`instruction_revisions`. The store prunes on each cycle: the unread
-overflow digest when a new one replaces it; read messages past the
-`inbox.read_retention` horizon; and `inbox_events` past the 30-day window.
-Orphaned `instruction_revisions` (no live board version and no pending
-message citing the revision) are removed by reference, not by age. On
-a workspace that predates these grants, re-apply the full grant block
-above, which adds `DELETE` on `SCHEMA.inbox_events` and
-`SCHEMA.instruction_revisions`. If the workspace predates push delivery,
-apply the full grant block again. For an existing workspace with push
-delivery, connect as the owner. Apply these changes to enable favorites,
-board, item and comment deletes, and revision purges:
+owner. The schema check refuses a workspace with grants to other roles
+on these tables.
+If the runtime role has table-level `UPDATE` on `deliveries` from an older
+push delivery setup, revoke it as the owner before applying the generated
+grants. Apply both steps in one transaction.
 
 ```sql
-BEGIN;
-GRANT SELECT, INSERT, DELETE ON SCHEMA.favorites TO RUNTIME;
-GRANT DELETE ON SCHEMA.boards, SCHEMA.instruction_revisions TO RUNTIME;
-GRANT UPDATE (data, redacted) ON SCHEMA.events TO RUNTIME;
-GRANT UPDATE (result) ON SCHEMA.idempotency TO RUNTIME;
-GRANT UPDATE (data) ON SCHEMA.inbox_events TO RUNTIME;
 REVOKE UPDATE ON SCHEMA.deliveries FROM RUNTIME;
-GRANT UPDATE (state, created_at, next_at, batch_key, batch_data, attempt,
-    started_at, finished_at, failing_ms, interval_at, waits, lane)
-    ON SCHEMA.deliveries TO RUNTIME;
-COMMIT;
 ```
 
 ## Run `boardd migrate`
@@ -201,13 +151,9 @@ The migration needs no additional grant.
 
 **Version 14 (project milestones).** Migration `0014` adds
 `project_milestones`, nullable `items.milestone_id` (`ON DELETE RESTRICT`),
-three indexes, and the `guard_milestone()` trigger function. After
-upgrading to version 14, grant the runtime role access to
-`project_milestones`:
-
-```sql
-GRANT SELECT, INSERT, UPDATE, DELETE ON SCHEMA.project_milestones TO RUNTIME;
-```
+three indexes, and the `guard_milestone()` trigger function. The
+[runtime table grants](#runtime-table-grants) give access to
+`project_milestones`.
 
 **Version 15 (project appearance).** Migration `0015` checks item JSON
 for the reserved `icon` and `color` keys and advances the SQLite format
@@ -233,21 +179,10 @@ version: 0 -> 15 (created)       # or "14 -> 15 (upgraded)", or "15 -> 15 (alrea
 
 The `store_id` stays the same on every next run.
 
-When `boardd migrate` succeeds, copy `store_id` from its stdout. For an
-upgrade to version 9, connect as the owner and grant the runtime role
-access to the new table:
-
-```sql
-GRANT SELECT, INSERT, UPDATE ON SCHEMA.item_waits TO RUNTIME;
-```
-
-For an upgrade to version 10, grant the runtime role access to the event
-board index. The runtime role needs `SELECT` to open the workspace and
-`INSERT` to record each event:
-
-```sql
-GRANT SELECT, INSERT ON SCHEMA.event_scope_boards TO RUNTIME;
-```
+When `boardd migrate` succeeds, copy `store_id` from its stdout. Apply the
+[runtime table grants](#runtime-table-grants). They give access to
+`item_waits` from version 9. For the event board index from version 10, they
+give `SELECT` for the open check and `INSERT` for each event.
 
 For an upgrade to version 11, install `pg_trgm` first (see the
 prerequisite above). Migration `0011` adds a GIN index only; no
@@ -283,8 +218,8 @@ if the check returns the same store ID.
 | Code | Meaning |
 |---|---|
 | 0 | Done, also when the schema was already current. |
-| 1 | A failure: connection, TLS, authentication, lock wait, server version, encoding or parameter logging, or an unknown commit result (run the command again). |
-| 2 | A usage or configuration error: an option, the schema name, the URL, the CA file or the URL file. |
+| 1 | A connection, TLS, authentication, lock wait, server version, encoding, parameter logging, or output error. An unknown commit result also returns 1. Run the migration again to check its result. |
+| 2 | An invalid option, schema name, runtime role name, URL, CA file, or URL file. |
 | 3 | Another session holds the workspace lock. |
 | 4 | The workspace refuses migration: the schema is missing, not empty, corrupt, not usable as the current schema, newer than this build, or has an unreadable version. |
 

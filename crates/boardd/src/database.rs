@@ -11,8 +11,8 @@ use std::{ffi::OsString, fmt, path::PathBuf, process::ExitCode, sync::Arc};
 
 use board_core::StoreId;
 use board_store_postgres::{
-    CURRENT_VERSION, Endpoint, LockError, MigrateError, MigrateOutcome, PgStore, RuntimeOpenError,
-    TlsFailure, TlsMode, WorkspaceLock, WriteFence,
+    CURRENT_VERSION, Endpoint, GrantsError, LockError, MigrateError, MigrateOutcome, PgStore,
+    RuntimeOpenError, TlsFailure, TlsMode, WorkspaceLock, WriteFence, runtime_grants_sql,
 };
 
 use crate::report;
@@ -112,6 +112,15 @@ pub(crate) struct DatabaseArgs {
         value_name = "PATH"
     )]
     ca_file: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct MigrateArgs {
+    #[command(flatten)]
+    database: DatabaseArgs,
+    /// Print the runtime role grants for a migrated schema without a database connection.
+    #[arg(long, value_name = "ROLE", value_parser = clap::value_parser!(OsString))]
+    print_grants: Option<OsString>,
 }
 
 impl DatabaseArgs {
@@ -590,8 +599,30 @@ fn refuse(text: &dyn fmt::Display, code: u8) -> ExitCode {
 /// `boardd migrate`: reads the owner URL, takes the workspace lock,
 /// migrates the workspace schema and prints the result. Starts no
 /// daemon. A running boardd has the lock: exit 3.
-pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
+pub(crate) async fn run_migrate(args: MigrateArgs) -> ExitCode {
     use std::io::Write as _;
+    let MigrateArgs {
+        database: args,
+        print_grants,
+    } = args;
+    if let Some(role) = print_grants {
+        let schema = match args.schema() {
+            Ok(schema) => schema,
+            Err(error) => return refuse(&error, error.code),
+        };
+        let sql = match role
+            .to_str()
+            .ok_or(GrantsError::RuntimeRole)
+            .and_then(|role| runtime_grants_sql(schema, role))
+        {
+            Ok(sql) => sql,
+            Err(error) => return refuse(&error, 2),
+        };
+        return match std::io::stdout().write_all(sql.as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => refuse(&"could not print runtime grants", 1),
+        };
+    }
     // Before the owner URL is read: the secret is never in the memory
     // of a process that a same-user process can read.
     if let Err(error) = set_not_dumpable() {

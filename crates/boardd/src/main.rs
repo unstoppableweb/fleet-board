@@ -213,7 +213,7 @@ enum Command {
         BOARD_DATABASE_OWNER_URL or BOARD_DATABASE_OWNER_URL_FILE (a file \
         with no group or other permission bit). The URL is not an \
         argument.")]
-    Migrate(database::DatabaseArgs),
+    Migrate(database::MigrateArgs),
 }
 
 /// Names of the `FLEET_*` and `CLAUDE_*` variables that a re-executed boardd
