@@ -11,15 +11,17 @@ import { createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX
 import { type Agent, type AgentRef, type EstimateScale, type EventEnvelope, type ItemCard, type Label, type MilestoneId, type MilestoneRow, type Rpc } from "../../api/types";
 import { estimateLabel, scalePoints } from "../../estimate";
 import { redactText } from "../../safeLinks";
-import { listAgents, agentLabel } from "../../store/agents";
+import { listAgents } from "../../store/agents";
 import { PriorityIcon, priorityName } from "../../ui/Glyph";
 import { MilestoneIcon } from "../../ui/icons";
 import { StatusGlyph } from "../../ui/StatusGlyph";
 import { Menu, type MenuItem, type MenuSource } from "../../ui/Menu";
 import { searchItems } from "../itemSearch";
-import { labelColor, labelTree, ME, NONE, parseNewLabel, PRIORITY_ORDER, toggleLabel, type PropertyKind } from "./model";
+import { labelColor, labelTree, NONE, parseNewLabel, PRIORITY_ORDER, toggleLabel, type PropertyKind } from "./model";
 import { pick, READ, shown, type Value } from "./queue";
-import { createLabel, type PropertyTarget } from "./target";
+import { createLabel, pickerMembers, type PropertyTarget } from "./target";
+import { MemberPicker } from "./MemberPicker";
+import type { PresenceUi } from "../Presence";
 
 export interface PropertyMenuProps {
   kind: PropertyKind | "estimate" | "milestone";
@@ -30,8 +32,7 @@ export interface PropertyMenuProps {
   returnFocus: () => HTMLElement | undefined;
   closed: () => void;
   agents?: () => readonly Agent[] | undefined;
-  /** A presence dot for an owner row, when the view has presence. */
-  presence?: (agent: AgentRef) => JSX.Element;
+  presence?: PresenceUi | null;
   /** The daemon supports item title search (manifest feature `item.title_search`). */
   titleSearch?: boolean;
   searchable?: boolean;
@@ -59,7 +60,6 @@ const LABEL: Record<PropertyMenuProps["kind"], string> = {
 
 const SEARCH: Partial<Record<PropertyMenuProps["kind"], string>> = {
   status: "Search statuses",
-  owner: "Search agents",
   labels: "Search labels",
   project: "Search projects",
   milestone: "Search milestones",
@@ -237,29 +237,23 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       () => mounted && p.target.notify("Could not load the agents. Try again."),
     );
   }
-  const ownerRows = (): MenuItem[] => {
-    const owner = selected("owner") ?? undefined;
-    const rows: MenuItem[] = [];
-    if (p.target.self !== null) rows.push({ id: ME, label: "Assign to me", shortcut: "I", group: "quick", testid: "owner-me" });
-    rows.push({ id: NONE, label: "No owner", kind: "radio", checked: owner === undefined, group: "quick", testid: "owner-none" });
-    const choices: AgentRef[] = (p.agents?.() ?? agentList() ?? []).filter((agent) => agent.state === "active");
-    const held = card()?.owner;
-    if (held && held.id === owner && !choices.some((agent) => agent.id === owner)) choices.push(held);
-    for (const agent of choices) {
-      rows.push({
-        id: agent.id,
-        label: redactText(agentLabel(agent)),
-        keywords: agent.name,
-        kind: "radio",
-        checked: agent.id === owner,
-        group: "agents",
-        icon: p.presence ? () => p.presence?.(agent) : undefined,
-        data: { agent: agent.id },
-        testid: "owner-option",
-      });
-    }
-    return rows;
-  };
+  const kind = p.kind;
+  if (kind === "owner") {
+    const owner = () => selected("owner");
+    const members = pickerMembers(p.target);
+    const choices = (): AgentRef[] => {
+      const rows: AgentRef[] = (p.agents?.() ?? agentList() ?? []).filter((agent) => agent.state === "active");
+      const held = card()?.owner;
+      if (held && held.id === owner() && !rows.some((agent) => agent.id === held.id)) rows.push(held);
+      return rows;
+    };
+    return <MemberPicker open anchor={p.anchor} returnFocus={p.returnFocus} label={LABEL.owner}
+      agents={choices()} ready={(p.agents?.() ?? agentList()) !== undefined} self={p.target.self} assignSelf nobody="No owner"
+      presence={p.presence} members={members} selected={owner() === null ? [] : [owner()!]}
+      waiting={p.saving} notice={p.notice} stayOpen={p.save !== undefined}
+      onOpenChange={(open) => { if (!open) p.closed(); }} onPick={(id) => choose("owner", id)}
+      testid="owner-menu" optionTestid="owner-option" />;
+  }
 
   const labelRows = (): MenuItem[] => {
     const kind = p.target.kind === "project" ? "project" : "task";
@@ -444,7 +438,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   };
 
   const items = (): MenuSource => {
-    switch (p.kind) {
+    switch (kind) {
       case "estimate":
         return estimateRows();
       case "milestone":
@@ -453,18 +447,16 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
         return statusRows();
       case "priority":
         return priorityRows();
-      case "owner":
-        return ownerRows();
       case "labels":
         return labelRows();
       case "project":
       case "parent":
-        return itemRows(p.kind);
+        return itemRows(kind);
     }
   };
 
   const select = (item: MenuItem): void | "keep" => {
-    switch (p.kind) {
+    switch (kind) {
       case "estimate":
         return p.setEstimate?.(item.id === NONE ? null : Number(item.id));
       case "milestone":
@@ -475,10 +467,8 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
         // Labels are several: the menu stays open for the next pick.
         return "keep";
       }
-      case "owner":
-        return choose("owner", item.id === ME ? p.target.self : item.id === NONE ? null : item.id);
       default:
-        return choose(p.kind, item.id === NONE ? null : item.id);
+        return choose(kind, item.id === NONE ? null : item.id);
     }
   };
 
@@ -496,7 +486,6 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       items={items()}
       label={LABEL[p.kind]}
       searchLabel={p.searchable ? SEARCH[p.kind] : undefined}
-      pinSearch={p.kind === "owner" && p.searchable}
       autoFocus={p.kind === "project" || p.kind === "parent" ? "first" : "checked"}
       returnFocus={p.returnFocus}
       onSelect={select}

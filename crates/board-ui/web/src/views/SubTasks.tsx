@@ -22,6 +22,7 @@ import { isComposing, keepFocusOnChange, layerContains } from "../ui/layers";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { LabelChip, MilestoneBadge } from "./Card";
 import { loadPropertyMenu } from "./properties";
+import type { PresenceUi } from "./Presence";
 import type { PropertyKind } from "./properties/model";
 import type { PropertyTarget } from "./properties/target";
 import "../styles/sub-tasks.css";
@@ -50,6 +51,7 @@ export interface SubTasksProps {
   labelCatalog?: () => readonly Label[];
   labelsTick: () => void;
   agents: () => Agent[] | undefined;
+  presence?: PresenceUi | null;
   /** The board's events (the panel's tap). */
   tap: (fn: (event: EventEnvelope) => void) => () => void;
   /** The panel's reload (after a stream reset, whose gap events are not replayed): read the rows again. */
@@ -516,6 +518,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
             <Menu
               kind={was.kind}
               target={targetOf(was.id)}
+              presence={p.presence}
               anchor={() => (was.anchor.isConnected ? was.anchor : undefined)}
               returnFocus={() => (was.anchor.isConnected ? was.anchor : undefined)}
               closed={() => setMenu(null)}
