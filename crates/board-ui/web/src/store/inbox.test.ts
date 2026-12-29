@@ -244,7 +244,9 @@ describe("InboxController", () => {
     const t = timers();
     const c = new InboxController(r.rpc, { setTimer: t.setTimer, clearTimer: t.clearTimer, now: () => 5000 });
     void c.load();
-    await r.answer("list_inbox", { items: [], cursor: cursor(3) });
+    expect(r.calls[0]?.params).toEqual({ unread_only: true, limit: 1 });
+    // Startup limit-1 snapshot at seq 3 returns the newest unread row and a next token.
+    await r.answer("list_inbox", { items: [message("msg_read_in_flight", 20)], next: "u1", cursor: cursor(3) });
     await r.answer("inbox_counts", { unread: 2 });
 
     const l = inboxList(c, 2);
@@ -252,46 +254,49 @@ describe("InboxController", () => {
     expect(r.calls.map((call) => call.method)).toEqual(["list_inbox"]);
     expect(r.calls[0]?.params).toEqual({ unread_only: true, limit: 2 });
 
-    // Events arrive on the stream while the first list page is in flight.
+    // Events arrive on the stream while the first unread page is in flight,
+    // including a superseded digest removal paired with its replacement digest.
     c.applyEvent(received(4, message("msg_live", 40)));
     c.applyEvent(read(5, ["msg_read_in_flight"]));
     c.applyEvent(removed(6, ["msg_digest"], "superseded"));
-    expect(c.store.unread).toBe(1);
+    c.applyEvent(received(7, message("msg_digest_new", 50, undefined, { topic: "overflow" })));
+    expect(c.store.unread).toBe(2);
 
-    // The first unread page answers from a valid limit-2 snapshot at seq 3 with no next token.
+    // The first unread page answers from the seq 3 snapshot (two unread rows, no next token).
     await r.answer("list_inbox", {
-      items: [message("msg_read_in_flight", 20), message("msg_digest", 15)],
+      items: [message("msg_read_in_flight", 20), message("msg_digest", 15, undefined, { topic: "overflow" })],
       cursor: cursor(3),
     });
 
-    expect(l.list().map((m) => m.id)).toEqual(["msg_live", "msg_read_in_flight"]);
+    expect(l.list().map((m) => m.id)).toEqual(["msg_digest_new", "msg_live", "msg_read_in_flight"]);
     expect(l.get("msg_read_in_flight")?.read_at).toBe(1005);
     expect(l.get("msg_digest")).toBeUndefined();
     expect(l.isRemoved("msg_digest")).toBe(true);
-    expect(c.store.unread).toBe(1);
+    expect(c.store.unread).toBe(2);
 
-    // The first history page has no after token and returns the newest messages at seq 6.
+    // The first history page has no after token and returns the top two rows at seq 7.
     expect(r.calls.map((call) => call.method)).toEqual(["list_inbox"]);
     expect(r.calls[0]?.params).toEqual({ limit: 2 });
     await r.answer("list_inbox", {
-      items: [message("msg_live", 40), message("msg_read_in_flight", 20, 1005)],
+      items: [message("msg_digest_new", 50, undefined, { topic: "overflow" }), message("msg_live", 40)],
       next: "hist2",
-      cursor: cursor(6),
+      cursor: cursor(7),
     });
-    expect(l.list().map((m) => m.id)).toEqual(["msg_live", "msg_read_in_flight"]);
-    expect(l.size).toBe(2);
-    expect(c.store.unread).toBe(1);
+    expect(l.list().map((m) => m.id)).toEqual(["msg_digest_new", "msg_live", "msg_read_in_flight"]);
+    expect(l.size).toBe(3);
+    expect(c.store.unread).toBe(2);
 
-    // A follow-up history page with after returns only messages at lower timestamps.
+    // A follow-up history page with after returns only rows at lower timestamps at seq 7.
     void l.loadMore();
     expect(r.calls[0]?.params).toEqual({ limit: 2, after: "hist2" });
     await r.answer("list_inbox", {
-      items: [message("msg_history", 10, 500)],
-      cursor: cursor(6),
+      items: [message("msg_read_in_flight", 20, 1005), message("msg_history", 10, 500)],
+      cursor: cursor(7),
     });
-    expect(l.list().map((m) => m.id)).toEqual(["msg_live", "msg_read_in_flight", "msg_history"]);
-    expect(l.size).toBe(3);
-    expect(c.store.unread).toBe(1);
+    expect(l.list().map((m) => m.id)).toEqual(["msg_digest_new", "msg_live", "msg_read_in_flight", "msg_history"]);
+    expect(l.size).toBe(4);
+    expect(l.hasMore).toBe(false);
+    expect(c.store.unread).toBe(2);
     c.dispose();
   });
 

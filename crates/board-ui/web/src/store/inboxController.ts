@@ -61,6 +61,8 @@ export class InboxController {
   private confirmTimer: unknown = null;
   /** `sent()` when the last event was applied: a count from a request sent before it is stale. */
   private eventMark = 0;
+  /** Request number whose `X-Board-Unread` header is skipped (the first lazy unread page). */
+  private ignoredHeader = 0;
   /** Requests sent by this controller, the request clock when no `sent` is given. */
   private ownSent = 0;
   private readonly reloadListeners = new Set<(cursor: Cursor) => void>();
@@ -252,13 +254,15 @@ export class InboxController {
    * (then the count may predate it, and a confirmation is due anyway).
    */
   unreadFromHeader(count: number, request: number): void {
-    if (this.disposed || this.loading || request <= this.eventMark) return;
+    if (this.disposed || this.loading || request <= this.eventMark || request === this.ignoredHeader) return;
     this.store.setUnread(count);
   }
 
-  call<M extends InboxMethod>(method: M, params: ParamsOf<M>, signal = this.signal): Promise<ResultOf<M>> {
+  call<M extends InboxMethod>(method: M, params: ParamsOf<M>, signal = this.signal, ignoreUnread = false): Promise<ResultOf<M>> {
     this.ownSent += 1;
-    return this.rpc(method, params, signal);
+    const pending = this.rpc(method, params, signal);
+    if (ignoreUnread) this.ignoredHeader = this.sent();
+    return pending;
   }
 
   private scheduleConfirm(): void {

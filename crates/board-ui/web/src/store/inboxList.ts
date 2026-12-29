@@ -138,7 +138,7 @@ export class InboxList {
         ...(phase === "unread" ? { unread_only: true } : {}),
         limit: this.pageSize,
         ...(this.next ? { after: this.next } : {}),
-      });
+      }, undefined, !this.loaded);
       if (epoch !== this.controller.snapshotEpoch) return;
       if (cursorStoreId(page.cursor) !== this.controller.store.storeId) {
         void this.controller.load().catch(() => undefined);
