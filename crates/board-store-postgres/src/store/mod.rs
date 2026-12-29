@@ -243,7 +243,8 @@ fn lost(error: RuntimeOpenError) -> StoreError {
     match error {
         RuntimeOpenError::Newer { .. }
         | RuntimeOpenError::Older { .. }
-        | RuntimeOpenError::VersionUnreadable => {
+        | RuntimeOpenError::VersionUnreadable
+        | RuntimeOpenError::SchemaCorrupt => {
             StoreError::SchemaMismatch(format!("PostgreSQL session not restored: {error}"))
         }
         other => StoreError::Unavailable(format!("PostgreSQL session not restored: {other}")),
