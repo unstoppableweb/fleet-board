@@ -907,7 +907,8 @@ pub enum ItemVisibility {
     /// No item change: only the agent and its board grants.
     BoardsOnly,
     PeerLeftSharedBoard,
-    /// A move off its board or a delete of one of these items.
+    /// A move off, or a delete on, a board the agent reads, for one of
+    /// these items.
     Items(Vec<ItemId>),
     /// A move off, or a delete on, one of the watched boards; with no
     /// watched boards, on any board that the agent reads when the change

@@ -9704,6 +9704,90 @@ async fn hosted_rpc_and_mcp_board_deletion_keep_board_not_found() -> TestResult 
     );
     assert_eq!(rpc_reply["error"], expected);
     assert_eq!(reply.body["result"]["structuredContent"]["error"], expected);
+
+    let mut member_replies = Vec::new();
+    for (slug, use_mcp) in [("rpc-member", false), ("mcp-member", true)] {
+        let board = fixture_id(&h.create_fixture_board(slug).await?, "board")?;
+        h.fixture_membership("add_member", &board, "event-reader")
+            .await?;
+        let delete = json!({"method":"delete_board","params":{"board":&board}});
+        let hold = gate.hold_next_before_dispatch();
+        let ((status, reply), deleted) = at_hold(
+            &h,
+            hold,
+            async {
+                if use_mcp {
+                    let reply = h.mcp(true, Some(&token), &mcp(&board)).await?;
+                    Ok((reply.status, reply.body))
+                } else {
+                    h.rpc_as(true, Some(&token), rpc(&board)).await
+                }
+            },
+            delete,
+            None,
+        )
+        .await?;
+        assert_eq!(deleted, StatusCode::OK);
+        member_replies.push((status, reply["error"]["code"].clone()));
+    }
+    assert_eq!(
+        member_replies,
+        vec![(StatusCode::GONE, json!("snapshot_required")); 2]
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_rpc_and_mcp_item_moves_check_source_grants() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.create_fixture_board("unread-source").await?;
+    h.create_fixture_board("unread-target").await?;
+    let missing_id = board_core::TaskId::new().to_string();
+    let not_found = json!({"code":"not_found","message":"item not found","retryable":false});
+    let mut moved_replies = Vec::new();
+    let mut missing_replies = Vec::new();
+    for use_mcp in [false, true] {
+        let read = async |item: &str| -> TestResult<(StatusCode, Value)> {
+            let params = json!({"item":item});
+            if use_mcp {
+                let call = mcp_call(1, "board_comment_list", &params);
+                let reply = h.mcp(true, Some(&token), &call).await?;
+                let error = if reply.status == StatusCode::OK {
+                    &reply.body["result"]["structuredContent"]["error"]
+                } else {
+                    &reply.body["error"]
+                };
+                Ok((reply.status, error.clone()))
+            } else {
+                let call = json!({"method":"list_comments","params":params});
+                let (status, reply) = h.rpc_as(true, Some(&token), call).await?;
+                Ok((status, reply["error"].clone()))
+            }
+        };
+        let missing = read(&missing_id).await?;
+        let status = if use_mcp {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(missing, (status, not_found.clone()));
+        for (source, member) in [("unread-source", false), ("granted", true)] {
+            let task = json!({"kind":"task","board":source,"title":"Move"});
+            let item = fixture_id(&h.fixture_rpc("create_item", task).await?, "item")?;
+            let change = json!({"method":"move_item_board","params":{"item":&item,"to_board":"unread-target"}});
+            let hold = gate.hold_next_before_dispatch();
+            let (reply, moved) = at_hold(&h, hold, read(&item), change, None).await?;
+            assert_eq!(moved, StatusCode::OK);
+            if member {
+                assert_eq!(reply.0, StatusCode::GONE);
+                assert_eq!(reply.1["code"], "snapshot_required");
+            } else {
+                moved_replies.push(reply);
+                missing_replies.push(missing.clone());
+            }
+        }
+    }
+    assert_eq!(moved_replies, missing_replies);
     h.finish().await
 }
 

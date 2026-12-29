@@ -359,10 +359,7 @@ impl ReadWatchLists {
         })
     }
 
-    /// Whether a live watch needs the readers of an item change: one that
-    /// follows item changes on every board its agent reads, and a write
-    /// reply watch, which skips the item changes of boards that its agent
-    /// does not read.
+    /// Whether a live watch needs the source board's members for item changes.
     fn reads_item_moves(&self) -> bool {
         self.0.iter().any(|(scope, watch)| {
             watch.strong_count() > 0
@@ -370,7 +367,8 @@ impl ReadWatchLists {
                     || matches!(
                         scope,
                         board_store::VisibilityScope::Hosted {
-                            items: board_store::ItemVisibility::WriteReply,
+                            items: board_store::ItemVisibility::Items(_)
+                                | board_store::ItemVisibility::WriteReply,
                             ..
                         }
                     ))
@@ -1469,6 +1467,14 @@ fn writer_loop(
                         .or_insert(readers.as_ref());
                 }
             }
+            let source_readable = |change: &ReadRevocation, agent: &AgentId| match change {
+                ReadRevocation::Item { board, .. } => item_readers
+                    .get(board)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|readers| readers.contains(agent)),
+                _ => true,
+            };
             for (scope, watch) in &watches.0 {
                 if let board_store::VisibilityScope::Hosted {
                     agent,
@@ -1481,13 +1487,7 @@ fn writer_loop(
                     for (seq, change) in &revocations {
                         // A change on a board that the agent does not read
                         // adds no key to the watch.
-                        if let ReadRevocation::Item { board, .. } = change
-                            && item_readers
-                                .get(board)
-                                .copied()
-                                .flatten()
-                                .is_some_and(|readers| !readers.contains(agent))
-                        {
+                        if !source_readable(change, agent) {
                             continue;
                         }
                         change.write_dependencies(*agent, |key| {
@@ -1515,6 +1515,12 @@ fn writer_loop(
                             commit_probe.roster_check();
                         }
                         change.matches(scope)
+                            && match scope {
+                                board_store::VisibilityScope::Hosted { agent, .. } => {
+                                    source_readable(change, agent)
+                                }
+                                board_store::VisibilityScope::Attachment { .. } => true,
+                            }
                     })
                     .map(|(seq, _)| *seq)
                     .collect();

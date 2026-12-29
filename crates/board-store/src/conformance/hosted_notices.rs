@@ -950,6 +950,7 @@ pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult
     assert!(reply.dependency(Grant(first)).is_open());
     assert!(!reply.dependency(Grant(second)).is_open());
     assert!(watch.revoked().await);
+    drop(reply);
 
     let watch = s.watch_visibility(items(vec![])).await?;
     s.disable_agent(&admin(), reader).await?;
@@ -1063,11 +1064,21 @@ async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
         attachment: AttachmentId::new(),
     };
 
-    let watch = all().await?;
     let unread = task(s, owner, hidden, "Unread", vec![]).await?;
+    let scope = VisibilityScope::hosted(reader, vec![], Items(vec![unread]));
+    let stable = s.watch_visibility(scope).await?;
+    move_to(s, unread, late).await?;
+    assert!(stable.is_open(), "a watched item moves off an unread board");
+
+    let watch = all().await?;
     move_to(s, unread, other).await?;
     delete(unread).await?;
     assert!(watch.is_open(), "a move or delete on unread boards");
+    assert!(
+        stable.is_open(),
+        "a watched item is deleted on an unread board"
+    );
+    drop(stable);
 
     let boards_only = s
         .watch_visibility(VisibilityScope::grants(reader, &[]))

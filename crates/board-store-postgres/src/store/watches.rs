@@ -115,7 +115,7 @@ fn follows_item_moves(scope: &VisibilityScope) -> bool {
     matches!(
         scope,
         VisibilityScope::Hosted {
-            items: ItemVisibility::WriteReply,
+            items: ItemVisibility::Items(_) | ItemVisibility::WriteReply,
             ..
         }
     ) || matches!(
@@ -368,6 +368,14 @@ pub(super) fn begin_pending(
                 .or_insert(readers.as_ref());
         }
     }
+    let source_readable = |change: &ReadRevocation, agent: &AgentId| match change {
+        ReadRevocation::Item { board, .. } => item_readers
+            .get(board)
+            .copied()
+            .flatten()
+            .is_none_or(|readers| readers.contains(agent)),
+        _ => true,
+    };
     let mut pending = Vec::new();
     for (scope, weak) in watches.iter() {
         if let VisibilityScope::Hosted {
@@ -380,13 +388,7 @@ pub(super) fn begin_pending(
             let mut children: HashMap<*const ReadWatch, (Arc<ReadWatch>, Vec<Option<Seq>>)> =
                 HashMap::new();
             for (seq, change) in revocations {
-                if let ReadRevocation::Item { board, .. } = change
-                    && item_readers
-                        .get(board)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|readers| !readers.contains(agent))
-                {
+                if !source_readable(change, agent) {
                     continue;
                 }
                 change.write_dependencies(*agent, |key| {
@@ -407,7 +409,13 @@ pub(super) fn begin_pending(
         let mut seqs: Vec<_> = revocations
             .iter()
             .chain(peers)
-            .filter(|(_, change)| change.matches(scope))
+            .filter(|(_, change)| {
+                change.matches(scope)
+                    && match scope {
+                        VisibilityScope::Hosted { agent, .. } => source_readable(change, agent),
+                        VisibilityScope::Attachment { .. } => true,
+                    }
+            })
             .map(|(seq, _)| *seq)
             .collect();
         seqs.sort_unstable();
