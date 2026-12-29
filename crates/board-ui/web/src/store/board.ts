@@ -367,6 +367,7 @@ export class BoardStore {
    * the server is known to hold, put back when the write settles.
    */
   private priorityShown = new Map<ItemId, { token: symbol; priority: Priority; base: Priority }>();
+  private milestoneState = new Map<string, { name: string | null; seq: number }>();
 
   /**
    * Ends a move's provisional marker, but only if it is still that move's: a
@@ -596,6 +597,7 @@ export class BoardStore {
         for (const item of column.items) {
           if (this.tombstones.has(item.id)) continue;
           const card = this.patchFromCounterMap(item, this.currentLastSeq, undefined);
+          if (card.milestone !== undefined) this.milestoneState.set(card.milestone.id, { name: card.milestone.name, seq: this.currentLastSeq });
           this.cards.set(card.id, card);
           this.cardCounterSeq.set(card.id, counterSeqs(this.currentLastSeq));
           this.activitySeq.set(card.id, this.currentLastSeq);
@@ -621,6 +623,7 @@ export class BoardStore {
     this.cards.clear();
     this.cardCounterSeq.clear();
     this.recountSeq.clear();
+    this.milestoneState.clear();
     this.tombstones.clear();
     this.departed.clear();
     this.staleRank.clear();
@@ -886,6 +889,29 @@ export class BoardStore {
           // Its items were already updated, one `item_updated` each.
           const labelId = stringField(data, "label_id");
           if (labelId !== undefined) this.deleteLabel(labelId);
+          break;
+        }
+        case "project_milestone_created":
+        case "project_milestone_renamed": {
+          const milestone = isRecord(data.milestone) ? data.milestone : undefined;
+          const id = milestone ? stringField(milestone, "id") : undefined;
+          const name = milestone ? stringField(milestone, "name") : undefined;
+          if (id === undefined || name === undefined) break;
+          const prev = this.milestoneState.get(id);
+          if (prev !== undefined && prev.seq > event.seq) break;
+          this.milestoneState.set(id, { name, seq: event.seq });
+          if (event.kind === "project_milestone_renamed") this.applyMilestoneUpdate(id, name);
+          break;
+        }
+        case "project_milestones_reordered":
+          break;
+        case "project_milestone_deleted": {
+          const id = stringField(data, "milestone_id");
+          if (id === undefined) break;
+          const prev = this.milestoneState.get(id);
+          if (prev !== undefined && prev.seq > event.seq) break;
+          this.milestoneState.set(id, { name: null, seq: event.seq });
+          this.applyMilestoneUpdate(id, null);
           break;
         }
         case "item_created": {
@@ -1630,11 +1656,13 @@ export class BoardStore {
     }
     if (previous !== undefined && (allowEqual ? card.version < previous.version : card.version <= previous.version)) {
       this.mergeIncomingCounters(previous, card, sourceSeq, partialCounts);
+      this.reconcileMilestone(card, sourceSeq, false);
       return false;
     }
     const previousSeq = this.cardCounterSeq.get(card.id);
     const patched = this.patchFromCounterMap(card, sourceSeq, previous === undefined ? undefined : { card: previous, seq: previousSeq }, partialCounts);
     this.reconcileActivity(patched, sourceSeq, previous);
+    this.reconcileMilestone(patched, sourceSeq, true);
     const shown = this.priorityShown.get(card.id);
     if (shown !== undefined) {
       shown.base = patched.priority;
@@ -1680,6 +1708,34 @@ export class BoardStore {
       else if (dependencyCounter(counter)) delete patched[counter];
     }
     return patched;
+  }
+
+  private applyMilestoneUpdate(id: string, name: string | null): void {
+    for (const [cardId, held] of this.cards) {
+      if (held.milestone?.id !== id) continue;
+      if (name === null) {
+        const { milestone: _gone, ...rest } = held;
+        this.cards.set(cardId, rest);
+        this.changedCards.add(cardId);
+      } else if (held.milestone.name !== name) {
+        this.cards.set(cardId, { ...held, milestone: { id, name } });
+        this.changedCards.add(cardId);
+      }
+    }
+  }
+
+  private reconcileMilestone(card: ItemCard, sourceSeq: number, rewrite: boolean): void {
+    const milestone = card.milestone;
+    if (milestone === undefined) return;
+    const held = this.milestoneState.get(milestone.id);
+    if (held !== undefined && held.seq > sourceSeq) {
+      if (!rewrite) return;
+      if (held.name === null) delete card.milestone;
+      else card.milestone = { id: milestone.id, name: held.name };
+    } else if (held === undefined || sourceSeq > held.seq) {
+      this.milestoneState.set(milestone.id, { name: milestone.name, seq: sourceSeq });
+      if (held !== undefined && held.name !== milestone.name) this.applyMilestoneUpdate(milestone.id, milestone.name);
+    }
   }
 
   private mergeIncomingCounters(previous: ItemCard, incoming: ItemCard, sourceSeq: number, partialCounts: boolean): void {

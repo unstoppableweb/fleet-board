@@ -77,9 +77,10 @@ test("the item panel's activity feed shows each change with its values, comments
   await rpc(state, "claim_item", { item: ref, steal: true }, builder);
 
   await openItem(page, state, board, created.item.number);
-  // The feed collapses runs of events: open them to read each change.
-  await openFeedGroups(page);
   const panel = itemPanel(page);
+  // Comments can render before history. Wait until the edits form a group before opening it.
+  await expect(panel.getByTestId("feed-group-toggle").filter({ hasText: "priority" })).toBeVisible();
+  await openFeedGroups(page);
   const entry = (kind: string, text: string) => panel.locator(`[data-testid="history-entry"][data-kind="${kind}"]`, { hasText: text });
 
   const moved = panel.locator('[data-testid="history-entry"][data-kind="item_moved"]');
