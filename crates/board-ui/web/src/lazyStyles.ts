@@ -19,5 +19,5 @@ function request(file: string): Promise<void> | true {
 }
 
 export function preload<T>(load: () => Promise<T>, dependencies: string[] = []): Promise<T> {
-  return Promise.all([load(), ...dependencies.map((file) => assets[file] ??= request(file))]).then(([module]) => module);
+  return Promise.all(dependencies.map((file) => assets[file] ??= request(file))).then(load);
 }

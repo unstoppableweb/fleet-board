@@ -13,7 +13,6 @@ import { uid } from "./ids";
 import { isComposing } from "./layers";
 import { Popover } from "./Popover";
 import "./field.css";
-import "./form-field.css";
 
 export interface ComboboxProps {
   label: string;

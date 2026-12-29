@@ -5,7 +5,7 @@
 // `‹token hidden N›` marker stands for. Imported only by the lazy editors.
 import { Show, type JSX } from "solid-js";
 import { hiddenNote } from "../tokenProjection";
-import "../ui/form-field.css";
+import "../ui/field.css";
 
 /** The note for `hidden` tokens, with `id` for the control's `aria-describedby`; nothing when none is hidden. */
 export function TokenNote(props: { id: string; hidden: number }): JSX.Element {

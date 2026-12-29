@@ -386,7 +386,7 @@ export function App(): JSX.Element {
     };
     const retry = (): void => {
       if (current !== generation) return;
-      checking ??= import("./previewAgent").then(({ previewAgent }) => previewAgent(token))
+      checking ??= import("./views/SignInHelp").then(({ previewAgent }) => previewAgent(token))
         .then(answer, () => answer(null)).finally(() => { checking = undefined; });
     };
     setLinkSignIn({ token, to, generation: current, under: session(), consent, retry });

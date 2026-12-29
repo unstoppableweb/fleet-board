@@ -1087,7 +1087,7 @@ test("a sign-in link offers a retry after the preview script fails to load", asy
   const other = await newAgent(state, "preview-script-human", "human");
   await openBoard(page, state, board);
   let fail = true;
-  await page.route("**/assets/previewAgent-*.js", (route) => fail ? route.abort() : route.fallback());
+  await page.route("**/assets/SignInHelp-*.js", (route) => fail ? route.abort() : route.fallback());
   await pasteLink(page, other.token);
   const dialog = switchDialog(page);
   await expect(dialog.getByRole("heading")).toHaveText("Could not check this link");
