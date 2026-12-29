@@ -67,9 +67,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
 
   if (props.inbox.open()) list.activate();
   createEffect(() => {
-    if (!props.inbox.open()) return;
-    list.activate();
-    onCleanup(() => list.deactivate());
+    if (props.inbox.open()) list.activate();
   });
 
   // Relative times move on while the panel is open.

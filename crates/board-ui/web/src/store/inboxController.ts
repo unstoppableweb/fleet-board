@@ -25,9 +25,9 @@ export interface InboxOptions {
 }
 
 export interface InboxSink extends InboxStoreSink {
+  readonly pageSize: number;
   onLoadStart(): void;
   onAccessInvalidated(): void;
-  activePageSize(): number;
   onInitialPage(page: ResultOf<"list_inbox">): void;
 }
 
@@ -147,7 +147,8 @@ export class InboxController {
     // A gap in the stream can hide a change in board access.
     this.invalidateAccess();
     this.store.changed();
-    const pageSize = this.sink?.activePageSize() ?? 1;
+    const attached = this.sink !== null;
+    const pageSize = this.sink?.pageSize ?? 1;
     try {
       const read = (signal?: AbortSignal) => this.call("list_inbox", { unread_only: true, limit: pageSize }, signal);
       const limit = this.store.cursor || this.reloadFailures || this.accessTimer !== null ? CHECK_LIMIT_MS : READ_LIMIT_MS;
@@ -168,7 +169,7 @@ export class InboxController {
       this.loading = false;
       this.reloadFailures = 0;
       this.store.reset(page.cursor);
-      if (pageSize > 1) this.sink?.onInitialPage(page);
+      if (attached) this.sink?.onInitialPage(page);
       for (const fn of [...this.reloadListeners]) fn(page.cursor);
       void this.refreshCount();
     } catch (error) {

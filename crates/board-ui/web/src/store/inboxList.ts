@@ -32,11 +32,10 @@ export class InboxList {
   private paging = false;
   private pageError = false;
   private loaded = false;
-  private allStarted = false;
-  private active = false;
 
   constructor(private readonly controller: InboxController, private readonly pageSize = 50) {
     controller.attach({
+      pageSize,
       onEvent: (event) => this.applyEvent(event),
       onReset: () => this.reset(),
       onLoadStart: () => {
@@ -44,13 +43,10 @@ export class InboxList {
         this.pageError = false;
       },
       onAccessInvalidated: () => this.bodies.clear(),
-      activePageSize: () => (this.active ? this.pageSize : 1),
       onInitialPage: (page) => this.applyInitialPage(page),
     });
     controller.onReloaded(() => {
-      if (this.active && (!this.loaded || (this.phase === "all" && !this.allStarted))) {
-        void this.loadMore();
-      }
+      if (!this.loaded || this.phase === "all") void this.loadMore();
     });
   }
 
@@ -88,14 +84,9 @@ export class InboxList {
   }
 
   activate(): void {
-    this.active = true;
-    if (!this.paging && !this.controller.isLoading && this.controller.store.cursor !== null && (!this.loaded || (this.phase === "all" && !this.allStarted))) {
+    if (!this.loaded && !this.paging && !this.controller.isLoading && this.controller.store.cursor !== null) {
       void this.loadMore();
     }
-  }
-
-  deactivate(): void {
-    this.active = false;
   }
 
   /** Merges a `list_inbox` page without undoing newer read or removal events. */
@@ -154,7 +145,6 @@ export class InboxList {
         return;
       }
       this.loaded = true;
-      if (phase === "all") this.allStarted = true;
       this.applyPage(page.items);
       if (page.next) {
         this.next = page.next;
@@ -176,7 +166,6 @@ export class InboxList {
 
   private applyInitialPage(page: ResultOf<"list_inbox">): void {
     this.loaded = true;
-    this.allStarted = false;
     this.next = page.next;
     this.phase = page.next ? "unread" : "all";
     this.applyPage(page.items);
@@ -191,7 +180,6 @@ export class InboxList {
     this.paging = false;
     this.pageError = false;
     this.loaded = false;
-    this.allStarted = false;
   }
 
   private applyEvent(event: InboxEventEnvelope): void {

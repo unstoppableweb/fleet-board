@@ -206,10 +206,8 @@ describe("InboxController", () => {
     const l = inboxList(c, 2);
     c.onReloaded((at) => reloads.push(at));
     void c.load();
-    await r.answer("list_inbox", { items: [], cursor: cursor(3) });
-    await r.answer("inbox_counts", { unread: counts });
-    l.activate();
     await r.answer("list_inbox", { items: unread, next: "page2", cursor: cursor(3) });
+    await r.answer("inbox_counts", { unread: counts });
     return { r, t, c, l, reloads };
   }
 
@@ -260,10 +258,9 @@ describe("InboxController", () => {
     c.applyEvent(removed(6, ["msg_digest"], "superseded"));
     expect(c.store.unread).toBe(1);
 
-    // The first page answers from a valid limit-2 snapshot at seq 3.
+    // The first unread page answers from a valid limit-2 snapshot at seq 3 with no next token.
     await r.answer("list_inbox", {
       items: [message("msg_read_in_flight", 20), message("msg_digest", 15)],
-      next: "page2",
       cursor: cursor(3),
     });
 
@@ -273,14 +270,26 @@ describe("InboxController", () => {
     expect(l.isRemoved("msg_digest")).toBe(true);
     expect(c.store.unread).toBe(1);
 
-    // A page taken at seq 4 includes msg_live without duplicating it or changing unread.
-    void l.loadMore();
+    // The first history page has no after token and returns the newest messages at seq 6.
+    expect(r.calls.map((call) => call.method)).toEqual(["list_inbox"]);
+    expect(r.calls[0]?.params).toEqual({ limit: 2 });
     await r.answer("list_inbox", {
-      items: [message("msg_live", 40), message("msg_base", 10)],
-      next: "page3",
-      cursor: cursor(4),
+      items: [message("msg_live", 40), message("msg_read_in_flight", 20, 1005)],
+      next: "hist2",
+      cursor: cursor(6),
     });
-    expect(l.list().map((m) => m.id)).toEqual(["msg_live", "msg_base", "msg_read_in_flight"]);
+    expect(l.list().map((m) => m.id)).toEqual(["msg_live", "msg_read_in_flight"]);
+    expect(l.size).toBe(2);
+    expect(c.store.unread).toBe(1);
+
+    // A follow-up history page with after returns only messages at lower timestamps.
+    void l.loadMore();
+    expect(r.calls[0]?.params).toEqual({ limit: 2, after: "hist2" });
+    await r.answer("list_inbox", {
+      items: [message("msg_history", 10, 500)],
+      cursor: cursor(6),
+    });
+    expect(l.list().map((m) => m.id)).toEqual(["msg_live", "msg_read_in_flight", "msg_history"]);
     expect(l.size).toBe(3);
     expect(c.store.unread).toBe(1);
     c.dispose();
@@ -459,9 +468,6 @@ describe("InboxController", () => {
     const c = new InboxController(r.rpc, { setTimer: t.setTimer, clearTimer: t.clearTimer, now: () => 5000 });
     const l = inboxList(c, 2);
     void c.load();
-    await r.answer("list_inbox", { items: [], cursor: cursor(3) });
-    await r.answer("inbox_counts", { unread: 0 });
-    l.activate();
     // No unread messages: the list goes straight on to the read ones.
     await r.answer("list_inbox", { items: [], cursor: cursor(3) });
     await r.fail("list_inbox", { code: "unavailable", message: "busy", retryable: true });
