@@ -3297,11 +3297,16 @@ test("unified board names and list row links redact token-shaped text", async ({
     // Board List puts the custom status before the title in the shared row.
     // Open List directly; the cards from the earlier checks do not render.
     await page.evaluate((id: string) => localStorage.setItem(`board.view.${id}`, JSON.stringify({ list: true })), statusTitleTask.item.board_id);
+    await page.clock.setFixedTime(statusTitleTask.item.updated_at);
     await openBoard(page, state, slug);
     await expect(statusTitleRow).toBeVisible();
     const wrappedName = page.getByRole("link", { name: `${statusName} ${statusTitle}` });
     expect(await statusTitleRow.and(wrappedName).count(), "The row link name contains a wrapped value").toBe(0);
-    const maskedName = page.getByRole("link", { name: "Status bat_… Row title" });
+    // Exact names are checked on the Board list only.
+    const maskedName = page.getByRole("link", {
+      name: `#${statusTitleTask.item.number} Status bat_… Row title just now`,
+      exact: true,
+    });
     await expect(statusTitleRow.and(maskedName)).toHaveCount(1);
 
     await flagsArrived(page, hits);
