@@ -29,9 +29,10 @@ use board_core::{
     AgentId, AttachmentId, BoardId, Cursor, Event, EventBody, ItemId, StoreId, Timestamp,
 };
 use board_store::{FeedMessage, StoreError, WriteCtx, Written};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    collections::VecDeque,
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -1232,19 +1233,26 @@ impl Drop for SqliteStore {
     }
 }
 
-struct StopOnPanic<'a>(&'a tokio::sync::watch::Sender<bool>);
+type WriterStop = tokio::sync::watch::Sender<bool>;
+type WriterReplies = VecDeque<(oneshot::Sender<Result<Outcome>>, Result<Outcome>)>;
+struct StopOnPanic<'a>(&'a WriterStop, Option<WriterReplies>);
 
 impl Drop for StopOnPanic<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
-            signal_writer_stop(self.0);
+            signal_writer_stop(self.0, "panic", None);
+            for (reply, _) in self.1.take().into_iter().flatten() {
+                let _ = reply.send(Err(StoreError::WriteOutcomeUnknown));
+            }
         }
     }
 }
 
-fn signal_writer_stop(stopped: &tokio::sync::watch::Sender<bool>) {
+fn signal_writer_stop(stopped: &WriterStop, step: &str, sqlite_error_class: Option<ErrorCode>) {
     if !*stopped.borrow() {
         tracing::error!(
+            step,
+            ?sqlite_error_class,
             action = "Restart the daemon to resume writes",
             "sqlite.writer.stopped"
         );
@@ -1252,12 +1260,13 @@ fn signal_writer_stop(stopped: &tokio::sync::watch::Sender<bool>) {
     }
 }
 
-fn rollback_stops_writer(conn: &Connection, stopped: &tokio::sync::watch::Sender<bool>) -> bool {
-    let _ = conn.execute_batch("ROLLBACK");
+fn rollback_stops_writer(conn: &Connection, stopped: &WriterStop, step: &str) -> bool {
+    let rollback = conn.execute_batch("ROLLBACK");
     if conn.is_autocommit() {
         return false;
     }
-    signal_writer_stop(stopped);
+    let class = rollback.err().and_then(|error| error.sqlite_error_code());
+    signal_writer_stop(stopped, step, class);
     true
 }
 
@@ -1278,7 +1287,7 @@ fn writer_loop(
     mut compaction: Compaction,
     stopped: &tokio::sync::watch::Sender<bool>,
 ) {
-    let _stop_on_panic = StopOnPanic(stopped);
+    let mut stop_on_panic = StopOnPanic(stopped, None);
     let mut last_pruned = None;
     // A job that must run alone and arrived while a batch was collecting:
     // it starts the next batch.
@@ -1334,7 +1343,7 @@ fn writer_loop(
                 [now.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
             )
         {
-            if rollback_stops_writer(conn, stopped) {
+            if rollback_stops_writer(conn, stopped, "key_prune_rollback") {
                 break;
             }
             for job in batch {
@@ -1352,7 +1361,7 @@ fn writer_loop(
         let pruned = match pruning {
             Ok(events) => events,
             Err(error) => {
-                if rollback_stops_writer(conn, stopped) {
+                if rollback_stops_writer(conn, stopped, "inbox_prune_rollback") {
                     break;
                 }
                 for job in batch {
@@ -1361,7 +1370,7 @@ fn writer_loop(
                 continue;
             }
         };
-        let mut replies = Vec::with_capacity(batch.len());
+        let mut replies = VecDeque::with_capacity(batch.len());
         let mut fatal: Option<String> = None;
         for job in batch {
             let result = if let Some(error) = &fatal {
@@ -1385,10 +1394,10 @@ fn writer_loop(
                     result
                 }
             };
-            replies.push((job.reply, result));
+            replies.push_back((job.reply, result));
         }
         if let Some(error) = fatal {
-            if rollback_stops_writer(conn, stopped) {
+            if rollback_stops_writer(conn, stopped, "savepoint_rollback") {
                 break;
             }
             for (reply, _) in replies {
@@ -1573,6 +1582,12 @@ fn writer_loop(
                 )
             });
         let may_have_committed = committed.is_ok() || unknown;
+        // The panic guard reports an unknown outcome for each pending reply.
+        let replies = if may_have_committed {
+            stop_on_panic.1.insert(replies)
+        } else {
+            &mut replies
+        };
         // The counters before the watches settle: a reader that a settled
         // watch wakes sees the outcome of this batch's redaction.
         if redacting {
@@ -1637,8 +1652,8 @@ fn writer_loop(
                 // Exact for each job of the batch: only this thread raises
                 // `started`, and a redacting job runs alone in its batch.
                 let generation = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
-                for (reply, mut result) in replies {
-                    if let Ok(outcome) = &mut result {
+                while let Some((_, result)) = replies.front_mut() {
+                    if let Ok(outcome) = result {
                         outcome.generation = generation;
                         for event in &outcome.inbox_events {
                             let _ = inbox_feed.send(FeedMessage::Event(Arc::clone(event)));
@@ -1647,7 +1662,9 @@ fn writer_loop(
                             let _ = feed.send(FeedMessage::Event(Arc::clone(event)));
                         }
                     }
-                    let _ = reply.send(result);
+                    if let Some((reply, result)) = replies.pop_front() {
+                        let _ = reply.send(result);
+                    }
                 }
                 if redacting {
                     truncate.run(conn);
@@ -1656,6 +1673,7 @@ fn writer_loop(
                 }
             }
             Err(error) => {
+                let class = error.sqlite_error_code();
                 let error = if unknown {
                     let _ = feed.send(FeedMessage::Resync);
                     let _ = inbox_feed.send(FeedMessage::Resync);
@@ -1664,9 +1682,9 @@ fn writer_loop(
                     StoreError::Unavailable(error.to_string())
                 };
                 if transaction_open {
-                    signal_writer_stop(stopped);
+                    signal_writer_stop(stopped, "commit", class);
                 }
-                for (reply, _) in replies {
+                while let Some((reply, _)) = replies.pop_front() {
                     let _ = reply.send(Err(error.clone()));
                 }
                 if transaction_open {
@@ -2286,6 +2304,7 @@ pub mod test_support {
     pub enum CommitFault {
         OpenTransaction,
         OpenItemTransaction,
+        PanicBeforeCommit,
         IoAfterCommit,
         Full,
     }
@@ -2309,6 +2328,7 @@ pub mod test_support {
                     conn.execute_batch("COMMIT")?;
                     ffi::SQLITE_IOERR_FSYNC
                 }
+                Self::PanicBeforeCommit => panic!("stop before the commit"),
                 Self::Full => ffi::SQLITE_FULL,
             };
             Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))

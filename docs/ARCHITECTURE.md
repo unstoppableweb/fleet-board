@@ -4496,6 +4496,8 @@ One database file `$BOARD_HOME/board.db`.
   any events and inbox notices that the database stored.
 - The same stop applies if a rollback during pruning or savepoint cleanup
   leaves the transaction open, or if the writer panics.
+  If a panic interrupts replies after a successful `COMMIT`, each write in
+  that transaction with no reply reports `WriteOutcomeUnknown`.
 - **Reads** run on a small pool of read-only connections (default 5) via
   `spawn_blocking`; each snapshot read is one read transaction (consistent
   with the cursor it returns).
