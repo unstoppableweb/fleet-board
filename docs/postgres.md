@@ -94,6 +94,13 @@ setup, revoke it first:
 REVOKE UPDATE ON SCHEMA.deliveries FROM RUNTIME;
 ```
 
+The script only adds grants. If the runtime role has `DELETE` on `comments`,
+revoke it in the same transaction.
+
+```sql
+REVOKE DELETE ON SCHEMA.comments FROM RUNTIME;
+```
+
 Then run `\i runtime-grants.sql` in the same session, and commit if all
 statements succeed. After the commit,
 `has_column_privilege('RUNTIME', 'SCHEMA.deliveries', 'state', 'UPDATE')`

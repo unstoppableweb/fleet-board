@@ -39,7 +39,8 @@ and existing rows.
 
 After each migration, print the runtime table grants with
 `boardd migrate --database-schema SCHEMA --print-grants ROLE`. Apply the
-printed SQL as the schema owner.
+printed SQL as the schema owner. For older push delivery setups, see the
+`REVOKE` step in [Runtime table grants](../../docs/postgres.md#runtime-table-grants).
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each

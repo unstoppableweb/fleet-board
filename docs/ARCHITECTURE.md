@@ -6287,7 +6287,8 @@ environment. The runbook is [`postgres.md`](postgres.md).
 
 `boardd migrate --database-schema NAME --print-grants ROLE` prints the
 runtime table grants to stdout without a database connection. After
-migration, apply the printed SQL as the schema owner.
+migration, apply the printed SQL as the schema owner. For older push delivery
+setups, see the `REVOKE` step in [Runtime table grants](postgres.md#runtime-table-grants).
 
 The workspace lock (`lock.rs`) is a session-level advisory lock on one
 64-bit key: the first 8 bytes of a SHA-256 hash of a fixed domain text
@@ -6380,6 +6381,11 @@ Scoped replay lookup checks credentials against the later of the request
 timestamp and the store host clock in its read transaction.
 Expected slug and status-name conflicts are refused before the write, so
 the server never logs the refused row.
+
+If the PostgreSQL membership check after a refused hosted write returns a
+retryable error, the caller receives that error. If the check returns
+another database error, the caller receives `slug_taken` for a reserved
+slug and `not_found` for each other refusal that names a board.
 
 A read with no live reader reconnects an empty slot. At most five reader
 attempts run at once, and polls reconnect at most two slots. The attempt
