@@ -60,13 +60,7 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   /** The agent the user moved to (arrow keys, the pointer); null: the first row. */
   const [activeId, setActiveId] = createSignal<string | null>(null);
   /** An Enter or Tab pressed before the member ranking was final: it picks once the read has ended, if the user did nothing else meanwhile. */
-  let waiting = false;
-  /** Goes up on every user event in the field: a key, an input, a click, a change of the selection, a pointer move over a row. */
-  let touched = 0;
-  /** The touch counter when the waiting key was queued. */
-  let queuedAt = 0;
-  /** Typing was the last thing to move the caret: the next selection event is its own, not a change of the user's. */
-  let typed = false;
+  let queued: (() => boolean) | null = null;
   /** An editing session: from the first `@` until the field loses focus or a pick ends it. */
   const [session, setSession] = createSignal(false);
   const suggestions = createMemo((): Agent[] => {
@@ -119,7 +113,7 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     if (q === null || before === null || before.start !== q.start) setActiveId(null);
   };
   const close = (): void => {
-    waiting = false;
+    queued = null;
     setQuery(null);
     setSession(false);
   };
@@ -145,9 +139,10 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   // The waiting key takes the first row of the ranked list once the member read has ended, if the user did nothing in the field since and the read did not fail.
   createEffect(
     on(members.state, (read) => {
-      if (read === "pending" || !waiting) return;
-      waiting = false;
-      if (read === "failed" || touched !== queuedAt || !unchanged()) return;
+      const sameSelection = queued;
+      if (read === "pending" || sameSelection === null) return;
+      queued = null;
+      if (read === "failed" || !sameSelection() || !unchanged()) return;
       pick(suggestions()[0]);
     }),
   );
@@ -155,7 +150,7 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   // (`Event`: the field is a textarea or an input, whose listener types differ.)
   const onKeyDown = (event: Event): void => {
     const e = event as KeyboardEvent;
-    if (!MODIFIER_KEYS.has(e.key)) touched += 1;
+    if (!MODIFIER_KEYS.has(e.key)) queued = null;
     // A key the input method handles (key code 229) is counted above and goes no further.
     if (!open() || e.isComposing || e.keyCode === 229) return;
     const count = suggestions().length;
@@ -172,8 +167,11 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
         if (!unchanged()) return;
         // Before the member ranking is final the first row is not settled: the key waits for it, unless the user moved to a row.
         if (members.state() === "pending" && chosen() === null) {
-          waiting = true;
-          queuedAt = touched;
+          const value = field.value;
+          const start = field.selectionStart;
+          const end = field.selectionEnd;
+          queued = () => field.value === value && field.selectionStart === start &&
+            field.selectionEnd === end && document.activeElement === field;
         } else pick(suggestions()[selected()]);
         break;
       case "Escape":
@@ -186,25 +184,18 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     e.preventDefault();
     e.stopPropagation();
   };
-  /** A click: it counts as an action of the user's, and the text is read again. */
+  /** Typing or clicking cancels the queued pick and re-reads the text. */
   const touch = (): void => {
-    touched += 1;
+    queued = null;
     update();
   };
   const onKeyUp = (e: Event): void => {
     if (CARET_KEYS.has((e as KeyboardEvent).key)) update();
   };
   const onSelection = (): void => {
-    if (document.activeElement !== field) return;
-    if (typed) typed = false;
-    else touched += 1;
+    if (queued && !queued()) queued = null;
   };
-  const onInput = (): void => {
-    typed = true;
-    touched += 1;
-    update();
-  };
-  field.addEventListener("input", onInput);
+  field.addEventListener("input", touch);
   field.addEventListener("keydown", onKeyDown);
   field.addEventListener("keyup", onKeyUp);
   field.addEventListener("click", touch);
@@ -212,7 +203,7 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   field.addEventListener("blur", close);
   document.addEventListener("selectionchange", onSelection);
   onCleanup(() => {
-    field.removeEventListener("input", onInput);
+    field.removeEventListener("input", touch);
     field.removeEventListener("keydown", onKeyDown);
     field.removeEventListener("keyup", onKeyUp);
     field.removeEventListener("click", touch);
@@ -246,7 +237,7 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
               }}
               // A real pointer move chooses a row; a pointer that rests where the list opens does not.
               onMouseMove={() => {
-                touched += 1;
+                queued = null;
                 setActiveId(agent.id);
               }}
             >
