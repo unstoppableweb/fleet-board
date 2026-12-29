@@ -45,7 +45,9 @@ export interface RowFields {
 }
 
 /** Filters composed row fields together with space separators between adjacent fields. */
-export function composeRowFields(input: RowFields & { number: number }): RowFields {
+export function composeRowFields(raw: RowFields & { number: number }): RowFields {
+  const [note, , title] = raw.note ? redactParts([raw.note, " ", raw.title]) : [];
+  const input = raw.note ? { ...raw, note, title: title ?? "" } : raw;
   const parts: string[] = [];
   const push = (text?: string): number => {
     if (text === undefined || text === "") return -1;
@@ -261,15 +263,22 @@ export function GroupedRows<Row>(props: {
                 get rows() { return current().rows; },
                 get count() { return current().count; },
               };
+              const name = createMemo(() => {
+                for (const item of group.rows) {
+                  const [masked = group.name] = redactParts([group.name, " ", props.card(item)?.title ?? ""]);
+                  if (masked !== group.name) return masked;
+                }
+                return redactText(group.name);
+              });
               return (
-                <section class="grouped" data-testid="grouped-group" data-status={statusId} aria-label={redactText(group.name)}>
+                <section class="grouped" data-testid="grouped-group" data-status={statusId} aria-label={name()}>
                   <h3 class="grouped-head">
                     <button type="button" class="grouped-toggle" data-testid="grouped-toggle" aria-expanded={!closed().has(statusId)} onClick={() => toggle(statusId)}>
                       <span class="grouped-chevron">
                         <ChevronDownIcon />
                       </span>
                       <StatusGlyph category={group.category} color={group.color} />
-                      <span class="grouped-name">{redactText(group.name)}</span>
+                      <span class="grouped-name">{name()}</span>
                       {" "}
                       <span class="grouped-count" data-testid="grouped-count">
                         {group.count ?? group.rows.length}

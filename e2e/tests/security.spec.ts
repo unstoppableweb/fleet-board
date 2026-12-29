@@ -3292,7 +3292,11 @@ test("unified board names and list row links redact token-shaped text", async ({
     await rpc(state, "create_status", { board: slug, kind: "task", name: statusName, category: "queued" });
     const statusTitleTask = await createTask(state, slug, statusTitle, { status: statusName });
     const statusTitleRow = page.locator(`a.grouped-row[data-task="${statusTitleTask.item.id}"]`);
-    await expect(statusTitleRow).toHaveAccessibleName(/Row title Status bat_/);
+    await page.clock.setFixedTime(statusTitleTask.item.updated_at);
+    const maskedStatus = "Status bat_…";
+    const maskedRow = (name: string) => statusTitleRow.and(page.getByRole("link", { name, exact: true }));
+    await expect.soft(maskedRow(`${slug} #${statusTitleTask.item.number} Row title ${maskedStatus} just now`)).toHaveCount(1);
+    await expect.soft(statusTitleRow.getByTestId("status-note").and(page.locator(`[title="${maskedStatus}"]`))).toHaveCount(1);
 
     // Board List puts the custom status before the title in the shared row.
     // Open List directly; the cards from the earlier checks do not render.
@@ -3301,8 +3305,10 @@ test("unified board names and list row links redact token-shaped text", async ({
     await expect(statusTitleRow).toBeVisible();
     const wrappedName = page.getByRole("link", { name: `${statusName} ${statusTitle}` });
     expect(await statusTitleRow.and(wrappedName).count(), "The row link name contains a wrapped value").toBe(0);
-    const maskedName = page.getByRole("link", { name: "Status bat_… Row title" });
-    await expect(statusTitleRow.and(maskedName)).toHaveCount(1);
+    await expect(maskedRow(`#${statusTitleTask.item.number} ${maskedStatus} Row title just now`)).toHaveCount(1);
+    const group = page.locator(`[data-testid="grouped-group"][data-status="${statusTitleTask.item.status_id}"]`);
+    await expect.soft(group.and(page.getByRole("region", { name: maskedStatus, exact: true }))).toHaveCount(1);
+    await showsText(group.locator(".grouped-name"), maskedStatus, "equals", "masked group heading");
 
     await flagsArrived(page, hits);
     expect(hits.filter((where) => where !== "value of input"), "no backstop hit outside the search field").toEqual([]);
