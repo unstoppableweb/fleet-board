@@ -4559,6 +4559,9 @@ async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle()
     let reader = fixture_actor(&store, "redaction-reader", 12, 10).await?;
     let reader = reader.id().ok_or("missing reader")?;
     let board = scoped_fixture_board(&store, &admin, "redacted").await?;
+    store
+        .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+        .await?;
     let input = task_input(board, "Deleted")?;
     let item = store.create_item(&admin, input, None).await?.value.item.id;
     let scope = VisibilityScope::hosted(reader, vec![], Items(vec![item]));

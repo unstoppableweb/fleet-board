@@ -374,10 +374,12 @@ messages and enforces ownership.
   decides again; it waits for one or more rollbacks within one budget and
   hands off no frame past it. Every hosted RPC request registers a watch
   before it runs (reads, keyed replays, first-run writes, uploads): on the
-  agent, its grants and item moves or deletes on readable boards. Board
-  metadata reads watch only the named board. Reads confined to
-  one stable item id watch only that item's moves and deletes, plus all
-  grants. A hosted write registers before dispatch, including a keyed
+  agent, its grants and item moves or deletes on readable boards.
+  Board metadata reads watch the caller's grant on the named board.
+  A read confined to one stable item ID watches all of the caller's grants.
+  It also watches that item's moves from readable boards and deletes on those
+  boards.
+  A hosted write registers before dispatch, including a keyed
   replay and an upload. The writer records pending changes by grant and
   item. The reply selects the watches for its result. This includes
   changes during the store call, even when the store selects the task.
@@ -4427,7 +4429,11 @@ fn feed(&self) -> EventFeed;
      to an active member;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
      consistent with;
-  9. read watches (`watch_visibility`): an `AllItemMoves` watch with no
+  9. read watches (`watch_visibility`): a grant-only watch ends when the
+     store revokes the caller's credential or ends a grant in scope.
+     Deleting a board ends a grant-only watch if it removes a watched grant.
+     An `Items` watch follows the specified items' moves from readable
+     boards and deletes on those boards. An `AllItemMoves` watch with no
      named boards ends with a move off, or a delete on, a board that its
      agent reads when the change commits; with named boards, with a move
      off or a delete on one of them, or a delete of one of them. A change
