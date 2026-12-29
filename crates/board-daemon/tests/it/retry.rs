@@ -2101,6 +2101,41 @@ async fn test_actor(store: &dyn Store) -> TestResult<ActorRef> {
     })
 }
 
+#[tokio::test]
+async fn favorites_report_an_unsupported_store() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("board.db");
+    let store = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    let actor = test_actor(store.as_ref()).await?;
+    let store = GateStore::around(store);
+    assert!(!store.supports_favorites());
+    let board = Board::new(Arc::new(store), meta());
+    for (method, params) in [
+        ("favorite", json!({"item":"web#1"})),
+        ("unfavorite", json!({"item":"web#1"})),
+        ("list_favorites", json!({})),
+        ("parse_filter", json!({"text":"favorite:me"})),
+    ] {
+        let error = board
+            .dispatch(request(json!({"method":method,"params":params}))?, &actor)
+            .await
+            .expect_err(method);
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert_eq!(error.code.http_status(), 501);
+        assert!(!error.retryable);
+        assert_eq!(
+            error.details,
+            Some(json!({"reason":board_protocol::STORE_UNSUPPORTED})),
+            "{method}"
+        );
+        assert_eq!(
+            error.message,
+            "the favorites API is not supported by this store"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_token() -> TestResult
 {

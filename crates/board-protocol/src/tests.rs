@@ -2608,8 +2608,8 @@ fn results() -> Vec<(String, Value)> {
         (
             "list_favorites",
             round_trip(&ListFavoritesResult {
-                items: vec![ItemId::Project(project_id())],
-                next: Some(PageToken(project_id().to_string())),
+                items: vec![ItemId::Task(task_id())],
+                next: Some(PageToken(task_id().to_string())),
                 inbox_cursor: private_cursor,
             }),
         ),

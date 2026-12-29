@@ -2806,9 +2806,7 @@ impl Board {
         if self.store.supports_favorites() {
             Ok(())
         } else {
-            Err(ApiError::unsupported(
-                "favorites are not supported by this store",
-            ))
+            Err(ApiError::store_unsupported("the favorites API"))
         }
     }
 
