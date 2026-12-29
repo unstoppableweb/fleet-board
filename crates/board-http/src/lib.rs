@@ -2250,9 +2250,14 @@ async fn dispatch_checked(
                 Some(committed(ReplyKind::FirstRunReadMessages))
             }
             Err(error) if hosted && (membership.is_some() || error.outcome_is_unknown()) => {
+                // The fixed board error has no stored text. Its watches remain active.
+                let board_not_found = error.code == board_protocol::ErrorCode::NotFound
+                    && error.message == "board not found"
+                    && error.details.is_none()
+                    && !error.retryable;
                 Some(check(
                     ReplyKind::scoped_error(error),
-                    Some(generation),
+                    (!board_not_found).then_some(generation),
                     LastCheck::Credential,
                 ))
             }

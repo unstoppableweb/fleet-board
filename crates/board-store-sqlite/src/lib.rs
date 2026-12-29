@@ -523,7 +523,9 @@ impl ReadRevocation {
             (Self::Grant(id, board), Scope::Hosted { agent, boards, .. }) => {
                 id == agent && (boards.is_empty() || boards.contains(board))
             }
-            (Self::Board(id), Scope::Hosted { boards, .. }) => boards.contains(id),
+            (Self::Board(id), Scope::Hosted { boards, items, .. }) => {
+                !matches!(items, Items::BoardsOnly) && boards.contains(id)
+            }
             (
                 Self::PeerBoard { board, readers },
                 Scope::Hosted {
@@ -1031,8 +1033,7 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(ctx.clone(), false, db::authorize_write, f)
-            .await
+        self.write_job(ctx.clone(), false, f, None).await
     }
 
     /// A write that commits in a writer batch of its own (see [`Job::alone`]).
@@ -1044,16 +1045,15 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(ctx.clone(), true, db::authorize_write, f)
-            .await
+        self.write_job(ctx.clone(), true, f, None).await
     }
 
     async fn write_job<T>(
         &self,
         ctx: WriteCtx,
         alone: bool,
-        authorize: impl FnOnce(&Connection, &WriteCtx, Timestamp) -> Result<()> + Send + 'static,
         f: impl FnOnce(&mut db::Mutation<'_>) -> Result<T> + Send + 'static,
+        wiki_gate: Option<(BoardId, &'static str)>,
     ) -> Result<Written<T>>
     where
         T: Serialize + DeserializeOwned + Send + 'static,
@@ -1069,7 +1069,11 @@ impl SqliteStore {
         let (reply, receive) = oneshot::channel();
         let work = Box::new(move |conn: &Connection, admin_grants_only| {
             let now_at_write = ctx.now.max(writer_clock.now());
-            authorize(conn, &ctx, now_at_write)?;
+            if wiki_gate.is_some() {
+                db::authorize_actor(conn, &ctx.actor, now_at_write)?;
+            } else {
+                db::authorize_write(conn, &ctx, now_at_write)?;
+            }
             let hosted = match (&ctx.actor, &scope) {
                 (board_core::ActorRef::Agent { agent, .. }, scope) if admin_grants_only => {
                     let scope = scope
@@ -1080,6 +1084,12 @@ impl SqliteStore {
                 }
                 _ => None,
             };
+            if let Some((board, method)) = wiki_gate {
+                if let Some((gate, scope)) = &hosted {
+                    gate.authorize(scope)?;
+                }
+                wiki::authorize(conn, &ctx, board, method)?;
+            }
             let proof = if let Some((gate, scope)) = &hosted {
                 if let Some(stored) = gate.replay(&ctx, scope)? {
                     return Ok(Outcome {

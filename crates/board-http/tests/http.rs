@@ -9666,6 +9666,48 @@ async fn hosted_mcp_cancel_with_a_rotation_pending_at_its_body_read_takes_effect
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_rpc_and_mcp_board_deletion_keep_board_not_found() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let missing = board_core::BoardId::new().to_string();
+    let expected = json!({"code":"not_found","message":"board not found","retryable":false});
+    let params = |board: &str| json!({"board":board});
+    let rpc = |board: &str| json!({"method":"get_board","params":params(board)});
+    let mcp = |board: &str| mcp_call(1, "board_get", &params(board));
+
+    let board = fixture_id(&h.create_fixture_board("rpc-delete").await?, "board")?;
+    let delete = json!({"method":"delete_board","params":{"board":&board}});
+    for target in [&missing, &board] {
+        let (status, reply) = h.rpc_as(true, Some(&token), rpc(target)).await?;
+        assert_eq!(
+            (status, &reply["error"]),
+            (StatusCode::NOT_FOUND, &expected)
+        );
+    }
+    let call = h.rpc_as(true, Some(&token), rpc(&board));
+    let ((rpc_status, rpc_reply), deleted) = at_guard(&h, &gate, call, delete).await?;
+    assert_eq!(deleted, StatusCode::OK);
+
+    let board = fixture_id(&h.create_fixture_board("mcp-delete").await?, "board")?;
+    let delete = json!({"method":"delete_board","params":{"board":&board}});
+    for target in [&missing, &board] {
+        let reply = h.mcp(true, Some(&token), &mcp(target)).await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body["result"]["structuredContent"]["error"], expected);
+    }
+    let request = mcp(&board);
+    let call = h.mcp(true, Some(&token), &request);
+    let (reply, deleted) = at_guard(&h, &gate, call, delete).await?;
+    assert_eq!(deleted, StatusCode::OK);
+    assert_eq!(
+        (rpc_status, reply.status),
+        (StatusCode::NOT_FOUND, StatusCode::OK)
+    );
+    assert_eq!(rpc_reply["error"], expected);
+    assert_eq!(reply.body["result"]["structuredContent"]["error"], expected);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_write_replies_ignore_an_unrelated_item_delete() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
     let update = |id, title, key: Option<&str>| {

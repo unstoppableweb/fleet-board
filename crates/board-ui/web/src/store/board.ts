@@ -1734,7 +1734,7 @@ export class BoardStore {
       else card.milestone = { id: milestone.id, name: held.name };
     } else if (held === undefined || sourceSeq > held.seq) {
       this.milestoneState.set(milestone.id, { name: milestone.name, seq: sourceSeq });
-      this.applyMilestoneUpdate(milestone.id, milestone.name);
+      if (held?.name !== milestone.name) this.applyMilestoneUpdate(milestone.id, milestone.name);
     }
   }
 

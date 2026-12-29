@@ -4308,10 +4308,11 @@ describe("BoardStore milestone reconciliation", () => {
     expect(store.card(t2.id)?.milestone).toEqual({ id: m1, name: "Alpha 2" });
     expect(store.card(t3.id)?.milestone).toEqual({ id: m2, name: "Beta" });
 
-    store.applyEvent(event(boardA, 11, "item_updated", {
-      item: card(t1.id, todo, "a0", 2, { project_id: projectId, milestone: { id: m1, name: "Alpha" } }),
-    }));
-    expect(store.card(t1.id)?.milestone).toEqual({ id: m1, name: "Alpha 2" });
+    store.seedHeldCards(
+      [card(t1.id, todo, "a0", 2, { project_id: projectId, title: "Updated before rename", milestone: { id: m1, name: "Alpha" } })],
+      cursor(boardA, 11),
+    );
+    expect(store.card(t1.id)).toMatchObject({ version: 2, title: "Updated before rename", milestone: { id: m1, name: "Alpha 2" } });
 
     store.seedHeldCards(
       [card(t1.id, todo, "a0", 2, { project_id: projectId, comment_count: 4, milestone: { id: m1, name: "Alpha 3" } })],
@@ -4327,9 +4328,11 @@ describe("BoardStore milestone reconciliation", () => {
     expect(store.card(t2.id)?.milestone).toBeUndefined();
     expect(store.card(t3.id)?.milestone).toEqual({ id: m2, name: "Beta" });
 
-    store.applyEvent(event(boardA, 14, "item_updated", {
-      item: card(t1.id, todo, "a0", 3, { project_id: projectId, milestone: { id: m1, name: "Alpha 3" } }),
-    }));
+    store.seedHeldCards(
+      [card(t1.id, todo, "a0", 3, { project_id: projectId, title: "Updated before delete", milestone: { id: m1, name: "Alpha 3" } })],
+      cursor(boardA, 14),
+    );
+    expect(store.card(t1.id)).toMatchObject({ version: 3, title: "Updated before delete" });
     expect(store.card(t1.id)?.milestone).toBeUndefined();
 
     store.applyEvent(event(boardA, 16, "item_updated", {
@@ -4389,5 +4392,25 @@ describe("BoardStore milestone reconciliation", () => {
     );
     expect(store.card(t1.id)?.milestone).toEqual({ id: m1, name: "Alpha 3" });
     expect(store.card(t2.id)?.milestone).toEqual({ id: m1, name: "Alpha 3" });
+  });
+
+  it("advances milestone seq without scanning held cards when the name is unchanged", () => {
+    const store = new BoardStore();
+    const t1 = card("tsk_1", todo, "a0", 1, { project_id: projectId, milestone: { id: m1, name: "Alpha" } });
+    const t2 = card("tsk_2", todo, "b0", 1, { project_id: projectId, milestone: { id: m1, name: "Alpha" } });
+    store.applySnapshot(snapshot(boardA, 10, [{ status: status(todo, 0), items: [t1, t2], total: 2 }]));
+
+    const scan = vi.spyOn(store as unknown as { applyMilestoneUpdate: (id: string, name: string | null) => void }, "applyMilestoneUpdate");
+    store.applyEvent(event(boardA, 12, "item_updated", {
+      item: card(t1.id, todo, "a0", 2, { project_id: projectId, title: "Edited", milestone: { id: m1, name: "Alpha" } }),
+    }));
+    expect(scan).not.toHaveBeenCalled();
+
+    store.seedHeldCards(
+      [card(t1.id, todo, "a0", 3, { project_id: projectId, title: "Delayed", milestone: { id: m1, name: "Older" } })],
+      cursor(boardA, 11),
+    );
+    expect(store.card(t1.id)).toMatchObject({ version: 3, title: "Delayed", milestone: { id: m1, name: "Alpha" } });
+    expect(scan).not.toHaveBeenCalled();
   });
 });

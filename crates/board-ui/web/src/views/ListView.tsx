@@ -223,6 +223,7 @@ export function GroupedList(props: {
       {props.empty}
       <GroupedRows
         testid="list-view"
+        milestones
         groups={visible()}
         card={props.card}
         label={props.label}

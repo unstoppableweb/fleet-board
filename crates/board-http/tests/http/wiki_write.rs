@@ -376,6 +376,63 @@ async fn hosted_wiki_writes_require_board_membership() -> TestResult {
     harness.finish().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_wiki_board_deletion_checks_the_callers_grant() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let bearer = format!("Bearer {token}");
+    let send = |request: Builder| async {
+        h.uds(
+            request
+                .header("Authorization", &bearer)
+                .body(Full::new(Bytes::from_static(b"note")))?,
+        )
+        .await
+    };
+    let missing = board_core::BoardId::new().to_string();
+    let expected = reply(
+        send(create(&missing, "page.md")).await?,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    assert_eq!(
+        expected["error"],
+        json!({"code":"not_found","message":"board not found","retryable":false})
+    );
+
+    let board = fixture_id(&h.create_fixture_board("wiki-delete").await?, "board")?;
+    let delete = json!({"method":"delete_board","params":{"board":&board}});
+    let send_create = || send(create(&board, "page.md"));
+    assert_eq!(
+        reply(send_create().await?, StatusCode::NOT_FOUND).await?,
+        expected
+    );
+    let (response, status) = at_guard(&h, &gate, send_create(), delete.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply(response, StatusCode::NOT_FOUND).await?, expected);
+    assert_eq!(
+        reply(send_create().await?, StatusCode::NOT_FOUND).await?,
+        expected
+    );
+
+    let board = fixture_id(
+        &h.create_fixture_board("wiki-delete-member").await?,
+        "board",
+    )?;
+    h.fixture_membership("add_member", &board, "event-reader")
+        .await?;
+    let page = board_core::id::WikiPageId::new().to_string();
+    let send_edit = || send(edit(&board, "replace", &page, 1));
+    reply(send_edit().await?, StatusCode::NOT_FOUND).await?;
+    let delete = json!({"method":"delete_board","params":{"board":&board}});
+    let (response, status) = at_guard(&h, &gate, send_edit(), delete).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        reply(response, StatusCode::GONE).await?["error"]["code"],
+        "snapshot_required"
+    );
+    h.finish().await
+}
+
 async fn refuse_unfinished_upload(chunked: bool) -> TestResult {
     let harness = Harness::start().await?;
     let board = create_board(&harness, "wiki-early-limit").await?;

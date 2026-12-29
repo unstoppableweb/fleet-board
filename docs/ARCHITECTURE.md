@@ -3343,7 +3343,11 @@ generation right before they send:
   credential answer, then the retryable `unavailable`; a keyed replay 410
   `snapshot_required` for a changed access and read-first for a delete or
   a passed deadline; a download 410; an error that names protected state
-  a data-free 410. At a passed deadline, a read, a wait, a poll or a
+  a data-free 410. A board delete ends a grant-only watch for a caller
+  whose grant the delete removes. The fixed `board not found` error carries
+  no stored text. HTTP RPC and HTTP MCP check its credential and watches
+  without comparing the redaction generation.
+  At a passed deadline, a read, a wait, a poll or a
   cancel gets the retryable `unavailable`; a first-run write with board data
   or a keyed replay gets the read-first `unavailable` (`retryable: false`);
   a first-run `read_messages` gets `details.reread_ids`. A scoping read of
@@ -7048,13 +7052,13 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 169,410 B together
-  (169,310 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 169,426 B together
+  (169,326 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   The item panel preloads its store, controller and thread state as the
   static `itemState.js` chunk.
   Two more budgets guard growth: each lazy chunk stays within 40,960 B,
-  and the total JS and CSS stays at or below 397,666 B (about 388.3 KB)
+  and the total JS and CSS stays at or below 397,541 B (about 388.2 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

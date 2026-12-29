@@ -89,6 +89,7 @@ export function GroupedRows<Row>(props: {
   board?: (card: ItemCard) => { slug: string; name: string; icon?: string; color?: string } | undefined;
   status?: (card: ItemCard) => { name: string; color?: string | undefined; note?: string | undefined } | undefined;
   testid?: string;
+  milestones?: boolean;
   closed?: ReadonlySet<string>;
   onToggle?: (closed: ReadonlySet<string>) => void;
   onSelect?: (card: ItemCard) => void;
@@ -132,7 +133,7 @@ export function GroupedRows<Row>(props: {
               statusLabel: st?.note ? undefined : st?.name ?? group.name,
               title: c.title,
               note: st?.note,
-              milestone: c.milestone?.name,
+              milestone: props.milestones ? c.milestone?.name : undefined,
               labels,
               owner: c.owner ? `@${c.owner.name}` : undefined,
               progress: c.kind === "project" ? `${c.open_task_count ?? 0}/${c.task_count ?? 0} open` : undefined,

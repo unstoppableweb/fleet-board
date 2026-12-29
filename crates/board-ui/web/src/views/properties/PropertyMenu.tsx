@@ -358,7 +358,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
     let closed = false;
     const abort = new AbortController();
     const close = (): void => {
-      if (closed) return;
+      if (closed || p.saving) return;
       closed = true;
       abort.abort();
       p.closed();

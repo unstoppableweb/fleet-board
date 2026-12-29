@@ -119,10 +119,9 @@ fn exists(c: &mut Conn<'_, '_>, table: &str, id: &str) -> Result<bool> {
     c.flag(&sql, &[&id])
 }
 
-/// What a refused write tells a member about a board it cannot see, as in
-/// the SQLite store: a reserved slug is only taken, and a board conflict is
-/// a missing item. A failed membership check (an aborted transaction too)
-/// hides the board as well.
+/// Filters a write refusal by board membership. Retryable errors from
+/// the check go to the caller. Other check failures give a generic reply,
+/// including checks in an aborted transaction.
 pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) -> StoreError {
     let board = match &error {
         StoreError::Conflict(ConflictReason::StorageFull { limit, .. }) => {
@@ -211,6 +210,14 @@ pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) ->
     };
     match (ops::require_member(c, board, member), error) {
         (Ok(()), error) => error,
+        (
+            Err(
+                check @ (StoreError::Unavailable(_)
+                | StoreError::QueryBusy(_)
+                | StoreError::QueryBudget(_)),
+            ),
+            _,
+        ) => check,
         (Err(_), StoreError::Conflict(ConflictReason::SlugReserved { .. })) => {
             StoreError::Conflict(ConflictReason::SlugTaken)
         }

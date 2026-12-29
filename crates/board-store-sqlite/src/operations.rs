@@ -5105,7 +5105,7 @@ impl Store for SqliteStore {
     async fn delete_board(&self, ctx: &WriteCtx, id: BoardId) -> Result<Written<u64>> {
         // A delete removes text: it runs alone in its
         // writer batch, as a comment delete does.
-        self.write_job(ctx.clone(), true, db::authorize_write, move |m| {
+        self.write_alone(ctx, move |m| {
             let _: Board = db::one(m.conn, "boards", id, "board")?;
             m.require_admin(id)?;
             crate::wiki::require_empty(m.conn, id)?;
@@ -8317,8 +8317,8 @@ impl Store for SqliteStore {
         self.write_job(
             ctx,
             false,
-            move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.create", now),
             move |m| crate::wiki::create(m, board, path, &markdown, limits),
+            Some((board, "wiki.create")),
         )
         .await
     }
@@ -8340,7 +8340,6 @@ impl Store for SqliteStore {
         self.write_job(
             ctx,
             false,
-            move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.update", now),
             move |mutation| {
                 crate::wiki::edit(
                     mutation,
@@ -8351,6 +8350,7 @@ impl Store for SqliteStore {
                     limits,
                 )
             },
+            Some((board, "wiki.update")),
         )
         .await
     }
@@ -8372,7 +8372,6 @@ impl Store for SqliteStore {
         self.write_job(
             ctx,
             false,
-            move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.append", now),
             move |mutation| {
                 crate::wiki::edit(
                     mutation,
@@ -8383,6 +8382,7 @@ impl Store for SqliteStore {
                     limits,
                 )
             },
+            Some((board, "wiki.append")),
         )
         .await
     }

@@ -502,6 +502,39 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
         Ok::<_, StoreError>(())
     })
     .await?;
+    let outsider_id = outsider.actor.id().ok_or(StoreError::Unauthorized)?;
+    let before_refusals = store.head().await?;
+    for target in [board, BoardId::new()] {
+        let scope = || Target::Board(board_core::BoardRef::Id(target));
+        let create = run(
+            outsider_id,
+            "wiki.create",
+            scope(),
+            store.create_wiki_page(&outsider, target, path.clone(), "new".into(), limits),
+        )
+        .await;
+        let update = run(
+            outsider_id,
+            "wiki.update",
+            scope(),
+            store.update_wiki_page(&outsider, target, head.id, 1, "new".into(), limits),
+        )
+        .await;
+        let append = run(
+            outsider_id,
+            "wiki.append",
+            scope(),
+            store.append_wiki_page(&outsider, target, head.id, 1, "new".into(), limits),
+        )
+        .await;
+        for (method, result) in [("create", create), ("update", update), ("append", append)] {
+            assert!(
+                matches!(result, Err(StoreError::NotFound { what: "board" })),
+                "{method}: {result:?}"
+            );
+        }
+    }
+    assert_eq!(store.head().await?, before_refusals);
     assert!(matches!(
         store
             .read_wiki_page(&outsider.actor, board, &path, outsider.now)

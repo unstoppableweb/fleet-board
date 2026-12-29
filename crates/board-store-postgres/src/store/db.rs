@@ -560,7 +560,7 @@ pub(super) fn write_once<T: Serialize>(
         &Recovery,
     ),
     test_clock: impl FnOnce() -> Option<Timestamp>,
-    gate: impl FnOnce(&mut Conn<'_, '_>, &WriteCtx, Timestamp) -> Result<()>,
+    wiki_gate: Option<(BoardId, &str)>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome, JobError> {
     let mut tx = client
@@ -588,11 +588,16 @@ pub(super) fn write_once<T: Serialize>(
         }
         _ => None,
     };
-    if let Err(err) = gate(&mut c, ctx, now_at_write) {
-        return Err(JobError::Known(match hosted {
-            Some((member, _)) => hosted::error(&mut c, member, err),
-            None => err,
-        }));
+    if let Some((board, method)) = wiki_gate {
+        if let Some((member, scope)) = hosted {
+            hosted::authorize(&mut c, member, scope)?;
+        }
+        super::ops::wiki::authorize_write_gate(&mut c, ctx, board, method).map_err(|err| {
+            match hosted {
+                Some((member, _)) => hosted::error(&mut c, member, err),
+                None => err,
+            }
+        })?;
     }
     let replayed = match hosted {
         Some((member, scope)) => {

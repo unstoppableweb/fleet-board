@@ -1228,8 +1228,9 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     });
   };
   const milestonesEnabled = (): boolean => props.features?.includes(PROJECT_MILESTONES_FEATURE) ?? false;
+  const milestoneWritable = (): boolean => props.member() === true && !props.membershipFailed && !blocked();
   const setMilestone = (id: MilestoneId | null, expectedProject?: string): void => {
-    if (disabled()) return;
+    if (disabled() || !milestoneWritable()) return;
     const projectId = expectedProject ?? card().project_id;
     if (!projectId || card().project_id !== projectId) return closePicker();
     if ((card().milestone?.id ?? null) === id) return closePicker();
@@ -1303,7 +1304,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   type RowKind = PropertyRow | "subscription-level";
   const menuBlocked = (kind: RowKind): boolean => disabled()
     || (kind === "estimate" && !estimatesOn(scale()))
-    || (kind === "milestone" && (!milestonesEnabled() || !card().project_id));
+    || (kind === "milestone" && (!milestonesEnabled() || !card().project_id || !milestoneWritable()));
   const buttons: Partial<Record<RowKind, HTMLElement>> = {};
   let opening = 0;
   const closePicker = (): void => {
@@ -1388,7 +1389,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     const open = menu();
     return writeBlocked()
       || (open?.kind === "estimate" && !estimatesOn(scale()))
-      || (open?.kind === "milestone" && (!milestonesEnabled() || !card().project_id || card().project_id !== open.project))
+      || (open?.kind === "milestone" && (!milestonesEnabled() || !card().project_id || card().project_id !== open.project || !milestoneWritable()))
       || (open?.kind === "subscription-level" && (open.subscriber === undefined ? props.self === null || subscribed() || owning() : !subscribers().includes(open.subscriber)));
   };
   keepFocusOnChange(overlayBlocked, (element) => {
@@ -1442,9 +1443,9 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const boardRow = (): JSX.Element => <PropertyValue icon={() => boardMark(props.board())} text={boardName()} />;
   const dueRow = (): JSX.Element => <PropertyValue icon={CalendarIcon} text={dueText()} />;
   const subscriberUnavailable = () => props.agents() === undefined;
-  const PropButton = (b: { kind: PropertyRow; label: string; testid: string; unset?: boolean; disabled?: boolean; children: JSX.Element }): JSX.Element => (
+  const PropButton = (b: { kind: PropertyRow; label: string; testid: string; unset?: boolean; disabled?: boolean; readOnly?: boolean; children: JSX.Element }): JSX.Element => (
     <>
-      <Show when={!writeBlocked()} fallback={
+      <Show when={!writeBlocked() && !b.readOnly} fallback={
         <Show when={b.kind !== "labels" && b.kind !== "project"}>
           <span class="prop-row" data-unset={b.unset || undefined} data-testid={b.testid} aria-label={b.label}>{b.children}</span>
         </Show>
@@ -1582,10 +1583,11 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               label={card().milestone ? redactText(`Milestone: ${card().milestone!.name}. Change milestone`) : "Milestone: No milestone. Set milestone"}
               testid="milestone-edit"
               unset={!card().milestone}
+              readOnly={!milestoneWritable()}
             >
               <PropertyValue
                 icon={() => MilestoneIcon(card().milestone !== undefined)}
-                text={card().milestone ? redactText(card().milestone!.name) : (writeBlocked() ? "No milestone" : "Set milestone")}
+                text={card().milestone ? redactText(card().milestone!.name) : (milestoneWritable() ? "Set milestone" : "No milestone")}
               />
             </PropButton>
           </section>
