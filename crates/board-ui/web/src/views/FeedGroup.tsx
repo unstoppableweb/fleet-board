@@ -9,7 +9,8 @@ import { netRows, type FeedGroup as Group, type GroupSlot, type NetRow } from ".
 import type { FeedEntry } from "../store/feed";
 import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
-import { ChevronDownIcon, ChevronRightIcon } from "../ui/icons";
+import { ChevronDownIcon } from "../ui/icons";
+import { ChevronRightIcon } from "../ui/panelIcons";
 import { uid } from "../ui/ids";
 import "../styles/feed-groups.css";
 

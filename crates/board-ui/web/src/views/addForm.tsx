@@ -6,7 +6,8 @@
 // back to the button, and never closes the panel under it (`data-draft` on the form).
 import { createRenderEffect, createSignal, Show, type Accessor, type JSX } from "solid-js";
 import { IconButton } from "../ui/Button";
-import { CloseIcon, PlusIcon } from "../ui/icons";
+import { CloseIcon } from "../ui/icons";
+import { PlusIcon } from "../ui/panelIcons";
 import { isComposing } from "../ui/layers";
 
 export interface AddForm {

@@ -21,21 +21,3 @@
   text-decoration: underline;
 }
 
-.rel-hint {
-  margin: var(--space-tight) 0 0;
-  font-size: var(--text-xs);
-  flex-basis: 100%;
-}
-
-.rel-form {
-  flex-wrap: wrap;
-}
-
-
-.rel-check {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-tight);
-  font-size: var(--text-xs);
-}
-

@@ -11,10 +11,12 @@ import { redactText } from "../safeLinks";
 import { registerShortcut } from "../ui/shortcuts";
 import { IconButton } from "../ui/Button";
 import { boardMark } from "./BoardMark";
-import { ChevronDownIcon, ChevronUpIcon, CloseIcon, MoreIcon } from "../ui/icons";
+import { ChevronDownIcon, CloseIcon, MoreIcon, svg } from "../ui/icons";
 import { dismissPending, type ItemAction } from "./itemActions";
 import "../styles/task-page.css";
 import { writeClipboard } from "../egress";
+
+const ChevronUpIcon = (): JSX.Element => svg(<path d="M3.5 10l4.5-4.5 4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />);
 
 /** The page's place in the view it came from: "3 / 89", and the items either side. */
 export interface PageSiblings {

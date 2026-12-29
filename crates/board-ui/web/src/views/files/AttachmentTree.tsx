@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { attachmentPath, type Attachment } from "../../api/types";
 import { redactText } from "../../safeLinks";
-import { ChevronRightIcon } from "../../ui/icons";
+import { ChevronRightIcon } from "../../ui/panelIcons";
 import { SearchField } from "../../ui/SearchField";
 import type { AttachmentsEnv } from "../Attachments";
 import type { AttachmentFocus } from "../AttachmentsSection";

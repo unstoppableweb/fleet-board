@@ -7062,8 +7062,10 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   tooltip overlay (`tooltipOverlay.tsx`, `place.ts`, and `tooltip.css`)
   loads on the first hover or keyboard focus intent while
   `aria-describedby` stays in the entry.
-  Per-chunk CSS: item-panel, activity, markdown, and
-  mentions rules load through `views/panelStyles.ts`. Inbox and create-form
+  Per-chunk CSS: item-panel, activity, markdown, mentions, and
+  relation-form rules load through `views/panelStyles.ts`. Rare menu and
+  panel line icons live in `ui/panelIcons.tsx` or their sole lazy view.
+  Inbox and create-form
   rules load through `views/sidePanelStyles.ts`, and board settings rules
   load directly with `BoardSettings.tsx`. The board empty-filter summary
   `NoMatches.tsx` also loads lazily. The Members list is lazy while the
@@ -7074,13 +7076,13 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 169,498 B together
-  (169,398 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 169,552 B together
+  (169,452 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   The item panel preloads its store, controller and thread state as the
   static `itemState.js` chunk.
   Two more budgets guard growth: each lazy chunk stays within 40,960 B,
-  and the total JS and CSS stays at or below 399,604 B (about 390.2 KB)
+  and the total JS and CSS stays at or below 399,917 B (about 390.5 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
