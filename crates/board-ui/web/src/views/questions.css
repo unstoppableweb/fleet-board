@@ -36,6 +36,7 @@
 
 .waiting-recipient {
   justify-self: start;
+  min-inline-size: 0;
   max-inline-size: 100%;
 }
 
