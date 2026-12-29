@@ -2064,8 +2064,11 @@ before replying (§9). The method is a read and writes no event.
 `favorites.v1` announces all three methods, `favorite:me` and the private
 `favorites_changed` event. A store without `supports_favorites()` omits the
 feature, methods and event kind. Direct calls and filters using the field
-return `unsupported` on that store. SQLite and PostgreSQL serve the
-methods, the filter and the private event.
+return `unsupported` with `details.reason: "store_unsupported"` on that store.
+SQLite and PostgreSQL serve the methods, the filter and the private event.
+
+The favorites params use `deny_unknown_fields`. A future optional parameter
+needs a new feature flag so clients send it only to daemons that accept it.
 
 - `favorite` and `unfavorite` take `{item: ItemRef}`. They return
   `MutationAck {cursor, replayed, inbox_cursor?}`. The board cursor does not
@@ -2903,6 +2906,7 @@ activity and is never reused:
 - `message_received`: the message without its body (id, sender, kind, topic,
   subject, ref, created_at);
 - `messages_read`: ids, so every session of the same agent stays in step;
+- `favorites_changed`: `{}`, visible only to the agent whose favorites changed;
 - `delivery_failed`: a channel and the message ids (§8.5);
 - `delivery_maybe_started`: a channel, the batch, the attempt and the
   message ids, when an attempt's process may have started (§8.5; feature

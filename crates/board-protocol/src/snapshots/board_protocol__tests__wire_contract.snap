@@ -6882,9 +6882,9 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "result": {
         "inbox_cursor": "dbs_00000000000000000000000000.9.01020304",
         "items": [
-          "prj_00000000000000000000000000"
+          "tsk_0000000000000000000000000g"
         ],
-        "next": "prj_00000000000000000000000000"
+        "next": "tsk_0000000000000000000000000g"
       }
     },
     "list_inbox": {
