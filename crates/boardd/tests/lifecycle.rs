@@ -1406,7 +1406,7 @@ async fn a_migrate_usage_error_prints_no_argument() -> TestResult {
     let url = sentinel_url(closed_port()?);
     let joined = format!("--database-url={url}");
     let bogus = format!("--bogus={url}");
-    let migrate_usage = "boardd: usage: boardd migrate --database-schema NAME [--database-sslmode MODE] [--database-ca-file PATH]; database credentials come from the environment, never from arguments\n";
+    let migrate_usage = "boardd: usage: boardd migrate --database-schema NAME [--database-sslmode MODE] [--database-ca-file PATH] [--print-grants ROLE]; database credentials come from the environment, never from arguments\n";
     let general_usage = "boardd: usage: boardd [OPTIONS] [COMMAND]; run boardd --help for the options; database credentials come from the environment, never from arguments\n";
     // (arguments, variable that holds the URL, expected stderr)
     let cases: Vec<(Vec<&str>, Option<&str>, &str)> = vec![

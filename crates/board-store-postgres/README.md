@@ -37,6 +37,10 @@ and existing rows.
 | `0014_project_milestones.sql` | Project milestones catalog (`project_milestones`), nullable `items.milestone_id` (`ON DELETE RESTRICT`), indexes, and integrity triggers, matching SQLite schema 51. |
 | `0015_project_appearance.sql` | Checks item JSON for the reserved `icon` and `color` keys and advances the stored format to 52. See the [downgrade procedure](../../docs/postgres.md#downgrade-from-version-15-to-version-14). |
 
+After each migration, print the runtime table grants with
+`boardd migrate --database-schema SCHEMA --print-grants ROLE`. Apply the
+printed SQL as the schema owner.
+
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
 private event in its transaction and publishes it in commit order.
