@@ -490,7 +490,7 @@ test("a member who is not an admin sees the settings read-only, and a promotion 
   const picker = page.getByRole("dialog", { name: "Board icon and color" });
   await expect(picker.getByRole("searchbox")).toBeFocused();
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("button", { name: "Icon and color", exact: true })).toBeFocused();
+  await expect(appearanceTrigger(page)).toBeFocused();
 });
 
 // An unknown role never leaves the page
@@ -781,7 +781,7 @@ test("manifest gaps: item.title_search without find_items turns title search off
   expect(findItemCalls).toEqual([]);
 });
 
-const appearanceTrigger = (page: Page) => page.getByRole("button", { name: "Icon and color", exact: true });
+const appearanceTrigger = (page: Page) => page.getByRole("button", { name: "Change icon and color", exact: true });
 const appearancePicker = (page: Page) => page.getByRole("dialog", { name: "Board icon and color" });
 
 const appearanceTest = test.extend<{ appearanceBoard: string }>({
