@@ -160,14 +160,15 @@ export function BoardView(props: {
   const sortedByActivity = (): boolean => ownerActivity && sortMode() === "activity";
   // Bumped by BoardFilterController.onChange so SolidJS memos re-read results.
   const [filterVersion, setFilterVersion] = createSignal(0);
+  const [filterLoadFailed, setFilterLoadFailed] = createSignal(false);
   const serverFilterEnabled = hasQueryFeature(props.client.manifest);
   let boardFilter: BoardFilterController | null = null;
-  let boardFilterLoad: Promise<BoardFilterController | null> | null = null;
+  let boardFilterLoad: Promise<void> | null = null;
   let viewDisposed = false;
-  const ensureBoardFilter = (): Promise<BoardFilterController | null> => {
-    if (boardFilter !== null) return Promise.resolve(boardFilter);
+  const ensureBoardFilter = (): void => {
     boardFilterLoad ??= import("../store/boardFilter").then(({ BoardFilterController: Ctrl }) => {
-      const ctrl = new Ctrl(
+      if (viewDisposed) return;
+      boardFilter = new Ctrl(
         props.client.rpc,
         () => store.board()?.id ?? props.boardId ?? props.slug,
         kind,
@@ -175,15 +176,12 @@ export function BoardView(props: {
         () => setFilterVersion((v) => v + 1),
         (msg) => notify(msg),
       );
-      if (viewDisposed) ctrl.dispose();
-      else boardFilter = ctrl;
-      return ctrl;
+      void boardFilter.setFilter(filters(), query());
+      setFilterLoadFailed(false);
     }).catch(() => {
       boardFilterLoad = null;
-      if (!viewDisposed) notify("Could not load server filter");
-      return null;
+      if (!viewDisposed) setFilterLoadFailed(true);
     });
-    return boardFilterLoad;
   };
   const drawer = createSignal<Drawer>(null);
   const [openDrawer, setDrawer] = drawer;
@@ -293,7 +291,7 @@ export function BoardView(props: {
     } : undefined,
     filterError: serverFilterEnabled ? (): string | null => {
       filterVersion();
-      return boardFilter?.error ?? null;
+      return filterLoadFailed() ? "load" : boardFilter?.error ?? null;
     } : undefined,
     filterLoading: serverFilterEnabled ? (status?: StatusId): boolean => {
       filterVersion();
@@ -573,11 +571,7 @@ export function BoardView(props: {
     const q = query();
     if (boardFilter !== null) {
       void boardFilter.setFilter(f, q);
-    } else if (filtering()) {
-      void ensureBoardFilter().then((ctrl) => {
-        if (ctrl !== null && !viewDisposed) void ctrl.setFilter(filters(), query());
-      });
-    }
+    } else if (filtering()) ensureBoardFilter();
   });
 
   // Opening an item (a card, a link, an inbox message) closes them all.
@@ -807,7 +801,7 @@ export function BoardView(props: {
     (filterVersion(), serverFilterEnabled ? filtering() && !boardFilter?.complete(id) : !!query().trim() && !queryFilter());
   const noMatches = createMemo(() =>
     loaded() && !deleted() && !unavailable() && !outOfSync() && !reloading() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
-    columnIds().length > 0 && columnIds().every((c) => c.empty())
+    !filterLoadFailed() && columnIds().length > 0 && columnIds().every((c) => c.empty())
   );
 
   // The header's panel toggles, shared by the inline buttons and the ⋯ menu's rows.
@@ -1058,6 +1052,14 @@ export function BoardView(props: {
       <Show when={deleted()}>
         <div class="notice error" role="alert" data-testid="board-deleted">
           This board was deleted. <a href="#/">All boards</a>
+        </div>
+      </Show>
+      <Show when={filterLoadFailed() && filtering() && !deleted() && !unavailable() && !settingsOpen()}>
+        <div class="notice error" role="alert" data-testid="filter-load-error" inert={pageOpen()}>
+          Could not load the filter.{" "}
+          <button type="button" class="tool" onClick={ensureBoardFilter}>
+            Retry
+          </button>
         </div>
       </Show>
       <Show when={membershipFailed() && !deleted() && !unavailable() && !settingsOpen()}>

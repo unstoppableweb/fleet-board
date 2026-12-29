@@ -3766,6 +3766,9 @@ wrote its own events, it clears every stored copy:
   change, a `waiting_on` change) and a move message. Description
   revisions are not in event payloads (a `description` change holds only
   the revision number); the cascade deletes them.
+- **A deleted project's appearance**: every stored copy loses its icon
+  and color. The icon and color changes keep their field names and lose
+  their `from` and `to` values.
 - **A deleted board's text**: in every copy of the board (a `board_created`
   or `board_updated` payload, a keyed result), the name becomes
   `(deleted board)` and the description, instructions, icon and color go.

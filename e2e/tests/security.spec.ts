@@ -3312,12 +3312,17 @@ test("unified board names and list row links redact token-shaped text", async ({
   }
 });
 
-test("board filter module failures show a generic notice", async ({ page }) => {
+test("board filter module failures show a generic notice with Retry", async ({ page }) => {
   const state = readState();
-  await page.route("**/assets/boardFilter-*.js", (route) => route.abort());
+  const message = "Filter module test error";
+  await page.route("**/assets/boardFilter-*.js", (route) => route.fulfill({
+    contentType: "text/javascript",
+    body: `throw new Error(${JSON.stringify(message)});`,
+  }));
   await openBoard(page, state, await createBoard(state, "filter-module"));
   await page.getByTestId("board-search").fill("needle");
-  await expect(page.getByTestId("toast")).toHaveText("Could not load server filter");
+  await expect(page.getByTestId("filter-load-error")).toHaveText("Could not load the filter. Retry");
+  await expect(page.getByText(message)).toHaveCount(0);
 });
 
 test("unified list server-mode filter notices redact token-shaped error messages", async ({ browser }) => {

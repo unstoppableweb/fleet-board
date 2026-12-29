@@ -2903,6 +2903,7 @@ pub async fn milestone_exit_and_redaction_contract(store: Arc<dyn Store>) -> Cas
             ItemId::Task(t_clear),
             ItemPatch {
                 project: Some(None),
+                add_dependencies: vec![t_switch],
                 ..ItemPatch::default()
             },
             Precondition::default(),
@@ -2914,7 +2915,12 @@ pub async fn milestone_exit_and_redaction_contract(store: Arc<dyn Store>) -> Cas
         EventBody::ItemUpdated { fields, changes: Some(changes), .. }
             if fields.iter().any(|f| f == "project")
                 && fields.iter().any(|f| f == "milestone")
-                && changes.contains(&ItemChange::MilestoneId { from: Some(m_live.id), to: None })
+                && matches!(changes.as_slice(), [
+                    ..,
+                    ItemChange::Dependencies { added, removed },
+                    ItemChange::MilestoneId { from: Some(from), to: None },
+                ] if added.len() == 1 && added[0].id == ItemId::Task(t_switch)
+                    && removed.is_empty() && *from == m_live.id)
     ));
 
     let upd_switch = store

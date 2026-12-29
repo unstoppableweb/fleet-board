@@ -6974,17 +6974,17 @@ impl Store for SqliteStore {
                 // `item_changes` already records the subscriber changes.
                 let mut changes = item_changes(m.conn, &old, &t, description_revision)?;
                 changes.extend(appearance.into_iter().flatten().map(|(_, change)| change));
-                if let Some(from) = cleared_milestone {
-                    changes.push(ItemChange::MilestoneId {
-                        from: Some(from),
-                        to: None,
-                    });
-                }
                 changes.extend(mention_changes);
                 if changed_dependencies {
                     changes.push(ItemChange::Dependencies {
                         added: added_dependencies,
                         removed: removed_dependencies,
+                    });
+                }
+                if let Some(from) = cleared_milestone {
+                    changes.push(ItemChange::MilestoneId {
+                        from: Some(from),
+                        to: None,
                     });
                 }
                 changed(m, &mut t)?;
