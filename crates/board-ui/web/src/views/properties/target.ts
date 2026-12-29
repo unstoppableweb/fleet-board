@@ -4,6 +4,7 @@
 // item panel builds its own target on its write paths (ItemPanel.tsx).
 // The panel captures the version at the pick. Cards send picks through
 // `queue.ts`. Lazy (the pickers' chunk).
+import { createResource, onCleanup } from "solid-js";
 import { isApiError, newIdempotencyKey } from "../../api/client";
 import type { ItemCard, ItemKind, Label, LabelId, Priority, Rpc, Status, StatusId, UpdateItemParams } from "../../api/types";
 import { boardMembershipGuidance } from "../../features";
@@ -49,6 +50,24 @@ export interface PropertyTarget {
   report(error: unknown, prop: Prop): void;
   /** Reads the item again (after a refused status change). */
   refresh?(): void;
+}
+
+/** An absent name is meaningful only after the last membership page. */
+export function pickerMembers(target: Pick<PropertyTarget, "rpc" | "boardId">) {
+  const abort = new AbortController();
+  onCleanup(() => abort.abort());
+  const [members] = createResource(async () => {
+    const ids = new Set<string>();
+    let after: string | undefined;
+    for (let page = 0; page < 2; page += 1) {
+      const result = await target.rpc("list_members", { board: target.boardId, limit: 500, after }, abort.signal).catch(() => undefined);
+      if (result === undefined) return;
+      for (const member of result.items) ids.add(member.agent.id);
+      after = result.next;
+      if (after === undefined) return ids;
+    }
+  });
+  return members;
 }
 
 /** A refusal in the board's words; undefined for one the app reports itself (a 403, a lost token). */

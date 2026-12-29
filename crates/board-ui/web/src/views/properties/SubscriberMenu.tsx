@@ -1,13 +1,13 @@
 import type { Accessor, JSX } from "solid-js";
 import { SUBSCRIPTION_LEVELS, type Agent, type EstimateScale, type EventEnvelope, type MilestoneId, type SubscriptionLevel } from "../../api/types";
-import { agentLabel } from "../../store/agents";
 import type { ItemController } from "../../store/itemController";
 import { Menu, type MenuItem } from "../../ui/Menu";
 import { restoreItemFocus } from "../itemActions";
-import { PresenceDot, type PresenceUi } from "../Presence";
+import type { PresenceUi } from "../Presence";
 import type { PropertyKind } from "./model";
 import PropertyMenu from "./PropertyMenu";
-import type { PropertyTarget } from "./target";
+import { pickerMembers, type PropertyTarget } from "./target";
+import { MemberPicker } from "./MemberPicker";
 
 export type PanelMenuKind = PropertyKind | "estimate" | "milestone" | "subscriber" | "subscription-level";
 
@@ -57,7 +57,7 @@ export function PanelMenu(p: {
         milestoneProject={p.open.project}
         tap={p.tap}
         onReload={p.onReload}
-        presence={(agent) => <PresenceDot ui={p.presence} agent={agent} />}
+        presence={p.presence}
       />
     );
   }
@@ -68,15 +68,7 @@ export function PanelMenu(p: {
     return (p.agents() ?? []).filter((agent) =>
       agent.state === "active" && agent.id !== card?.owner?.id && !card?.subscriber_ids?.includes(agent.id));
   };
-  const items = (): MenuItem[] => adding
-    ? available().map((agent) => ({
-        id: agent.id,
-        label: agentLabel(agent),
-        icon: () => <PresenceDot ui={p.presence} agent={agent} />,
-        testid: "subscriber-option",
-        data: { agent: agent.id },
-      }))
-    : SUBSCRIPTION_LEVELS.map((level) => ({
+  const items = (): MenuItem[] => SUBSCRIPTION_LEVELS.map((level) => ({
         id: level,
         label: p.levelLabels[level],
         kind: "radio",
@@ -99,13 +91,16 @@ export function PanelMenu(p: {
       p.controller.setSubscriptionLevel(id, level, version))
       .then(() => restoreItemFocus(anchor()));
   };
+  const close = (open: boolean): void => { if (!open) p.closed(false); };
+  if (adding) {
+    const members = pickerMembers(p.target);
+    return <MemberPicker open anchor={anchor} returnFocus={anchor} label="Add subscriber"
+      agents={available()} ready={p.agents() !== undefined} self={p.target.self} selected={[]}
+      presence={p.presence} members={members} waiting={p.waiting()}
+      onOpenChange={close} onPick={(id) => { if (id !== null) pick(id); }}
+      emptyText="No agents to add." testid="subscriber-menu" optionTestid="subscriber-option" />;
+  }
   return <Menu open waiting={p.waiting()} items={items()} anchor={anchor} returnFocus={anchor}
-    label={adding ? "Add subscriber" : "Subscription level"}
-    searchLabel={adding ? "Search agents" : undefined}
-    pinSearch={adding}
-    autoFocus={adding ? "first" : "checked"}
-    emptyText="No agents to add."
-    onOpenChange={(open) => { if (!open) p.closed(false); }}
-    onSelect={(item) => pick(item.id)}
-    testid={adding ? "subscriber-menu" : "subscription-level-menu"} />;
+    label="Subscription level" autoFocus="checked" onOpenChange={close}
+    onSelect={(item) => pick(item.id)} testid="subscription-level-menu" />;
 }

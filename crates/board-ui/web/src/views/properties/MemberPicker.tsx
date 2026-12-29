@@ -1,0 +1,54 @@
+import type { JSX } from "solid-js";
+import type { AgentRef } from "../../api/types";
+import { agentLabel } from "../../store/agents";
+import { Menu, type MenuItem, type MenuProps } from "../../ui/Menu";
+import { PresenceDot, type PresenceUi } from "../Presence";
+import { initials } from "../SignedIn";
+import { NONE } from "./model";
+
+interface Props extends Pick<MenuProps, "open" | "anchor" | "returnFocus" | "label" | "testid"
+  | "onOpenChange" | "waiting" | "notice" | "stayOpen" | "emptyText" | "multiple"> {
+  agents: readonly AgentRef[];
+  ready: boolean;
+  self: string | null;
+  assignSelf?: boolean;
+  nobody?: string;
+  selected: readonly string[];
+  presence?: PresenceUi | null;
+  members: () => ReadonlySet<string> | undefined;
+  optionTestid: string;
+  onPick(id: string | null): void | "keep";
+}
+
+/** Rich rows for the options the caller already offers. */
+export function MemberPicker(p: Props): JSX.Element {
+  const options = (): MenuItem[] => {
+    const row = (agent: AgentRef): MenuItem => {
+      const me = agent.id === p.self;
+      const name = agentLabel(agent);
+      const label = me ? `${p.assignSelf ? "Assign to me" : "Me"} · ${name}` : name;
+      return {
+        id: agent.id, label, title: label, keywords: agent.name,
+        kind: p.multiple ? "checkbox" : "radio", checked: p.selected.includes(agent.id),
+        shortcut: me && p.assignSelf ? "I" : undefined,
+        testid: me && p.assignSelf ? "owner-me" : p.optionTestid, data: { agent: agent.id },
+        count: p.members()?.has(agent.id) === false ? "Not a member" : undefined,
+        icon: () => <>
+          <span class="signed-in-initials" data-testid="member-picker-avatar" aria-hidden="true">{initials(name)}</span>
+          <PresenceDot ui={p.presence ?? null} agent={agent} />
+        </>,
+      };
+    };
+    const me = p.agents.find((agent) => agent.id === p.self);
+    const items = p.agents.filter((agent) => agent.id !== p.self).map(row);
+    if (p.nobody) items.unshift({ id: NONE, label: p.nobody, kind: "radio", checked: !p.selected.length, testid: "owner-none" });
+    if (me) items.unshift(row(me));
+    else if (p.assignSelf && p.self !== null) items.unshift({
+      id: p.self, label: "Assign to me", shortcut: "I", kind: "radio", checked: p.selected.includes(p.self),
+      testid: "owner-me", data: { agent: p.self },
+    });
+    return items;
+  };
+  return <Menu {...p} items={options()} searchLabel="Search agents" pinSearch pinSearchReady={p.ready && p.agents.length !== 0}
+    autoFocus="checked" onSelect={(item) => p.onPick(item.id === NONE ? null : item.id)} />;
+}

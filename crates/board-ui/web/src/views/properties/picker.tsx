@@ -122,6 +122,7 @@ export function pickerController(env: PickerEnv): PickerController {
               returnFocus={() => cardEl(was.id)}
               closed={() => setOpen(null)}
               titleSearch={was.ctx.titleSearch}
+              presence={was.ctx.presence}
             />
           );
         }}

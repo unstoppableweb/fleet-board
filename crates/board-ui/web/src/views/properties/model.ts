@@ -12,9 +12,6 @@ export const PRIORITY_ORDER: readonly Priority[] = ["none", "urgent", "high", "m
 
 /** The id of the "No owner", "No project" and "No parent" rows. */
 export const NONE = "\u0000none";
-/** The id of "Assign to me". */
-export const ME = "\u0000me";
-
 /** A label's color for its dot: agent-written, so a checked CSS hex color only (else the quiet default). */
 export function labelColor(label: Label): string | undefined {
   return label.color && /^#[0-9a-fA-F]{3,8}$/.test(label.color) ? label.color : undefined;
