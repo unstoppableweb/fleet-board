@@ -1077,6 +1077,73 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   await expect.poll(async () => (await item()).owner).toBeUndefined();
 });
 
+
+for (const picker of ["owner", "subscriber"] as const) {
+  for (const phone of [false, true]) {
+    test(`member picker search stays in view for ${picker} on ${phone ? "phone" : "desktop"}`, async ({ page }) => {
+      if (phone) await page.setViewportSize({ width: 390, height: 650 });
+      const state = readState();
+      const board = await createBoard(state, "member-picker");
+      const { item } = await createTask(state, board, "Prepare the rollout");
+      const agents = Array.from({ length: 36 }, (_, i) => ({
+        id: `agt_${String(i + 1).padStart(26, "0")}`,
+        name: `rollout-member-${String(i + 1).padStart(2, "0")}`,
+        kind: "agent",
+        state: "active",
+        created_at: 0,
+      }));
+      await page.route("**/api/v1/rpc", async (route) => {
+        if (route.request().postDataJSON()?.method !== "list_agents") return route.fallback();
+        await route.fulfill({ json: { ok: true, result: { items: agents } } });
+      });
+      await openItem(page, state, board, item.number);
+      await itemPanel(page).getByTestId(`${picker}-picker`).click();
+      const menu = page.getByTestId(`${picker}-menu`);
+      const search = menu.getByRole("searchbox", { name: "Search agents" });
+      const rows = menu.getByTestId(`${picker}-option`);
+      await expect(rows).toHaveCount(agents.length);
+
+      const searchTop = () => search.evaluate((el) => el.getBoundingClientRect().top);
+      const top = await searchTop();
+      const inView = () => search.evaluate((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        return el === document.elementFromPoint(x + width / 2, y + height / 2);
+      });
+      const list = menu.getByRole("menu");
+      const box = await list.boundingBox();
+      await page.mouse.move(box!.x + box!.width / 2, box!.y + 75);
+      await page.mouse.wheel(0, phone ? 260 : 510);
+      const layer = menu.locator("..");
+      await expect.poll(async () => (await list.evaluate((el) => el.scrollTop)) +
+        (await layer.evaluate((el) => el.scrollTop))).toBeGreaterThan(0);
+      await frames(page);
+      await expect.poll(inView).toBe(true);
+      expect(Math.abs(await searchTop() - top)).toBeLessThan(1);
+
+      await search.press("ArrowUp");
+      const marked = menu.locator('[data-active="true"]');
+      await expect(marked).toHaveText(/rollout-member-36/);
+      for (let i = 0; i < 17; i += 1) await page.keyboard.press("ArrowUp");
+      await expect(marked).toHaveText(/rollout-member-19/);
+      await expect(marked).toBeFocused();
+      await expect.poll(async () => {
+        const field = await search.boundingBox();
+        const row = await marked.boundingBox();
+        const bounds = await layer.boundingBox();
+        return field !== null && row !== null && bounds !== null &&
+          row.y >= field.y + field.height && row.y + row.height <= bounds.y + bounds.height;
+      }).toBe(true);
+
+      await search.fill("rollout-member-36");
+      await expect(rows).toHaveCount(1);
+      await expect(search).toBeFocused();
+      await frames(page);
+      await expect.poll(inView).toBe(true);
+      expect(Math.abs(await searchTop() - top)).toBeLessThan(1);
+    });
+  }
+}
+
 test("priority: set in the panel, and from a card's quick picker by click and by the p key", async ({ page }) => {
   const state = readState();
   const errors = watchErrors(page);

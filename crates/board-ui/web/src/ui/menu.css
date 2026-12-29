@@ -14,6 +14,24 @@
   outline: none;
 }
 
+.ui-menu-pin-search {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ui-menu-pin-search .ui-menu {
+  min-height: 0;
+}
+
+.ui-menu-pin-search .ui-menu-list {
+  overflow-y: auto;
+}
+
+.ui-menu-pin-search .ui-menu-row {
+  flex-shrink: 0;
+}
+
 .ui-menu-row {
   display: flex;
   align-items: center;
