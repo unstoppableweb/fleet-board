@@ -6,6 +6,7 @@ import { itemHash } from "../route";
 import { CardPrs } from "./PullRequests";
 import { PresenceDot } from "./Presence";
 import { redactText } from "../safeLinks";
+import { MilestoneIcon } from "../ui/icons";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
 import { estimateLabel, estimatesOn } from "../estimate";
 import { dueLabel, dueMark, todaySignal } from "../due";
@@ -143,6 +144,7 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
     (c.duplicate_of ? `, duplicate of #${c.duplicate_of.number}` : "") +
     ((c.open_deps ?? 0) > 0 ? `, blocked by ${c.open_deps} open ${c.open_deps === 1 ? "dependency" : "dependencies"}` : "") +
     (c.waiting_on ? `, ${waiting()}` : "") +
+    (c.milestone ? `, milestone ${c.milestone.name}` : "") +
     (c.priority !== "none" && c.priority !== "unknown" ? `, ${priorityName(c.priority)} priority` : "");
   const progress = (c: ItemCard): JSX.CSSProperties => {
     const total = c.task_count ?? 0;
@@ -253,6 +255,9 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
                 </span>
               )}
             </Show>
+            <Show when={c().milestone}>
+              {(m) => <MilestoneBadge name={m().name} />}
+            </Show>
             <Show when={labels().length > 0}>
               <span class="labels">
                 <For each={labels().slice(0, labelCap(c()))}>{(label) => <LabelChip label={label} />}</For>
@@ -304,6 +309,16 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
         </article>
       )}
     </Show>
+  );
+}
+
+export function MilestoneBadge(p: { name: string }): JSX.Element {
+  const name = () => redactText(p.name);
+  return (
+    <span class="label milestone-badge" data-testid="milestone-badge" title={`Milestone: ${name()}`}>
+      {MilestoneIcon()}
+      <span class="label-text">{name()}</span>
+    </span>
   );
 }
 

@@ -174,6 +174,8 @@ export function conflictText(error: unknown): string | undefined {
       return "its key is already used on that board";
     case "quota_exceeded":
       return "its files would pass that board's attachment quota";
+    case "task_project_changed":
+      return "the task's project changed meanwhile";
     default:
       return undefined;
   }
@@ -1003,7 +1005,7 @@ export class ItemController {
         const result = await this.call("update_item", { item: id, description: draft, if_version: version });
         // Saved. After a reload meanwhile, the stream and the snapshot say what the item is.
         if (timeline === this.timelineCount) {
-          this.store.applyWritten(result.item, { description: draft, links: this.store.links, base: version });
+          this.store.applyWritten(result.item, { description: draft, links: this.store.links, base: version }, this.writtenSeq(result.cursor));
           // The answer has no occurrences: the new text's mentions come with a re-read.
           if (draft.includes("@")) this.store.wantMentions(result.item.version);
           if (this.store.textStale || this.store.mentionsStale) void this.repull();
@@ -1047,7 +1049,7 @@ export class ItemController {
       try {
         const result = await this.call("update_item", { item: id, title: draft, if_version: version });
         if (timeline === this.timelineCount) {
-          this.store.applyWritten(result.item);
+          this.store.applyWritten(result.item, undefined, this.writtenSeq(result.cursor));
           if (draft.includes("@")) {
             this.store.wantMentions(result.item.version);
             void this.repull();
@@ -1081,7 +1083,7 @@ export class ItemController {
     const timeline = this.timelineCount;
     const send = boardItem === undefined ? this.call : this.rpc;
     const result = await send("update_item", { ...params, item: boardItem ?? this.requireId() }, undefined, { idempotency_key: key });
-    this.written(result.item, timeline);
+    this.written(result.item, timeline, result.cursor);
     return result.item;
   }
 
@@ -1105,6 +1107,18 @@ export class ItemController {
     return this.updateProperties({ due, if_version: ifVersion }, key);
   }
 
+  async setMilestone(milestone: string | null, project: string, key: string, ifVersion: number): Promise<ItemCard> {
+    const timeline = this.timelineCount;
+    const result = await this.call(
+      "set_task_milestone",
+      { task: this.requireId(), project, ...(milestone === null ? {} : { milestone }), if_version: ifVersion },
+      undefined,
+      { idempotency_key: key },
+    );
+    this.written(result.item, timeline, result.cursor);
+    return result.item;
+  }
+
   /** The board's statuses (both kinds, in board order), for the status picker; empty until read. */
   statuses(): readonly Status[] {
     return this.statusRows;
@@ -1120,7 +1134,7 @@ export class ItemController {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const result = await this.call("move_item", { item: id, to: { status, position: "top" }, if_version: ifVersion }, undefined, { idempotency_key: key });
-    this.written(result.item, timeline);
+    this.written(result.item, timeline, result.cursor);
     return result.item;
   }
 
@@ -1285,7 +1299,7 @@ export class ItemController {
     const guard = { if_version: ifVersion };
     try {
       const result = await this.call("set_owner", owner === null ? { item: id, ...guard } : { item: id, owner, ...guard });
-      this.written(result.item, timeline);
+      this.written(result.item, timeline, result.cursor);
       return "done";
     } catch (error) {
       if (confirm === undefined || !(errorCode(error) === "conflict" && errorReason(error) === "already_owned")) throw error;
@@ -1328,7 +1342,7 @@ export class ItemController {
       };
       try {
         const result = await this.call("set_owner", params);
-        this.written(result.item, timeline);
+        this.written(result.item, timeline, result.cursor);
         return "done";
       } catch (error) {
         if (!(errorCode(error) === "conflict" && STEAL_RETRY.has(errorReason(error) ?? ""))) throw error;
@@ -1343,7 +1357,7 @@ export class ItemController {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const result = await this.call("add_subscribers", { item: id, agents, if_version: ifVersion, ...(level === undefined ? {} : { level }) });
-    this.written(result.item, timeline);
+    this.written(result.item, timeline, result.cursor);
     if (level !== undefined && this.current(timeline)) for (const agent of agents) this.store.applyWrittenLevel(agent, level, result.item.version);
   }
 
@@ -1351,7 +1365,7 @@ export class ItemController {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const result = await this.call("set_waiting", { item: id, agent, question, replace, if_version: this.store.card?.version });
-    this.written(result.item, timeline);
+    this.written(result.item, timeline, result.cursor);
     return result.replaced_wait;
   }
 
@@ -1367,7 +1381,7 @@ export class ItemController {
     const timeline = this.timelineCount;
     const result = await this.call("answer_wait", { item: id, wait, answers }, undefined, { idempotency_key: key });
     if (!this.current(timeline)) return;
-    this.written(result.item, timeline);
+    this.written(result.item, timeline, result.cursor);
     this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
   }
 
@@ -1377,7 +1391,8 @@ export class ItemController {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const version = target === undefined ? this.store.card?.version : target.version;
-    this.written((await this.call("clear_waiting", { item: id, wait: target?.wait, if_version: version })).item, timeline);
+    const result = await this.call("clear_waiting", { item: id, wait: target?.wait, if_version: version });
+    this.written(result.item, timeline, result.cursor);
   }
 
   /** Changes a current subscriber's level (`set_subscription_level`). */
@@ -1385,14 +1400,15 @@ export class ItemController {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const result = await this.call("set_subscription_level", { item: id, agent, level, if_version: ifVersion });
-    this.written(result.item, timeline);
+    this.written(result.item, timeline, result.cursor);
     if (this.current(timeline)) this.store.applyWrittenLevel(agent, level, result.item.version);
   }
 
   async removeSubscribers(agents: string[], ifVersion?: number): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    this.written((await this.call("remove_subscribers", { item: id, agents, if_version: ifVersion })).item, timeline);
+    const result = await this.call("remove_subscribers", { item: id, agents, if_version: ifVersion });
+    this.written(result.item, timeline, result.cursor);
   }
 
   /**
@@ -1430,7 +1446,7 @@ export class ItemController {
       ...(options.ifOwner !== undefined ? { if_owner: options.ifOwner } : {}),
     });
     if (this.current(timeline) && this.sameStore(result.cursor)) {
-      this.store.applyWritten(result.item);
+      this.store.applyWritten(result.item, undefined, cursorSeq(result.cursor));
       this.store.applyMarked(relatedOf(result.canonical), cursorSeq(result.cursor));
     }
     return result;
@@ -1461,7 +1477,7 @@ export class ItemController {
       undefined,
       { idempotency_key: key },
     );
-    if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyWritten(result.item);
+    if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyWritten(result.item, undefined, cursorSeq(result.cursor));
     return result;
   }
 
@@ -1498,7 +1514,7 @@ export class ItemController {
    */
   applyMoved(card: Card, cursor: string, cleared: unknown): void {
     if (this.disposed || card.id !== this.store.id || !this.sameStore(cursor)) return;
-    this.store.applyWritten(card);
+    this.store.applyWritten(card, undefined, cursorSeq(cursor));
     const relation: ClearedRelation | undefined = readClearedRelation(cleared);
     if (relation !== undefined) this.store.applyClearedRelation(relation, cursorSeq(cursor));
   }
@@ -1611,7 +1627,7 @@ export class ItemController {
     const result = await this.call("update_item", { item: id, ...change });
     if (!this.current(timeline)) return;
     this.store.wantText(result.item.version);
-    this.written(result.item, timeline);
+    this.written(result.item, timeline, result.cursor);
     await this.repull();
   }
 
@@ -1630,7 +1646,7 @@ export class ItemController {
       const timeline = this.timelineCount;
       try {
         const result = await this.call("update_item", { item: id, ...change, ...(version === undefined ? {} : { if_version: version }) });
-        this.written(result.item, timeline);
+        this.written(result.item, timeline, result.cursor);
         return;
       } catch (error) {
         if (attempt > 0 || !(errorCode(error) === "conflict" && errorReason(error) === "version_mismatch")) throw error;
@@ -1656,7 +1672,7 @@ export class ItemController {
       const timeline = this.timelineCount;
       try {
         const result = await this.call("update_item", { item: id, ...change, ...(card === null ? {} : { if_version: card.version }) });
-        this.written(result.item, timeline);
+        this.written(result.item, timeline, result.cursor);
         return;
       } catch (error) {
         if (attempt > 0 || !(errorCode(error) === "conflict" && errorReason(error) === "version_mismatch")) throw error;
@@ -1671,8 +1687,12 @@ export class ItemController {
    * response from before a reload must not overwrite the reloaded item
    * (its version numbers are not comparable with the new timeline's).
    */
-  private written(card: ItemCard, timeline: number): void {
-    if (this.current(timeline)) this.store.applyWritten(card);
+  private writtenSeq(cursor?: string): number | undefined {
+    return cursor !== undefined && this.sameStore(cursor) ? cursorSeq(cursor) : undefined;
+  }
+
+  private written(card: ItemCard, timeline: number, cursor?: string): void {
+    if (this.current(timeline)) this.store.applyWritten(card, undefined, this.writtenSeq(cursor));
   }
 
   private current(timeline: number): boolean {
