@@ -188,7 +188,9 @@ pub enum LockError {
     InvalidSchemaName,
     /// Another session has the lock.
     Held,
-    /// The connection, the server or the lock query failed. A
+    /// The client could not connect or authenticate.
+    Connect(RuntimeOpenError),
+    /// The server or the lock operation failed. A
     /// server that is read-only is also this error.
     Database,
 }
@@ -198,6 +200,7 @@ impl fmt::Display for LockError {
         f.write_str(match self {
             Self::InvalidSchemaName => "the workspace schema name is not valid",
             Self::Held => "the workspace lock is held",
+            Self::Connect(error) => return fmt::Display::fmt(error, f),
             Self::Database => "database error",
         })
     }
@@ -473,7 +476,12 @@ impl WorkspaceLock {
                 Ok((taken, pid))
             },
         )
-        .map_err(|_| LockError::Database)?;
+        .map_err(|error| match error {
+            RuntimeOpenError::Unreachable | RuntimeOpenError::AuthenticationFailed => {
+                LockError::Connect(error)
+            }
+            _ => LockError::Database,
+        })?;
         if !taken {
             client.abort();
             return Err(LockError::Held);

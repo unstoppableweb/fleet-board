@@ -620,8 +620,16 @@ versions, WAL, or backups.
 | 4 | The workspace refuses the start: the schema is missing, not migrated, at another version than this boardd, changed, or has another `store_id` than the pin; the runtime role lacks a privilege; or the server can log bind values. |
 | 5 | Another boardd serves the schema (the workspace lock). |
 
-A refusal prints one fixed line that says what to do, with no part of
-the URL. To upgrade: stop boardd, run `boardd migrate` with the owner
+For connection failures, boardd prints fixed text with no connection values.
+A second line can identify a TLS problem. Use the text to select the checks.
+
+| Refusal text | Operator action |
+|---|---|
+| `PostgreSQL server is unreachable` | Check that PostgreSQL is running. Check the host and port in the runtime URL. Check network access. If a TLS line appears, check the TLS problem it describes. |
+| `PostgreSQL authentication failed` | Check the runtime role name and password. Check that PostgreSQL permits the role to log in from the daemon's address. |
+| `database error` | Check the database name in the runtime URL. Check the PostgreSQL server log. |
+
+To upgrade: stop boardd, run `boardd migrate` with the owner
 role, start the new boardd. A schema at another version is exit 4: never
 migrate down. On Linux, boardd sets the process non-dumpable before it
 reads the URL. macOS has no such switch: use the URL file and never the

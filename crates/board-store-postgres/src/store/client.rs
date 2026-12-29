@@ -295,6 +295,8 @@ impl Drop for Driver {
 enum ConnectFailure {
     Limit,
     Unavailable,
+    Authentication,
+    Database,
 }
 
 impl PgClient {
@@ -302,7 +304,7 @@ impl PgClient {
     /// Each address shares its time between startup and setup. The final
     /// address can use the attempt deadline for setup. A failed primary
     /// probe or setup transport failure advances to the next address.
-    /// Workspace and policy failures end the attempt.
+    /// Authentication, workspace and policy failures end the attempt.
     pub(crate) fn connect<T, S>(
         configs: &[tokio_postgres::Config],
         tls: &T,
@@ -320,6 +322,7 @@ impl PgClient {
         let hosts = attempt_order(configs);
         let count = hosts.len();
         let mut retried_limit = false;
+        let mut failure = RuntimeOpenError::Unreachable;
         for (i, one) in hosts.into_iter().enumerate() {
             let start = Instant::now();
             if start >= deadline {
@@ -362,6 +365,7 @@ impl PgClient {
                     let pause = Duration::from_millis(rand::random_range(80..=120));
                     if until.saturating_duration_since(Instant::now()) > pause {
                         retried_limit = true;
+                        failure = RuntimeOpenError::Database;
                         thread::sleep(pause);
                         Self::connect_one(&target, tls, until)
                     } else {
@@ -370,9 +374,18 @@ impl PgClient {
                 } else {
                     first
                 };
-                let Ok(mut client) = opened else {
-                    continue;
+                let mut client = match opened {
+                    Ok(client) => client,
+                    Err(ConnectFailure::Authentication) => {
+                        return Err(RuntimeOpenError::AuthenticationFailed);
+                    }
+                    Err(ConnectFailure::Database | ConnectFailure::Limit) => {
+                        failure = RuntimeOpenError::Database;
+                        continue;
+                    }
+                    Err(ConnectFailure::Unavailable) => continue,
                 };
+                failure = RuntimeOpenError::Database;
                 if Instant::now() >= setup_end {
                     client.abort();
                     continue;
@@ -396,7 +409,7 @@ impl PgClient {
                 }
             }
         }
-        Err(RuntimeOpenError::Database)
+        Err(failure)
     }
 
     fn connect_one<T>(
@@ -413,7 +426,7 @@ impl PgClient {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|_| ConnectFailure::Unavailable)?;
+            .map_err(|_| ConnectFailure::Database)?;
         if Instant::now() >= until {
             runtime.shutdown_background();
             return Err(ConnectFailure::Unavailable);
@@ -426,14 +439,13 @@ impl PgClient {
             Ok(Ok(opened)) => opened,
             failed => {
                 runtime.shutdown_background();
-                return Err(
-                    if matches!(failed, Ok(Err(error)) if error.code() == Some(&SqlState::TOO_MANY_CONNECTIONS))
-                    {
-                        ConnectFailure::Limit
-                    } else {
-                        ConnectFailure::Unavailable
-                    },
-                );
+                let error = failed.ok().and_then(Result::err);
+                return Err(match error.as_ref().and_then(Error::code) {
+                    Some(&SqlState::TOO_MANY_CONNECTIONS) => ConnectFailure::Limit,
+                    Some(state) if state.code().starts_with("28") => ConnectFailure::Authentication,
+                    Some(_) => ConnectFailure::Database,
+                    None => ConnectFailure::Unavailable,
+                });
             }
         };
         // This driver consumes notices before the first session probe.

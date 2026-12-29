@@ -1,6 +1,5 @@
-//! The database URL and the TLS connector. The redaction, URL and error
-//! cases need no server: they use a closed loopback port. The TLS cases need
-//! a server with TLS (see `tls_env`).
+//! The database URL and the TLS connector. The redaction and connection
+//! cases use loopback sockets. The TLS cases use a server (see `tls_env`).
 
 use std::{
     error::Error,
@@ -71,8 +70,10 @@ fn errors_and_logs_hold_no_url_part() -> TestResult {
     let runtime = endpoint.open_runtime("sentinel_schema", None).unwrap_err();
     assert_clean("open_runtime", &texts(&runtime), &port);
     let opened = endpoint.open_store("sentinel_schema", None).unwrap_err();
+    assert_eq!(opened.to_string(), "PostgreSQL server is unreachable");
     assert_clean("open", &texts(&opened), &port);
     let locked = endpoint.lock_workspace("sentinel_schema").unwrap_err();
+    assert_eq!(locked.to_string(), "PostgreSQL server is unreachable");
     assert_clean("lock_workspace", &texts(&locked), &port);
     let bad_port = format!("postgres://{USER}:{PASSWORD}@{HOST}:{PATH}/{DATABASE}");
     let refused = Endpoint::new(&bad_port, TlsMode::VerifyFull, None).unwrap_err();
@@ -87,6 +88,61 @@ fn errors_and_logs_hold_no_url_part() -> TestResult {
     let text = capture.text();
     assert!(text.contains("capture control 6a6a"), "the capture is off");
     assert_clean("the log", &text, &port);
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_failures_have_fixed_text() -> TestResult {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    for (code, expected) in [
+        ("28P01", "PostgreSQL authentication failed"),
+        ("28000", "PostgreSQL authentication failed"),
+        ("3D000", "database error"),
+        ("57P03", "database error"),
+    ] {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let second = TcpListener::bind("127.0.0.1:0")?;
+        second.set_nonblocking(true)?;
+        let mut hosts = first.local_addr()?.to_string();
+        if code.starts_with("28") {
+            write!(hosts, ",{}", second.local_addr()?)?;
+        }
+        let raw = format!("postgresql://{USER}:{PASSWORD}@{hosts}/{DATABASE}?connect_timeout=2");
+        let endpoint = Endpoint::new(&raw, TlsMode::Disable, None)?;
+        let server = async {
+            let (mut socket, _) = first.accept().await?;
+            let size = socket.read_u32().await?.saturating_sub(4);
+            tokio::io::copy(
+                &mut (&mut socket).take(u64::from(size)),
+                &mut tokio::io::sink(),
+            )
+            .await?;
+            let payload = format!("SFATAL\0C{code}\0M{USER} {DATABASE}\0\0");
+            socket.write_u8(b'E').await?;
+            socket.write_u32(u32::try_from(payload.len())? + 4).await?;
+            socket.write_all(payload.as_bytes()).await?;
+            socket.shutdown().await?;
+            Ok::<_, Box<dyn Error>>(())
+        };
+        let open = tokio::task::spawn_blocking(move || {
+            endpoint.open_store("sentinel_schema", None).map(drop)
+        });
+        let (reply, result) = tokio::join!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), server),
+            open
+        );
+        reply??;
+        assert_eq!(
+            result?.unwrap_err().to_string(),
+            expected,
+            "SQLSTATE {code}"
+        );
+        assert!(
+            matches!(second.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "SQLSTATE {code}: no connection to the second host"
+        );
+    }
     Ok(())
 }
 

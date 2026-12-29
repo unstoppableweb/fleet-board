@@ -1571,64 +1571,104 @@ async fn a_refused_postgres_preflight_prints_a_fixed_text() -> TestResult {
     Ok(())
 }
 
-/// Security boundary: a failed PostgreSQL start at `--log trace` prints
-/// no part of the URL (user, password, host name, database, port) in
-/// either stream, with and without TLS. A local server answers the TLS
-/// request and closes: the TLS library starts its handshake.
+/// A failed PostgreSQL start prints a fixed text and no connection details.
 #[tokio::test]
-async fn a_failed_postgres_start_logs_no_part_of_the_url() -> TestResult {
-    use std::io::{Read as _, Write as _};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    let home = tempfile::Builder::new()
-        .prefix("fb-pg-log-")
-        .tempdir_in("/tmp")?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
-    let port = listener.local_addr()?.port();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = Arc::clone(&stop);
-    let server = std::thread::spawn(move || {
-        while !stopped.load(Ordering::SeqCst) {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.read(&mut [0_u8; 8]);
-                let _ = stream.write_all(b"S");
-            } else {
-                std::thread::sleep(Duration::from_millis(10));
+async fn connection_failures_have_fixed_text() -> TestResult {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const UNREACHABLE: &str = "boardd: PostgreSQL server is unreachable";
+    const AUTHENTICATION: &str = "boardd: PostgreSQL authentication failed";
+    const DATABASE: &str = "boardd: database error";
+    const SCHEMA: &str = "sentinel_schema";
+    let home = tempfile::Builder::new().prefix("fb-pg-log-").tempdir()?;
+    for (response, expected) in [
+        (None, UNREACHABLE),
+        (Some(""), UNREACHABLE),
+        (Some("tls"), UNREACHABLE),
+        (Some("28P01"), AUTHENTICATION),
+        (Some("28000"), AUTHENTICATION),
+        (Some("3D000"), DATABASE),
+        (Some("57P03"), DATABASE),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (url, mode) = if response == Some("tls") {
+            (
+                format!("{}&connect_timeout=1", sentinel_url(port)),
+                "verify-full",
+            )
+        } else {
+            (
+                format!(
+                    "postgresql://{SENTINEL_USER}:{SENTINEL_PASSWORD}@127.0.0.1:{port}/{SENTINEL_DATABASE}?connect_timeout=1"
+                ),
+                "disable",
+            )
+        };
+        let listener = response.map(|response| (listener, response));
+        let server = async move {
+            let Some((listener, response)) = listener else {
+                return Ok(());
+            };
+            let (mut socket, _) = listener.accept().await?;
+            let size = socket.read_u32().await?.saturating_sub(4);
+            tokio::io::copy(
+                &mut (&mut socket).take(u64::from(size)),
+                &mut tokio::io::sink(),
+            )
+            .await?;
+            match response {
+                "" => {
+                    tokio::io::copy(&mut socket, &mut tokio::io::sink()).await?;
+                }
+                "tls" => {
+                    socket.write_all(b"S").await?;
+                    socket.read_u8().await?;
+                }
+                code => {
+                    let payload = format!("SFATAL\0C{code}\0M{SENTINEL_USER} {SCHEMA}\0\0");
+                    socket.write_u8(b'E').await?;
+                    socket.write_u32(u32::try_from(payload.len())? + 4).await?;
+                    socket.write_all(payload.as_bytes()).await?;
+                }
             }
-        }
-    });
-    let plain = format!(
-        "postgresql://{SENTINEL_USER}:{SENTINEL_PASSWORD}@127.0.0.1:{port}/{SENTINEL_DATABASE}"
-    );
-    let fault = "boardd: could not open the database: connection, authentication or server error; check the runtime URL, the role and the network";
-    for (url, mode) in [(sentinel_url(port), "verify-full"), (plain, "disable")] {
+            socket.shutdown().await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
         let mut command = migrate_command(home.path());
         command
             .args(["--log", "trace", "--store", "postgres"])
-            .args(["--database-schema", "workspace", "--database-sslmode", mode])
+            .args(["--database-schema", SCHEMA, "--database-sslmode", mode])
+            .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
             .env("BOARD_DATABASE_URL", &url);
-        let (code, stdout, stderr) = finished(command).await?;
-        assert!(code == Some(1) && stdout.is_empty(), "{mode}: exit");
-        assert!(stderr.lines().any(|line| line == fault), "{mode}: text");
+        let (reply, result) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), server),
+            finished(command)
+        );
+        reply??;
+        let (code, stdout, stderr) = result?;
+        assert!(code == Some(1) && stdout.is_empty(), "{response:?}: exit");
+        if response == Some("tls") {
+            assert!(has_line(&stderr, "boardd: TLS: the TLS handshake failed"));
+        }
         for part in [
             SENTINEL_USER,
             SENTINEL_PASSWORD,
             SENTINEL_HOST,
             SENTINEL_DATABASE,
+            SCHEMA,
+            "127.0.0.1",
         ]
         .into_iter()
         .chain([format!(":{port}").as_str()])
         {
-            assert!(!stderr.contains(part), "{mode}: the log has a URL part");
+            assert!(!stderr.contains(part), "{response:?}: connection details");
         }
+        assert!(
+            has_line(&stderr, expected),
+            "{response:?}: expected {expected}"
+        );
     }
-    stop.store(true, Ordering::SeqCst);
-    server.join().map_err(|_| "the fake server panicked")?;
     Ok(())
 }
 
