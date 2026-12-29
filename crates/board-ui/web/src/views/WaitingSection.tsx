@@ -10,7 +10,7 @@ import { batch, createEffect, createMemo, createSignal, For, onCleanup, Show, ty
 import { countEdits, registerDraft } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode } from "../api/client";
-import { MAX_WAITING_QUESTION, recipientIds, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
+import { MAX_WAITING_QUESTION, recipientIds, type Agent, type ItemCard, type Rpc, type WaitQuestion } from "../api/types";
 import { agentLabel } from "../store/agents";
 import type { ItemController } from "../store/itemController";
 import { askQuestion, blankAfterSave, editReplyDraft, quickReplyReadOnly, saveReplyDraft, sendQuickReply, waitIdentity, type BlankText, type ReplyDraft } from "../store/quickReply";
@@ -18,6 +18,7 @@ import { questionCount, withWait } from "../store/selectedWait";
 import type { Identity } from "../session";
 import { ago } from "./Inbox";
 import type { MentionDirectory } from "./MentionField";
+import type { PresenceUi } from "./Presence";
 import { lazyPanel } from "./lazy";
 import type { QuestionGroupFormProps } from "./QuestionGroupForm";
 import { CommentSize, commentBytes, MAX_COMMENT_BYTES } from "./commentLimit";
@@ -34,6 +35,7 @@ import "./questions.css";
  * module is shared between the item panel and Waiting on you: a shared chunk would be another
  * name in the entry's preload map.
  */
+const AskMemberPicker = lazyPanel(() => import("./properties/MemberPicker").then((m) => m.BoardMemberPicker), "the member picker");
 const QuestionForm = lazyPanel<QuestionGroupFormProps>(() => import("./QuestionGroupForm").then((m) => m.default), "the questions");
 
 // The quick replies' texts are kept for the page's life (`replyDrafts`), wherever the viewer goes, so a
@@ -64,6 +66,8 @@ export type WaitingProps = {
   write: Write;
   beginWrite: () => () => void;
   agents: Accessor<Agent[] | undefined>;
+  rpc: Rpc;
+  presence?: PresenceUi | null;
   self: string | null;
   account: Identity;
   readOnly?: boolean;
@@ -83,6 +87,8 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
   const [redirect, setRedirect] = createSignal<string>();
   const [receipt, setReceipt] = createSignal<{ id: string; text: string }>();
   const [agent, setAgent] = createSignal("");
+  const [pickerOpen, setPickerOpen] = createSignal(false);
+  let recipientButton: HTMLButtonElement | undefined;
   const [question, setQuestion] = createSignal("");
   const [refused, setRefused] = createSignal<string | null>(null);
   // A question typed in the open Ask form asks before a move or a session switch drops it (`navGuard.ts`).
@@ -122,7 +128,8 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
     const taken = new Set(multi ? rows().filter((row) => redirect() || row.waiting_by?.id !== p.self).map((row) => row.waiting_on?.id) : []);
     return (p.agents() ?? []).filter((entry) => entry.state === "active" && entry.id !== p.self && !taken.has(entry.id));
   });
-  const selected = () => candidates().some((candidate) => candidate.id === agent());
+  const recipient = () => candidates().find((candidate) => candidate.id === agent());
+  const selected = () => recipient() !== undefined;
   createEffect(() => {
     if (agent() && !selected()) {
       setAgent("");
@@ -163,6 +170,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       }
       setQuestion("");
       setAgent("");
+      setPickerOpen(false);
       setAsking(false);
     });
   };
@@ -406,13 +414,22 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       <Show when={asking() && !readOnly()}>
         <form ref={countEdits} class="waiting-form" data-testid="waiting-form" onSubmit={ask}>
           <Show when={redirect()}>{(key) => <p class="waiting-text">{redactText(`Redirect: ${byKey(key())?.waiting_question ?? "Question changed"}`)}</p>}</Show>
-          <select class="picker-select" data-testid="waiting-agent" aria-label="Ask whom" value={agent()} onChange={(event) => {
-            resetConfirmation();
-            setAgent(event.currentTarget.value);
-          }} disabled={p.agents() === undefined}>
-            <option value="">Ask whom…</option>
-            <For each={candidates()}>{(a) => <option value={a.id}>{agentLabel(a)}</option>}</For>
-          </select>
+          <Button class="waiting-recipient" size="sm" ref={(el) => (recipientButton = el)} testid="waiting-agent"
+            aria-haspopup="menu" aria-expanded={pickerOpen()} disabled={p.agents() === undefined || busy() || frozen()}
+            onClick={() => setPickerOpen(!pickerOpen())}>
+            <span>{recipient() ? `Ask whom: ${agentLabel(recipient()!)}` : "Ask whom…"}</span>
+          </Button>
+          <Show when={pickerOpen() && item()?.board_id} keyed>
+            {(boardId) => <AskMemberPicker open label="Ask whom" testid="waiting-agent-menu" optionTestid="waiting-agent-option"
+              scope={{ rpc: p.rpc, boardId }} agents={candidates()} ready={p.agents() !== undefined}
+              self={p.self} selected={agent() ? [agent()] : []} presence={p.presence}
+              anchor={() => recipientButton} returnFocus={() => recipientButton} onOpenChange={setPickerOpen}
+              onPick={(id) => {
+                if (id === null || !candidates().some((candidate) => candidate.id === id)) return;
+                resetConfirmation();
+                setAgent(id);
+              }} />}
+          </Show>
           <textarea
             class="editor"
             data-testid="waiting-question-input"
@@ -431,6 +448,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
             <span class="spacer" />
             <Button variant="secondary" size="sm" testid="waiting-cancel" disabled={busy()} onClick={() => {
                 setAsking(false);
+                setPickerOpen(false);
                 setRefused(null);
               }}>
               Cancel
