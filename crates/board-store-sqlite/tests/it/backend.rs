@@ -3872,6 +3872,7 @@ async fn scoped_fixture_board(
 
 #[tokio::test]
 async fn a_writer_panic_reports_the_outcome_of_the_active_batch() -> TestResult {
+    use board_store::FeedError;
     use std::{
         future::{Future, poll_fn},
         pin::pin,
@@ -3879,7 +3880,7 @@ async fn a_writer_panic_reports_the_outcome_of_the_active_batch() -> TestResult 
         time::Duration,
     };
 
-    for after_commit in [false, true] {
+    for (after_commit, first_replied) in [(false, false), (true, false), (true, true)] {
         let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
         let board = scoped_fixture_board(&store, &admin, "writer-batch").await?;
         let item = store
@@ -3887,7 +3888,12 @@ async fn a_writer_panic_reports_the_outcome_of_the_active_batch() -> TestResult 
             .await?
             .value
             .item;
-        if after_commit {
+        let cursor = store.head().await?;
+        let mut feed = store.feed();
+        let mut inbox = store.inbox_feed();
+        if first_replied {
+            test_support::set_commit_fault(&store, test_support::CommitFault::PanicBetweenReplies);
+        } else if after_commit {
             test_support::set_commit_probe(
                 &store,
                 Some(Arc::new(|_, _| panic!("stop after the commit"))),
@@ -3914,18 +3920,167 @@ async fn a_writer_panic_reports_the_outcome_of_the_active_batch() -> TestResult 
             tokio::join!(first, second, alone)
         })
         .await?;
-        for result in [first, second] {
-            if after_commit {
-                assert!(matches!(result, Err(StoreError::WriteOutcomeUnknown)));
-            } else {
-                assert!(matches!(result, Err(StoreError::Unavailable(_))));
-            }
+        if first_replied {
+            let first = first?;
+            let published = tokio::time::timeout(Duration::from_secs(5), feed.recv()).await??;
+            assert_eq!(published.seq, first.cursor.seq);
+        } else if after_commit {
+            assert!(matches!(first, Err(StoreError::WriteOutcomeUnknown)));
+        } else {
+            assert!(matches!(first, Err(StoreError::Unavailable(_))));
+        }
+        if after_commit {
+            assert!(matches!(second, Err(StoreError::WriteOutcomeUnknown)));
+        } else {
+            assert!(matches!(second, Err(StoreError::Unavailable(_))));
         }
         assert!(matches!(alone, Err(StoreError::Unavailable(_))));
         let conn = rusqlite::Connection::open(dir.path().join("board.db"))?;
         let count: i64 = conn.query_row("SELECT count(*) FROM items", [], |row| row.get(0))?;
         assert_eq!(count, if after_commit { 3 } else { 1 });
+        if first_replied {
+            let replay = store
+                .events_after(&cursor, &EventFilter::default(), 10)
+                .await?;
+            assert_eq!(replay.len(), 2);
+            poll_fn(|cx| {
+                let board = pin!(feed.recv()).poll(cx);
+                let private = pin!(inbox.recv()).poll(cx);
+                assert!(
+                    matches!(
+                        (&board, &private),
+                        (
+                            Poll::Ready(Err(FeedError::Lagged(0))),
+                            Poll::Ready(Err(FeedError::Lagged(0)))
+                        )
+                    ),
+                    "expected replay requests on both feeds, got {board:?} and {private:?}"
+                );
+                Poll::Ready(())
+            })
+            .await;
+        }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_writer_panic_before_commit_ends_pending_read_watches() -> TestResult {
+    check_read_watches_on_writer_panic(false).await
+}
+
+#[tokio::test]
+async fn a_writer_panic_after_delete_commit_ends_pending_read_watches() -> TestResult {
+    check_read_watches_on_writer_panic(true).await
+}
+
+async fn check_read_watches_on_writer_panic(after_commit: bool) -> TestResult {
+    use board_core::{EventBody, Seq};
+    use board_store::{ItemVisibility, VisibilityScope, WriteDependency};
+    use std::{
+        future::{Future, poll_fn},
+        pin::pin,
+        task::Poll,
+        time::Duration,
+    };
+    use test_support::CommitFault;
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "writer-delete").await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Item to delete")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    let agent = admin.actor.id().ok_or("missing agent")?;
+    let watch = store
+        .watch_visibility(VisibilityScope::hosted(
+            agent,
+            vec![],
+            ItemVisibility::Items(vec![item]),
+        ))
+        .await?;
+    let reply = store
+        .watch_visibility(VisibilityScope::hosted(
+            agent,
+            vec![],
+            ItemVisibility::WriteReply,
+        ))
+        .await?;
+    let dependency = reply.dependency(WriteDependency::Item(item));
+    let cursor = store.head().await?;
+    let own = Some(Seq(cursor.seq.0 + 1));
+    let noted = store.redaction_generation().finished;
+    let mut visible = pin!(watch.revoked_for(own));
+    let mut reply_decision = pin!(dependency.revoked_for(own));
+    let mut redaction = pin!(store.redaction_settled());
+    let (at_hold, release) = test_support::hold_next_revoking_commit(&store);
+    let fault = if after_commit {
+        CommitFault::PanicAfterCommit
+    } else {
+        CommitFault::PanicBeforeCommit
+    };
+    test_support::set_commit_fault(&store, fault);
+    let wait = Duration::from_secs(5);
+    let check_pending = async {
+        tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+        poll_fn(|cx| {
+            assert!(visible.as_mut().poll(cx).is_pending());
+            assert!(reply_decision.as_mut().poll(cx).is_pending());
+            assert!(redaction.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        release.send(())?;
+        TestResult::Ok(())
+    };
+    let delete = store.delete_item(&admin, item, false, false, Precondition::default());
+    let (result, checked) =
+        tokio::time::timeout(wait, async { tokio::join!(delete, check_pending) }).await?;
+    checked?;
+    if after_commit {
+        assert!(matches!(result, Err(StoreError::WriteOutcomeUnknown)));
+        assert!(matches!(
+            store.get_item(item).await,
+            Err(StoreError::NotFound { .. })
+        ));
+        let events = store
+            .events_after(&cursor, &EventFilter::default(), 10)
+            .await?;
+        assert!(events.iter().any(|event| Some(event.seq) == own
+            && matches!(event.body, EventBody::ItemDeleted { item_id, .. } if item_id == item)));
+    } else {
+        assert!(matches!(result, Err(StoreError::Unavailable(_))));
+        assert_eq!(store.get_item(item).await?.value.card.id, item);
+        assert_eq!(store.head().await?, cursor);
+    }
+    poll_fn(|cx| {
+        assert_eq!(
+            visible.as_mut().poll(cx),
+            Poll::Ready(true),
+            "visibility decision"
+        );
+        assert_eq!(
+            reply_decision.as_mut().poll(cx),
+            Poll::Ready(true),
+            "reply decision"
+        );
+        assert_eq!(
+            redaction.as_mut().poll(cx),
+            Poll::Ready(()),
+            "redaction notification"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    let generation = store.redaction_generation();
+    assert!(generation.settled() && generation.committed_since(noted));
+    assert_eq!(generation.committed_except_item_deletes, generation.started);
     Ok(())
 }
 
