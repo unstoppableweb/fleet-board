@@ -7064,7 +7064,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   The item panel preloads its store, controller and thread state as the
   static `itemState.js` chunk.
   Two more budgets guard growth: each lazy chunk stays within 40,960 B,
-  and the total JS and CSS stays at or below 394,907 B (about 385.7 KB)
+  and the total JS and CSS stays at or below 395,067 B (about 385.8 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
