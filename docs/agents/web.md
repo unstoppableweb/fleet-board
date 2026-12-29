@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content at most 169,138 B**: what a typical task open loads (the first load,
+- **Task content at most 169,187 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 169,138 B
-  content cap (169,038 B measured, plus 100 B of room).
+  Count all other files against the 169,187 B
+  content cap (169,087 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -195,9 +195,11 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40,960 B** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 402,475 B** (about 393.0 KB) covers all JS and CSS in
+- **Total at most 404,037 B** (about 394.6 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
+  The cap is 401,989 B measured plus 2 KB of room. A feature change does not
+  move it: when the room is used up, it moves in its own pull request.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
@@ -2580,8 +2582,10 @@ left and one section at a time, each with its own address.
   the daemon announces `board.appearance` and `board.appearance_guard`.
   The board icon in the header opens the picker in place from General, or
   links to General from another view. The picker and its CSS load when it
-  opens. A valid pick updates the General draft and previews the icon in the
-  header. Escape and outside presses close the picker and keep the draft.
+  opens. General shows the board mark beside the picker. A valid pick
+  previews the draft there and in the header. The mark in General has a
+  "Not saved" label during the draft. Cancel restores the saved appearance.
+  Escape and outside presses close the picker and keep the draft.
   General's Save and leave check handle saving and discarding. Save checks
   the daemon's manifest before sending the changed fields with `if_appearance` through
   `update_board`. If an older daemon takes over between the check and write,

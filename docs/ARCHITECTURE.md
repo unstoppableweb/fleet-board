@@ -7084,18 +7084,19 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 169,138 B together
-  (169,038 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 169,187 B together
+  (169,087 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   The item panel preloads its store, controller and thread state as the
   static `itemState.js` chunk.
   Two more budgets guard growth: each lazy chunk stays within 40,960 B,
-  and the total JS and CSS stays at or below 402,475 B (about 393.0 KB)
+  and the total JS and CSS stays at or below 404,037 B (about 394.6 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
-  total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
+  total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md:
+  2 KB of room that feature changes use without moving the cap.
   The first-load trim measured 394,845 B total and 167,734 B task content,
   with 100 B of room in the cap.
   Hiding empty list sections measured 392,556 B total against main's

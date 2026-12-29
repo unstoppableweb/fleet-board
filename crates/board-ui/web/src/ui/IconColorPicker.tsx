@@ -1,7 +1,7 @@
 import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { EntityIcon } from "./EntityIcon";
 import drawings from "./entityDrawings";
-import { Popover } from "./Popover";
+import { Popover, type PopoverProps } from "./Popover";
 import "./icon-color-picker.css";
 
 export interface Appearance {
@@ -12,6 +12,7 @@ export interface Appearance {
 interface Props {
   value: Appearance;
   anchor: HTMLElement;
+  placement?: PopoverProps["placement"];
   fallback: string;
   busy: boolean;
   onPick(patch: Appearance): void;
@@ -125,7 +126,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
   );
 
   return <Popover
-    open anchor={() => props.anchor} opener={props.anchor} role="dialog" label="Board icon and color"
+    open anchor={() => props.anchor} opener={props.anchor} placement={props.placement} role="dialog" label="Board icon and color"
     class="appearance-picker" onClose={props.onClose}
   >
     <div class="appearance-scroll">
