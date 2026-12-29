@@ -147,7 +147,7 @@ export function InboxButton(props: { inbox: InboxUi }): JSX.Element {
     >
       <InboxIcon />Inbox
       <Show when={unread() > 0}>
-        <Count variant="capsule" tone="info" value={unread()} testid="inbox-badge" />
+        <Count variant="capsule" value={unread()} testid="inbox-badge" />
       </Show>
     </button>
   );
