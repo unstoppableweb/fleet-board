@@ -26,7 +26,7 @@ export function Column(props: { status: Status; ctx: BoardCtx; canCreate: boolea
   const shown = (): number => serverTotal() ?? length();
   const filterMore = () => ctx.filterHasMore?.(id());
   const more = () => filterMore() ?? ctx.store.hasMore(column());
-  const failed = () => filterMore() === undefined ? ctx.store.pageError(column()) : ctx.filterGroupError?.(id()) !== undefined;
+  const failed = () => filterMore() === undefined ? ctx.store.pageError(column()) : ctx.filterGroupFailed?.(id());
   const stale = () => filterMore() === undefined && ctx.store.isStale(column());
   const range = createMemo(() => {
     const n = length();

@@ -160,14 +160,15 @@ export function BoardView(props: {
   const sortedByActivity = (): boolean => ownerActivity && sortMode() === "activity";
   // Bumped by BoardFilterController.onChange so SolidJS memos re-read results.
   const [filterVersion, setFilterVersion] = createSignal(0);
+  const [filterLoadFailed, setFilterLoadFailed] = createSignal(false);
   const serverFilterEnabled = hasQueryFeature(props.client.manifest);
   let boardFilter: BoardFilterController | null = null;
-  let boardFilterLoad: Promise<BoardFilterController | null> | null = null;
+  let boardFilterLoad: Promise<void> | null = null;
   let viewDisposed = false;
-  const ensureBoardFilter = (): Promise<BoardFilterController | null> => {
-    if (boardFilter !== null) return Promise.resolve(boardFilter);
+  const ensureBoardFilter = (): void => {
     boardFilterLoad ??= import("../store/boardFilter").then(({ BoardFilterController: Ctrl }) => {
-      const ctrl = new Ctrl(
+      if (viewDisposed) return;
+      boardFilter = new Ctrl(
         props.client.rpc,
         () => store.board()?.id ?? props.boardId ?? props.slug,
         kind,
@@ -175,15 +176,12 @@ export function BoardView(props: {
         () => setFilterVersion((v) => v + 1),
         (msg) => notify(msg),
       );
-      if (viewDisposed) ctrl.dispose();
-      else boardFilter = ctrl;
-      return ctrl;
+      void boardFilter.setFilter(filters(), query());
+      setFilterLoadFailed(false);
     }).catch(() => {
       boardFilterLoad = null;
-      if (!viewDisposed) notify("Could not load server filter");
-      return null;
+      if (!viewDisposed) setFilterLoadFailed(true);
     });
-    return boardFilterLoad;
   };
   const drawer = createSignal<Drawer>(null);
   const [openDrawer, setDrawer] = drawer;
@@ -277,7 +275,7 @@ export function BoardView(props: {
     titleSearch: hasTitleSearch(props.client.manifest),
     filterHasMore: serverFilterEnabled ? (status: StatusId): boolean | undefined => {
       filterVersion();
-      return filtering() ? boardFilter?.hasMore(status) ?? false : undefined;
+      return filtering() ? boardFilter?.hasMore(status) ?? (filterRetryStatus() === status) : undefined;
     } : undefined,
     filterTotal: serverFilterEnabled ? (status: StatusId): number | undefined => {
       filterVersion();
@@ -285,11 +283,12 @@ export function BoardView(props: {
       return boardFilter.total(status);
     } : undefined,
     loadMoreFiltered: serverFilterEnabled ? (status: StatusId, force?: boolean): void => {
-      void boardFilter?.loadMoreFiltered(status, force);
+      if (boardFilter !== null) void boardFilter.loadMoreFiltered(status, force);
+      else if (force && filtering()) ensureBoardFilter();
     } : undefined,
-    filterGroupError: serverFilterEnabled ? (status: StatusId): string | undefined => {
+    filterGroupFailed: serverFilterEnabled ? (status: StatusId): boolean => {
       filterVersion();
-      return boardFilter?.groupError(status);
+      return filterLoadFailed() || boardFilter?.groupError(status) !== undefined;
     } : undefined,
     filterError: serverFilterEnabled ? (): string | null => {
       filterVersion();
@@ -416,6 +415,11 @@ export function BoardView(props: {
       return !store.hidesColumn(status.id);
     }),
   );
+  const filterRetryStatus = createMemo(() => {
+    if (!filterLoadFailed()) return;
+    const shown = shownStatuses();
+    return (shown.find(({ id }) => (view.column(id), store.hasMore(id))) ?? shown[0])?.id;
+  });
   const columnIds = mapArray(shownStatuses, (status) => {
     const ids = createMemo((): readonly string[] => {
       view.column(status.id);
@@ -573,11 +577,7 @@ export function BoardView(props: {
     const q = query();
     if (boardFilter !== null) {
       void boardFilter.setFilter(f, q);
-    } else if (filtering()) {
-      void ensureBoardFilter().then((ctrl) => {
-        if (ctrl !== null && !viewDisposed) void ctrl.setFilter(filters(), query());
-      });
-    }
+    } else if (filtering()) ensureBoardFilter();
   });
 
   // Opening an item (a card, a link, an inbox message) closes them all.
@@ -807,7 +807,7 @@ export function BoardView(props: {
     (filterVersion(), serverFilterEnabled ? filtering() && !boardFilter?.complete(id) : !!query().trim() && !queryFilter());
   const noMatches = createMemo(() =>
     loaded() && !deleted() && !unavailable() && !outOfSync() && !reloading() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
-    columnIds().length > 0 && columnIds().every((c) => c.empty())
+    !filterLoadFailed() && columnIds().length > 0 && columnIds().every((c) => c.empty())
   );
 
   // The header's panel toggles, shared by the inline buttons and the ⋯ menu's rows.

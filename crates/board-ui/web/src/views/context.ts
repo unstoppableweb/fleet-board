@@ -63,9 +63,8 @@ export interface BoardCtx {
   /** The daemon supports title search (manifest feature `item.title_search`). */
   titleSearch?: boolean;
   /**
-   * When a server-side filter query is active: whether that query has more
-   * results beyond the first page. Returns `undefined` when no server filter
-   * is active (fall back to `store.hasMore`).
+   * True when the group has another filtered page or offers Retry for a
+   * module load failure. Returns `undefined` when no server filter is active.
    */
   filterHasMore?(status: StatusId): boolean | undefined;
   /**
@@ -77,11 +76,11 @@ export interface BoardCtx {
   filterTotal?(status: StatusId): number | undefined;
   /**
    * When a server-side filter query is active: loads the next page for the
-   * given status group. Pass `force` to retry after a paging error.
+   * given status group. Pass `force` to retry a failed module load or page.
    */
   loadMoreFiltered?(status: StatusId, force?: boolean): void;
-  /** Per-group paging error when server-filter pagination fails. */
-  filterGroupError?(status: StatusId): string | undefined;
+  /** True when the filter module or a page in this group fails to load. */
+  filterGroupFailed?(status: StatusId): boolean;
   /** Error from the most recent server-filter query (first load or background refresh). */
   filterError?(): string | null;
   /** True while the initial filter query or the given group's next page loads. */
