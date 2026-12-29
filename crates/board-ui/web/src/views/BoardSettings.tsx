@@ -390,37 +390,42 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
             </select>
           </label>
         </Show>
-        <div class="settings-form settings-appearance">
-          {boardMark({ id: props.board().id, ...shownAppearance() }, 20)}
-          <Show when={anchor() || mayEdit()} fallback={<span class="muted">Icon and color</span>}>
-            <Button ref={(element) => { appearanceTrigger = element; }} size="sm" aria-haspopup="dialog" aria-expanded={!!anchor()} disabled={!canOpen()}
-              onClick={() => anchor() ? closePicker() : openPicker(appearanceTrigger)}>
-              Icon and color
-            </Button>
-            <Show when={anchor()} keyed>
-              {(opener) => {
-                const events = new AbortController();
-                const { signal } = events;
-                document.addEventListener("focusin", ({ target }) => {
-                  if (target instanceof Element && target !== opener && !target.closest(".appearance-picker,.lazy-error")) closePicker();
-                }, { signal });
-                opener.addEventListener("blur", ({ relatedTarget }) => { if (!relatedTarget) closePicker(); }, { signal });
-                document.addEventListener("keydown", (event) => {
-                  if (event.defaultPrevented || event.key !== "Escape" || isComposing(event)) return;
-                  event.preventDefault();
-                  closePicker();
-                  opener.focus();
-                }, { signal });
-                onCleanup(() => events.abort());
-                return <Picker value={shownAppearance()} anchor={opener}
-                  onInvalid={setHexError}
-                  fallback={props.board().id} busy={!canOpen()} onPick={pickAppearance} onClose={closePicker} />;
-              }}
+        <div class="settings-field">
+          <div>
+            <span class="settings-label">Icon and color</span>
+            <Show when={draft()}>
+              <span class="muted" role="status" data-testid="general-unsaved">Not saved</span>
             </Show>
-          </Show>
-          <Show when={draft()}>
-            <span class="muted" role="status" data-testid="general-unsaved">Not saved</span>
-          </Show>
+          </div>
+          <div class="editor-actions">
+            {boardMark({ id: props.board().id, ...shownAppearance() }, 20)}
+            <Show when={anchor() || mayEdit()}>
+              <Button ref={(element) => { appearanceTrigger = element; }} size="sm" aria-label="Change icon and color" aria-haspopup="dialog"
+                aria-expanded={!!anchor()} disabled={!canOpen()} onClick={() => anchor() ? closePicker() : openPicker(appearanceTrigger)}>
+                Change
+              </Button>
+              <Show when={anchor()} keyed>
+                {(opener) => {
+                  const events = new AbortController();
+                  const { signal } = events;
+                  document.addEventListener("focusin", ({ target }) => {
+                    if (target instanceof Element && target !== opener && !target.closest(".appearance-picker,.lazy-error")) closePicker();
+                  }, { signal });
+                  opener.addEventListener("blur", ({ relatedTarget }) => { if (!relatedTarget) closePicker(); }, { signal });
+                  document.addEventListener("keydown", (event) => {
+                    if (event.defaultPrevented || event.key !== "Escape" || isComposing(event)) return;
+                    event.preventDefault();
+                    closePicker();
+                    opener.focus();
+                  }, { signal });
+                  onCleanup(() => events.abort());
+                  return <Picker value={shownAppearance()} anchor={opener} placement={opener === appearanceTrigger ? "bottom-end" : undefined}
+                    onInvalid={setHexError}
+                    fallback={props.board().id} busy={!canOpen()} onPick={pickAppearance} onClose={closePicker} />;
+                }}
+              </Show>
+            </Show>
+          </div>
         </div>
         <Show when={conflict()}>
           <p class="settings-form" role="alert">The board icon or color changed.</p>
