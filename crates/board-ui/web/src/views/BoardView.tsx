@@ -1146,12 +1146,15 @@ export function BoardView(props: {
         />
       </Show>
       <Show when={openDrawer() === "instructions" && board()}>
-        {(b) => (
-          <InstructionsPanel version={b().instructions_version} updating={instructionsStale()} admin={admin()}
-            member={member()} slug={slug()} close={() => setDrawer(null)}>
-            <InstructionsText text={b().instructions} refs={refs} />
-          </InstructionsPanel>
-        )}
+        {(b) => {
+          if (b().instructions.trim() !== "") Markdown.preload();
+          return (
+            <InstructionsPanel version={b().instructions_version} updating={instructionsStale()} admin={admin()}
+              member={member()} slug={slug()} close={() => setDrawer(null)}>
+              <InstructionsText text={b().instructions} refs={refs} />
+            </InstructionsPanel>
+          );
+        }}
       </Show>
       <Show when={openDrawer() === "activity" && loaded() && !deleted() && board()}>
         {(b) => (

@@ -98,6 +98,12 @@
   color: var(--fg-secondary);
 }
 
+.panel-body {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: var(--space-item) var(--space-group);
+}
+
 /* The omni-search field: first among the filters, as wide as
    a short title, narrowing with the toolbar. */
 .board-search {

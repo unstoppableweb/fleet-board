@@ -1,5 +1,6 @@
 /* ---- Item detail panel (lazy) -----------------------------------------
-   Loaded with the panel's chunk (`views/panelStyles.ts`). */
+   Loaded with the panel's chunk (`views/panelStyles.ts`); the rules the first
+   load needs stay in `item-panel.css`. */
 
 .item-panel {
   width: min(640px, 100vw);

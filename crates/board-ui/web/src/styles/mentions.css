@@ -24,7 +24,7 @@
 }
 
 /* An `.editor` in the title's font. */
-.editor.title-input {
+.title-input {
   font-family: var(--font-sans);
   font-size: var(--text-m);
   font-weight: var(--font-weight-bold);

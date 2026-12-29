@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content at most 170,033 B**: what a typical task open loads (the first load,
+- **Task content at most 169,577 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 170,033 B
-  content cap (169,933 B measured, plus 100 B of room).
+  Count all other files against the 169,577 B
+  content cap (169,477 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -195,7 +195,7 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40,960 B** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 401,408 B** (about 392.0 KB) covers all JS and CSS in
+- **Total at most 400,700 B** (about 391.3 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -430,16 +430,17 @@ true`): the entry stylesheet carries what the first screen draws (the
 `styles.css` index and the entry's kit rules), and each lazy chunk brings
 the stylesheets its modules import. The lazy panels' surface rules split
 across two shared style modules so each surface loads only its own CSS:
-`views/panelStyles.ts` carries `item-panel.css`, `panel-shell.css`,
-`rich-input.css`, `activity.css`, `attachments.css`, `markdown.css`,
-`mentions.css`, `item-prs.css`, and `item-detail.css` (including the
-relation-form rules) for the item panel, board activity, instructions,
-members, markdown, and mention editors; `DropMessage.tsx`, `prompts.ts`,
-and `FindPrMenu.tsx` import `item-panel.css` directly, `SignInHelp.tsx`
-imports `styles/sign-in-help.css`, and form-field wrapper rules load
+`views/panelStyles.ts` carries `panel-shell.css`, `rich-input.css`,
+`activity.css`, `attachments.css`, `markdown.css`, `mentions.css`,
+`item-prs.css`, and `item-detail.css` (including the relation-form rules)
+for the item panel, board activity, instructions, members, markdown, and
+mention editors; `SignInHelp.tsx` imports `styles/sign-in-help.css` while
+`previewAgent.ts` stays stylesheet-free, and form-field wrapper rules load
 through `ui/form-field.css` (`Field.tsx`, `Select.tsx`, `Combobox.tsx`,
 `TokenNote.tsx`, `Palette.tsx`). Rare menu and panel line icons live in
-`ui/panelIcons.tsx` or their sole lazy view.
+`ui/panelIcons.tsx` or their sole lazy view. Opening the instructions
+drawer with non-empty instructions preloads `Markdown.tsx` in parallel
+with `InstructionsPanel.tsx`.
 `views/sidePanelStyles.ts` carries `inbox-panel.css` and `create-form.css`
 for `InboxPanel.tsx` and `CreateItemForm.tsx`. `BoardSettings.tsx` imports
 `board-settings-page.css` directly. These styles stay out of the task
@@ -453,8 +454,9 @@ in `board.spec.ts` checks that the styles arrive).
 Vite remembers failed stylesheet links as loaded. The build replaces its
 preload helper (`vite.config.ts`, `src/lazyStyles.ts`) but keeps Vite's
 dependency list for each import. Start the dynamic import in parallel with
-the dependency requests, preload the scripts, and wait for the stylesheets
-in that list before resolving. Share each in-flight request. Remove a failed
+the dependency requests, preload the scripts, skip stylesheets already
+linked in the document, and wait for the remaining stylesheets in that
+list before resolving. Share each in-flight request. Remove a failed
 link and its cache entry so Retry requests it again. A failed board tree
 stylesheet must not block an item editor, or the reverse. Check the helper
 module ID and the root-relative asset paths when upgrading Vite.

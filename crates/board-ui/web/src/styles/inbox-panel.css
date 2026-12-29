@@ -8,7 +8,7 @@
   margin: var(--space-inline) var(--space-group) 0;
 }
 
-.panel-body.inbox-body {
+.inbox-body {
   padding: 0;
 }
 
