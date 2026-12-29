@@ -291,7 +291,7 @@ export function BoardView(props: {
     } : undefined,
     filterError: serverFilterEnabled ? (): string | null => {
       filterVersion();
-      return filterLoadFailed() ? "Could not load the filter." : boardFilter?.error ?? null;
+      return filterLoadFailed() ? "load" : boardFilter?.error ?? null;
     } : undefined,
     filterLoading: serverFilterEnabled ? (status?: StatusId): boolean => {
       filterVersion();
@@ -1057,7 +1057,7 @@ export function BoardView(props: {
       <Show when={filterLoadFailed() && filtering() && !deleted() && !unavailable() && !settingsOpen()}>
         <div class="notice error" role="alert" data-testid="filter-load-error" inert={pageOpen()}>
           Could not load the filter.{" "}
-          <button type="button" class="tool" data-testid="filter-retry" onClick={ensureBoardFilter}>
+          <button type="button" class="tool" onClick={ensureBoardFilter}>
             Retry
           </button>
         </div>
