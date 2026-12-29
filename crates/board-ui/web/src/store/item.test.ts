@@ -3491,7 +3491,7 @@ describe("ItemStore milestone reconciliation", () => {
 
     s.applyEvent(event(9, "project_milestone_renamed", {
       project_id: projectId,
-      milestone: { id: m1, project_id: projectId, name: "Older", position: 0 },
+      milestone: { id: m1, project_id: projectId, name: "Stale", position: 0 },
     }, { item: projectId }));
     expect(s.card?.milestone).toEqual({ id: m1, name: "Alpha" });
 

@@ -453,6 +453,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       rpc={props.rpc ?? props.client.rpc}
       self={props.client.agent?.id ?? null}
       member={member}
+      membershipConfirmed={(props.entry.view.board(), store.membershipConfirmed)}
       membershipMark={() => store.membershipMark}
       refusedNotMember={(mark) => props.entry.controller.refusedNotMember(mark)}
       admin={admin}

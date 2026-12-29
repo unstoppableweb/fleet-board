@@ -4407,10 +4407,31 @@ describe("BoardStore milestone reconciliation", () => {
     expect(scan).not.toHaveBeenCalled();
 
     store.seedHeldCards(
-      [card(t1.id, todo, "a0", 3, { project_id: projectId, title: "Delayed", milestone: { id: m1, name: "Older" } })],
+      [card(t1.id, todo, "a0", 3, { project_id: projectId, title: "Delayed", milestone: { id: m1, name: "Stale" } })],
       cursor(boardA, 11),
     );
     expect(store.card(t1.id)).toMatchObject({ version: 3, title: "Delayed", milestone: { id: m1, name: "Alpha" } });
     expect(scan).not.toHaveBeenCalled();
+  });
+
+  it("records a first-seen milestone without scanning held cards, and scans when a known name changes", () => {
+    const store = new BoardStore();
+    const t1 = card("tsk_1", todo, "a0", 1, { project_id: projectId, milestone: { id: m1, name: "Alpha" } });
+    const t2 = card("tsk_2", todo, "b0", 1, { project_id: projectId });
+    store.applySnapshot(snapshot(boardA, 10, [{ status: status(todo, 0), items: [t1, t2], total: 2 }]));
+
+    const scan = vi.spyOn(store as unknown as { applyMilestoneUpdate: (id: string, name: string | null) => void }, "applyMilestoneUpdate");
+    store.applyEvent(event(boardA, 12, "item_updated", {
+      item: card(t2.id, todo, "b0", 2, { project_id: projectId, milestone: { id: m2, name: "Beta" } }),
+    }));
+    expect(store.card(t2.id)?.milestone).toEqual({ id: m2, name: "Beta" });
+    expect(scan).not.toHaveBeenCalled();
+
+    store.seedHeldCards(
+      [card(t2.id, todo, "b0", 2, { project_id: projectId, milestone: { id: m2, name: "Beta 2" } })],
+      cursor(boardA, 14),
+    );
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(store.card(t2.id)?.milestone).toEqual({ id: m2, name: "Beta 2" });
   });
 });

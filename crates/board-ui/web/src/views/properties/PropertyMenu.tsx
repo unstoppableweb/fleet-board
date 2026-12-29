@@ -356,13 +356,23 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   const milestoneLoading = (): boolean => p.kind === "milestone" && milestoneList() === undefined && !milestoneFailed();
   if (p.kind === "milestone" && milestoneProject) {
     let closed = false;
+    let stale = false;
     const abort = new AbortController();
     const close = (): void => {
-      if (closed || p.saving) return;
+      if (closed) return;
+      if (p.saving) {
+        stale = true;
+        return;
+      }
       closed = true;
       abort.abort();
       p.closed();
     };
+    createEffect(() => {
+      if (!p.saving && stale) queueMicrotask(() => {
+        if (!p.saving) close();
+      });
+    });
     onCleanup(() => {
       closed = true;
       abort.abort();

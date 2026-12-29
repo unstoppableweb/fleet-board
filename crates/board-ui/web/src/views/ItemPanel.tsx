@@ -86,6 +86,7 @@ export interface ItemPanelProps {
   hidden?: boolean;
   boardUnavailable?: boolean;
   retryBoard?: () => Promise<void>;
+  membershipConfirmed?: boolean;
   membershipFailed?: boolean;
   retryMembership?: () => void;
   addressBoard?: string;
@@ -1228,7 +1229,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     });
   };
   const milestonesEnabled = (): boolean => props.features?.includes(PROJECT_MILESTONES_FEATURE) ?? false;
-  const milestoneWritable = (): boolean => props.member() === true && !props.membershipFailed && !blocked();
+  const milestoneWritable = (): boolean => props.member() === true && props.membershipConfirmed === true && !props.membershipFailed && !blocked();
   const setMilestone = (id: MilestoneId | null, expectedProject?: string): void => {
     if (disabled() || !milestoneWritable()) return;
     const projectId = expectedProject ?? card().project_id;
