@@ -1,8 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
-import type { EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
+import type { Cursor, EventEnvelope, MethodName, MilestoneRow, Paged, ParamsOf, Rpc } from "../api/types";
 import { ACTIVITY_PAGE, ActivityFeed, actorLabel, admits } from "./activity";
-import { projectTasksDirty } from "./projectTasks";
+import { ProjectMilestonesController, projectTasksDirty } from "./projectTasks";
 
 const store = "dbs_a";
 
@@ -513,5 +513,120 @@ describe("ActivityFeed and board-level events", () => {
     feed.applyEvent(boardEvent(8, "member_role_changed", { ...member, role: "member", previous_role: "admin" }));
     feed.applyEvent(boardEvent(9, "status_created"));
     expect(seqs(feed)).toEqual([8, 7, 5, 4, 3]);
+  });
+});
+
+describe("ProjectMilestonesController", () => {
+  const cursor = (seq: number, id = "store-a"): Cursor => `${id}.${seq}.m` as Cursor;
+  const row = (id: string, name: string, scope: number, completed: number): MilestoneRow => ({
+    milestone: { id, project_id: "proj-a", name, position: 0 },
+    counts: { scope, started: 0, completed },
+  });
+
+  it("ignores a lower-sequence same-store answer and resets the cursor bound on reload", async () => {
+    const responses = [
+      { milestones: [row("ms-a", "Alpha", 2, 1)], unassigned: { scope: 1, started: 0, completed: 0 }, cursor: cursor(12) },
+      { milestones: [row("ms-a", "Stale", 9, 0)], unassigned: { scope: 0, started: 0, completed: 0 }, cursor: cursor(10) },
+      { milestones: [row("ms-a", "Rebuilt", 1, 1)], unassigned: { scope: 0, started: 0, completed: 0 }, cursor: cursor(4) },
+    ];
+    const rpc = vi.fn(async () => responses.shift()) as unknown as Rpc;
+    const ctrl = new ProjectMilestonesController(rpc, () => "proj-a", undefined, 0);
+
+    await ctrl.load();
+    expect(ctrl.rows).toEqual([row("ms-a", "Alpha", 2, 1)]);
+    expect(ctrl.unassigned.scope).toBe(1);
+
+    await ctrl.load();
+    expect(ctrl.rows).toEqual([row("ms-a", "Alpha", 2, 1)]);
+    expect(ctrl.unassigned.scope).toBe(1);
+
+    await ctrl.load(true);
+    expect(ctrl.rows).toEqual([row("ms-a", "Rebuilt", 1, 1)]);
+    expect(ctrl.unassigned.scope).toBe(0);
+    ctrl.dispose();
+  });
+
+  it("ignores a superseded generation answer and keeps shown rows until the replacement lands", async () => {
+    const pending: Array<{ resolve: (v: unknown) => void; signal?: AbortSignal }> = [];
+    const rpc = vi.fn((_m: string, _p: unknown, signal?: AbortSignal) => new Promise((resolve) => pending.push({ resolve, signal }))) as unknown as Rpc;
+    const ctrl = new ProjectMilestonesController(rpc, () => "proj-a", undefined, 0);
+
+    const first = ctrl.load();
+    pending[0]!.resolve({
+      milestones: [row("ms-a", "Alpha 2", 2, 1)],
+      unassigned: { scope: 0, started: 0, completed: 0 },
+      cursor: cursor(10),
+    });
+    await first;
+    expect(ctrl.rows[0]!.milestone.name).toBe("Alpha 2");
+
+    const inFlight = ctrl.load();
+    expect(pending).toHaveLength(2);
+    const reloaded = ctrl.load(true);
+    expect(pending[1]!.signal?.aborted).toBe(true);
+    expect(ctrl.rows[0]!.milestone.name).toBe("Alpha 2");
+
+    pending[1]!.resolve({
+      milestones: [row("ms-a", "Stale", 5, 0)],
+      unassigned: { scope: 3, started: 0, completed: 0 },
+      cursor: cursor(11),
+    });
+    await inFlight;
+    await reloaded;
+    expect(ctrl.rows[0]!.milestone.name).toBe("Alpha 2");
+    expect(ctrl.unassigned.scope).toBe(0);
+
+    expect(pending).toHaveLength(3);
+    pending[2]!.resolve({
+      milestones: [row("ms-a", "Alpha 3", 2, 2)],
+      unassigned: { scope: 1, started: 0, completed: 0 },
+      cursor: cursor(14),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctrl.rows[0]!.milestone.name).toBe("Alpha 3");
+    expect(ctrl.unassigned.scope).toBe(1);
+    ctrl.dispose();
+  });
+
+  it("publishes an in-flight answer, runs one follow-up read, and updates under steady events", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending: Array<(v: unknown) => void> = [];
+      const rpc = vi.fn(() => new Promise((resolve) => pending.push(resolve))) as unknown as Rpc;
+      const ctrl = new ProjectMilestonesController(rpc, () => "proj-a", undefined, 250);
+
+      for (let i = 0; i < 5; i += 1) {
+        ctrl.schedule();
+        await vi.advanceTimersByTimeAsync(50);
+      }
+      expect(rpc).toHaveBeenCalledTimes(1);
+
+      ctrl.schedule();
+      ctrl.schedule();
+      pending[0]!({
+        milestones: [row("ms-a", "Alpha", 2, 0)],
+        unassigned: { scope: 0, started: 0, completed: 0 },
+        cursor: cursor(10),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctrl.rows[0]!.counts.scope).toBe(2);
+      expect(rpc).toHaveBeenCalledTimes(2);
+
+      pending[1]!({
+        milestones: [],
+        unassigned: { scope: 2, started: 0, completed: 0 },
+        cursor: cursor(12),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctrl.rows).toEqual([]);
+      expect(ctrl.unassigned.scope).toBe(2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(rpc).toHaveBeenCalledTimes(2);
+      ctrl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

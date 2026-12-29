@@ -178,3 +178,58 @@
   color: var(--fg-tertiary);
   font-variant-numeric: tabular-nums;
 }
+
+.milestone-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-tight);
+  min-width: 0;
+  padding: var(--space-tight) 0;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.milestone-row .ui-icon {
+  flex: none;
+  height: var(--text-xs--line-height);
+  color: var(--fg-secondary);
+}
+
+.milestone-row[data-done="true"] .ui-icon {
+  color: var(--status-completed);
+}
+
+.milestone-row[data-unassigned="true"] .milestone-name,
+.milestone-row[data-unassigned="true"] .ui-icon {
+  color: var(--fg-secondary);
+}
+
+.milestone-name {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: var(--fg-primary);
+}
+
+.milestone-stats {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-tight);
+  flex: none;
+}
+
+.milestone-count,
+.milestone-percent {
+  flex: none;
+  color: var(--fg-tertiary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.milestone-percent {
+  min-width: 4ch;
+}

@@ -36,6 +36,10 @@ export function progressCounts(tasks: readonly ProgressTask[]): ProgressCounts {
   return { scope: tasks.length, started, completed };
 }
 
+export function milestonePercent(counts: Pick<ProgressCounts, "scope" | "completed">): number {
+  return counts.scope <= 0 ? 0 : Math.round((counts.completed / counts.scope) * 100);
+}
+
 /** One owner's task count; `id` null is "No owner". */
 export interface OwnerCount {
   id: string | null;
