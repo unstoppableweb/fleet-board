@@ -86,8 +86,20 @@ Use the name of the runtime login role for `RUNTIME`. The command refuses
 boardd migrate --database-schema SCHEMA --print-grants RUNTIME > runtime-grants.sql
 ```
 
-Connect with `psql` as the owner. Begin a transaction. Run
-`\i runtime-grants.sql` in that session. Commit if all grants succeed.
+Connect with `psql` as the owner and begin a transaction. If the runtime
+role has table-level `UPDATE` on `deliveries` from an older push delivery
+setup, revoke it first:
+
+```sql
+REVOKE UPDATE ON SCHEMA.deliveries FROM RUNTIME;
+```
+
+Then run `\i runtime-grants.sql` in the same session, and commit if all
+statements succeed. After the commit,
+`has_column_privilege('RUNTIME', 'SCHEMA.deliveries', 'state', 'UPDATE')`
+must be true and
+`has_table_privilege('RUNTIME', 'SCHEMA.deliveries', 'UPDATE')` must be false.
+
 The grants let the runtime role do these operations.
 
 - Read workspace metadata for the open check.
@@ -108,13 +120,6 @@ The grants let the runtime role do these operations.
 Keep `migration_lock`, `board_slug_locks` and `item_key_locks` private to the
 owner. The schema check refuses a workspace with grants to other roles
 on these tables.
-If the runtime role has table-level `UPDATE` on `deliveries` from an older
-push delivery setup, revoke it as the owner before applying the generated
-grants. Apply both steps in one transaction.
-
-```sql
-REVOKE UPDATE ON SCHEMA.deliveries FROM RUNTIME;
-```
 
 ## Run `boardd migrate`
 
