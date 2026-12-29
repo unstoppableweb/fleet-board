@@ -1179,20 +1179,30 @@ test("labels: added, swapped within a group and removed in the panel, live in an
   const menu = page.getByTestId("labels-menu");
   await edit.click();
   await expect(menu).toBeVisible();
+  const bugOption = menu.getByRole("menuitemcheckbox", { name: "bug" });
   await menu.getByTestId("label-option").filter({ hasText: "bug" }).click();
-  await expect(menu.getByRole("menuitemcheckbox", { name: "bug" })).toHaveAttribute("aria-checked", "true");
+  await expect(bugOption).toHaveAttribute("aria-checked", "true");
+  await expect(bugOption).toBeEnabled();
   await expect.poll(shown(other)).toEqual(["bug"]);
 
   // A group is a submenu; its labels swap (exclusive), the daemon replacing the first.
   await menu.getByTestId("label-group").filter({ hasText: "Size" }).click();
-  await page.getByRole("menuitemradio", { name: "S", exact: true }).click();
+  const sizeS = page.getByRole("menuitemradio", { name: "S", exact: true });
+  await sizeS.click();
+  await expect(sizeS).toHaveAttribute("aria-checked", "true");
+  await expect(sizeS).toBeEnabled();
   await expect.poll(shown(other)).toEqual(["S", "bug"]);
-  await page.getByRole("menuitemradio", { name: "M", exact: true }).click();
+  const sizeM = page.getByRole("menuitemradio", { name: "M", exact: true });
+  await sizeM.click();
+  await expect(sizeM).toHaveAttribute("aria-checked", "true");
+  await expect(sizeM).toBeEnabled();
   await expect.poll(shown(other)).toEqual(["M", "bug"]);
   await expect.poll(applied).toEqual(["M", "bug"]);
 
   // Unchecking removes; Escape closes (a submenu first) and focus returns to the button.
-  await menu.getByRole("menuitemcheckbox", { name: "bug" }).click();
+  await bugOption.click();
+  await expect(bugOption).toHaveAttribute("aria-checked", "false");
+  await expect(bugOption).toBeEnabled();
   await expect.poll(shown(other)).toEqual(["M"]);
   for (let i = 0; i < 3 && (await menu.count()) > 0; i += 1) await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
