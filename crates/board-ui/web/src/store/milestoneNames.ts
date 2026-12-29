@@ -64,24 +64,6 @@ export class MilestoneMap {
     return { card, updated };
   }
 
-  /** Records a milestone's name at `seq` when absent or at a higher sequence. */
-  note(id: string, name: string, seq: number): void {
-    const held = this.state.get(id);
-    if (held === undefined || seq > held.seq) this.state.set(id, { name, seq });
-  }
-
-  /** Known name for `id` when present and active, else `fallback`. */
-  nameOf(id: string, fallback: string): string {
-    const held = this.state.get(id);
-    return held !== undefined && held.name !== null ? held.name : fallback;
-  }
-
-  /** True when a deletion event for `id` sits at a higher sequence than `seq`. */
-  isDeletedAfter(id: string, seq: number): boolean {
-    const held = this.state.get(id);
-    return held !== undefined && held.name === null && held.seq > seq;
-  }
-
   /** Applies the current known name or deletion to `card`. */
   applyTo(card: ItemCard): ItemCard {
     const m = card.milestone;

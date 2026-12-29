@@ -2,7 +2,6 @@ import { isApiError } from "../api/client";
 import { cursorSeq, cursorStoreId, type Cursor, type EventEnvelope, type MilestoneCounts, type MilestoneRow, type Rpc } from "../api/types";
 import { readChanges } from "../history";
 import { eventItemId } from "./activity";
-import type { MilestoneMap } from "./milestoneNames";
 
 const TASK_EVENTS = new Set(["item_created", "item_updated", "owner_changed", "item_moved", "item_claimed", "item_released", "item_deleted", "item_board_changed"]);
 const MILESTONE_CATALOG_EVENTS = new Set(["project_milestone_created", "project_milestone_renamed", "project_milestone_deleted", "project_milestones_reordered"]);
@@ -31,13 +30,10 @@ export function projectTasksDirty(event: EventEnvelope, board: string, project: 
   return inProjectScope(event, project);
 }
 
-export function projectMilestoneEventMatches(event: EventEnvelope, project: string): boolean {
-  if (!MILESTONE_CATALOG_EVENTS.has(event.kind)) return false;
-  return (isRecord(event.data) && event.data.project_id === project) || event.item === project;
-}
-
 export function projectMilestonesDirty(event: EventEnvelope, board: string, project: string, taskIds: ReadonlySet<string>): boolean {
-  if (MILESTONE_CATALOG_EVENTS.has(event.kind)) return projectMilestoneEventMatches(event, project);
+  if (MILESTONE_CATALOG_EVENTS.has(event.kind)) {
+    return (isRecord(event.data) && event.data.project_id === project) || event.item === project;
+  }
   if (event.kind === "status_updated" || event.kind === "status_deleted") return event.board === board;
   if (!MILESTONE_TASK_EVENTS.has(event.kind)) return false;
   const id = eventItemId(event);
@@ -62,6 +58,7 @@ export class ProjectMilestonesController {
   rows: readonly MilestoneRow[] = [];
   unassigned: MilestoneCounts = EMPTY_COUNTS;
   loaded = false;
+  hasSucceeded = false;
   failed = false;
   hidden = false;
   busy = false;
@@ -81,7 +78,6 @@ export class ProjectMilestonesController {
     private readonly project: () => string,
     private readonly onUnauthorized?: () => void,
     private readonly debounceMs = 250,
-    private readonly names?: MilestoneMap,
   ) {}
 
   subscribe(fn: () => void): () => void {
@@ -143,13 +139,12 @@ export class ProjectMilestonesController {
       }
       this.appliedGeneration = gen;
       this.lastCursor = res.cursor;
-      const rows = res.milestones.filter((row) => !this.names?.isDeletedAfter(row.milestone.id, seq));
-      for (const row of rows) this.names?.note(row.milestone.id, row.milestone.name, seq);
-      this.rows = rows;
+      this.rows = res.milestones;
       this.unassigned = res.unassigned;
       this.failed = false;
       this.hidden = false;
       this.loaded = true;
+      this.hasSucceeded = true;
     } catch (err) {
       if (this.disposed || abort.signal.aborted) return;
       if (isApiError(err) && err.code === "unauthorized") {

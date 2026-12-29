@@ -23,8 +23,7 @@ import { ActivityFeed, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../s
 import { ActivityActors } from "../store/activityActors";
 import { agentLabel } from "../store/agents";
 import { dateDay, daySeries, milestonePercent, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
-import { MilestoneMap } from "../store/milestoneNames";
-import { inProjectScope, projectMilestoneEventMatches, ProjectMilestonesController, projectMilestonesDirty, projectTasksDirty } from "../store/projectTasks";
+import { inProjectScope, ProjectMilestonesController, projectMilestonesDirty, projectTasksDirty } from "../store/projectTasks";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
 import { MilestoneIcon } from "../ui/icons";
@@ -165,9 +164,8 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   void read();
   const taskIds = createMemo(() => new Set(tasks().map((task) => task.id)));
 
-  const milestoneNames = new MilestoneMap();
   const milestonesEnabled = props.features?.includes(PROJECT_MILESTONES_FEATURE) ?? false;
-  const milestones = milestonesEnabled ? new ProjectMilestonesController(props.rpc, projectId, props.onUnauthorized, 250, milestoneNames) : null;
+  const milestones = milestonesEnabled ? new ProjectMilestonesController(props.rpc, projectId, props.onUnauthorized) : null;
   const [msTick, setMsTick] = createSignal(0, { equals: false });
   const [showMsLoading, setShowMsLoading] = createSignal(false);
   if (milestones !== null) {
@@ -224,10 +222,6 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       if (milestones !== null && projectMilestonesDirty(event, props.boardId, projectId(), taskIds())) {
         milestones.schedule();
       }
-      if (milestones !== null && projectMilestoneEventMatches(event, projectId())) {
-        if (milestoneNames.applyEvent(event) !== undefined) setMsTick(0);
-        return;
-      }
       if (event.item === projectId()) {
         if (event.kind === "comment_deleted" || event.kind === "comment_revisions_purged") p.refreshComments();
         return;
@@ -244,7 +238,6 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   );
   onCleanup(props.onReload(() => {
     refreshOnLive = false;
-    milestoneNames.clear();
     refreshActivity();
     void read();
     void milestones?.load(true);
@@ -304,11 +297,12 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     </section>
   );
 
-  let msSection: HTMLElement | undefined;
+  let pageEl: HTMLDivElement | undefined;
   const msRows = () => (msTick(), milestones?.rows ?? []);
   const milestoneRows = capped(msRows, undefined, (row) => row.milestone.id);
   const msUnassigned = () => (msTick(), milestones?.unassigned ?? { scope: 0, started: 0, completed: 0 });
   const msLoaded = () => (msTick(), milestones?.loaded ?? false);
+  const msHasSucceeded = () => (msTick(), milestones?.hasSucceeded ?? false);
   const msFailed = () => (msTick(), milestones?.failed ?? false);
   const msHidden = () => (msTick(), milestones?.hidden ?? false);
   const msBusy = () => (msTick(), milestones?.busy ?? false);
@@ -316,11 +310,11 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const showMilestonesSection = () =>
     milestones !== null &&
     !msHidden() &&
-    (msFailed() || (!msLoaded() && showMsLoading()) || (msLoaded() && msHasRows()));
+    (msHasRows() || (!msHasSucceeded() && (msFailed() || (!msLoaded() && showMsLoading()))));
   keepFocusOnChange(
     () => `${showMilestonesSection()}:${msFailed()}`,
-    (el) => msSection?.contains(el) === true,
-    () => msSection?.closest<HTMLElement>(".item-panel") ?? undefined,
+    (el) => el.closest('[data-testid="project-milestones"]') !== null,
+    () => pageEl?.closest<HTMLElement>(".item-panel") ?? undefined,
   );
   const milestoneSummary = (counts: { scope: number; completed: number }): string =>
     `${counts.completed} of ${counts.scope} ${counts.scope === 1 ? "task" : "tasks"} done, ${milestonePercent(counts)}%`;
@@ -335,7 +329,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
 
   const milestonesSection = (
     <Show when={showMilestonesSection()}>
-      <section ref={msSection} class="item-section project-summary" aria-labelledby="project-milestones-head" data-testid="project-milestones" data-loaded={msLoaded() ? "true" : "false"}>
+      <section class="item-section project-summary" aria-labelledby="project-milestones-head" data-testid="project-milestones" data-loaded={msLoaded() ? "true" : "false"}>
         <h3 id="project-milestones-head">Milestones</h3>
         <Show
           when={msHasRows()}
@@ -349,7 +343,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
           <ul class="column-list project-milestones-list">
             <For each={milestoneRows.shown()}>
               {(row) => {
-                const name = () => (msTick(), redactText(milestoneNames.nameOf(row.milestone.id, row.milestone.name)));
+                const name = () => redactText(row.milestone.name);
                 const done = () => row.counts.scope > 0 && row.counts.completed === row.counts.scope;
                 const summary = () => milestoneSummary(row.counts);
                 return (
@@ -678,7 +672,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     </div>
   );
   return (
-    <div class="project-page" data-testid="project-page" data-tab={tab()}>
+    <div ref={pageEl} class="project-page" data-testid="project-page" data-tab={tab()}>
       {p.grid(
         <>
           {progress}

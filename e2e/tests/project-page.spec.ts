@@ -154,9 +154,10 @@ test("a project page shows milestones with server counts and updates live", asyn
   await expect(section.locator("button, a")).toHaveCount(0);
 
   await rpc(state, "move_item", { item: t2.item.id, to: { status: "Done" } });
-  await rpc(state, "rename_project_milestone", { project: project.item.id, milestone: m2.milestone.id, name: "General availability" });
   await expect(rows.nth(0).getByTestId("project-milestone-count")).toHaveText("2/2");
   await expect(rows.nth(0).getByTestId("project-milestone-percent")).toHaveText("100%");
   await expect(rows.nth(0)).toHaveAttribute("data-done", "true");
+
+  await rpc(state, "rename_project_milestone", { project: project.item.id, milestone: m2.milestone.id, name: "General availability" });
   await expect(rows.nth(1)).toContainText("General availability");
 });
