@@ -6389,7 +6389,10 @@ setup each use at most `connect_timeout`. The final address can use the
 attempt deadline for setup. Primary and workspace checks run under the
 driver that discards server notices. An unsuccessful primary probe or
 a setup transport failure advances to the next address within the
-deadline. Workspace and logging-policy failures end the attempt.
+deadline. After an authentication refusal, the client tries the other addresses
+of that host within its window. If none succeeds, the attempt ends with an
+authentication refusal. Workspace and logging-policy failures also end the
+attempt.
 A connection-limit refusal (SQLSTATE 53300) permits one retry on the same
 address, with jitter. Queued writes share a recent writer reconnect failure.
 

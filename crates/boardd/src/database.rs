@@ -17,9 +17,6 @@ use board_store_postgres::{
 
 use crate::report;
 
-/// The text of a database fault that has no more exact class.
-const DATABASE_FAULT: &str = "could not open the database: connection, authentication or server error; check the runtime URL, the role and the network";
-
 /// The text of a missing schema name.
 pub(crate) const SCHEMA_UNSET: &str =
     "the workspace schema is not set; pass --database-schema NAME or set BOARD_DATABASE_SCHEMA";
@@ -473,7 +470,8 @@ impl PgStart {
                 ),
             ),
             LockError::InvalidSchemaName => Refused::new(2, error.to_string()),
-            LockError::Database => database_fault(failure),
+            LockError::Connect(error) => refusal(&error, failure),
+            LockError::Database => refusal(&RuntimeOpenError::Database, failure),
         })
     }
 
@@ -498,11 +496,15 @@ impl PgStart {
 
 /// The refusal of a database fault, with the TLS class line when
 /// the last handshake failed.
-fn database_fault(failure: Option<TlsFailure>) -> Refused {
+fn database_fault(error: &RuntimeOpenError, failure: Option<TlsFailure>) -> Refused {
+    const DATABASE_FAULT: &str = "could not open the database: connection, authentication or server error; check the runtime URL, the role and the network";
     let tls = failure.map_or_else(String::new, |failure| {
         format!("\nboardd: TLS: {}", tls_line(failure))
     });
-    Refused::new(1, format!("{DATABASE_FAULT}{tls}"))
+    if matches!(error, RuntimeOpenError::Database) {
+        return Refused::new(1, format!("{DATABASE_FAULT}{tls}"));
+    }
+    Refused::new(1, format!("{error}{tls}"))
 }
 
 /// The exit code and text of a start that the open refuses. The match
@@ -556,10 +558,12 @@ fn refusal(error: &RuntimeOpenError, failure: Option<TlsFailure>) -> Refused {
             1,
             "a lock wait timed out (a migration may be running); start boardd again".to_owned(),
         ),
-        RuntimeOpenError::UnsupportedServerVersion | RuntimeOpenError::UnsupportedEncoding => {
-            (1, error.to_string())
+        RuntimeOpenError::UnsupportedServerVersion
+        | RuntimeOpenError::UnsupportedEncoding
+        | RuntimeOpenError::AuthenticationFailed => (1, error.to_string()),
+        RuntimeOpenError::Database | RuntimeOpenError::Unreachable => {
+            return database_fault(error, failure);
         }
-        RuntimeOpenError::Database => return database_fault(failure),
     };
     Refused::new(code, text)
 }
@@ -638,7 +642,9 @@ pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
                 "a boardd is serving this workspace; stop it first",
             )),
             Err(error @ LockError::InvalidSchemaName) => Err(Refused::new(2, error.to_string())),
-            Err(LockError::Database) => Err(Refused::new(1, "database error")),
+            Err(LockError::Connect(_) | LockError::Database) => {
+                Err(Refused::new(1, "database error"))
+            }
         };
         (result, endpoint.last_failure())
     })

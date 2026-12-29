@@ -281,6 +281,8 @@ pub enum ConnectorError {
     TlsDisabled,
     /// The TLS handshake failed. [`Connector::last_failure`] has the class.
     Handshake,
+    /// The socket failed during the TLS handshake.
+    HandshakeTransport,
 }
 
 impl fmt::Display for ConnectorError {
@@ -292,12 +294,24 @@ impl fmt::Display for ConnectorError {
             Self::TlsSetup => "TLS setup failed",
             Self::InvalidServerName => "the database host is not a valid TLS server name",
             Self::TlsDisabled => "TLS is off for this connector",
-            Self::Handshake => "the TLS handshake failed",
+            Self::Handshake | Self::HandshakeTransport => "the TLS handshake failed",
         })
     }
 }
 
 impl std::error::Error for ConnectorError {}
+
+pub(crate) fn is_transport(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref() == Some(&ConnectorError::HandshakeTransport)
+        || error.downcast_ref::<io::Error>().is_some_and(|error| {
+            use io::ErrorKind as K;
+            let kind = error.kind();
+            matches!(kind, K::TimedOut | K::BrokenPipe | K::ConnectionRefused)
+                || matches!(kind, K::ConnectionReset | K::ConnectionAborted)
+                || matches!(kind, K::NetworkDown | K::NetworkUnreachable)
+                || matches!(kind, K::NotConnected | K::HostUnreachable | K::NotFound)
+        })
+}
 
 /// The class of the last failed handshake. It has no host, name or
 /// certificate text.
@@ -730,7 +744,12 @@ where
                 Err(error) => {
                     self.failure
                         .store(TlsFailure::classify(&error).code(), Ordering::Relaxed);
-                    Err(ConnectorError::Handshake)
+                    let eof = error.kind() == io::ErrorKind::UnexpectedEof;
+                    Err(if eof || is_transport(&error) {
+                        ConnectorError::HandshakeTransport
+                    } else {
+                        ConnectorError::Handshake
+                    })
                 }
             }
         })

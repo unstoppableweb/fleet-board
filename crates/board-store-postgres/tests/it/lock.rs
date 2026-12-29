@@ -15,7 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use board_store_postgres::{Endpoint, LockError, MigrateError, TlsMode, lock_key, lock_probe_sql};
+use board_store_postgres::{
+    Endpoint, LockError, MigrateError, RuntimeOpenError, TlsMode, lock_key, lock_probe_sql,
+};
 use postgres::config::Host;
 
 use crate::{connect::url_of, fixture::Workspace, harness::TestResult};
@@ -424,7 +426,10 @@ fn a_stalled_server_ends_each_call_of_the_lock_session_at_its_deadline() -> Test
     let taken = within(Duration::from_secs(8), move || {
         endpoint.lock_workspace(&schema).map(drop)
     });
-    assert_eq!(taken, Some(Err(LockError::Database)), "the connect hung");
+    assert_eq!(
+        taken,
+        Some(Err(LockError::Connect(RuntimeOpenError::Unreachable)))
+    );
     // 2. A probe that never answers ends the session and the lock.
     proxy.stall.store(false, Ordering::SeqCst);
     let tick = Duration::from_millis(100);

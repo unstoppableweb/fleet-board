@@ -123,6 +123,10 @@ pub enum RuntimeOpenError {
     /// superuser or database setting) and `log_parameter_max_length_on_error`
     /// must both be 0. Only the store's sessions check it.
     ParameterLogging,
+    /// The client could not connect to PostgreSQL.
+    Unreachable,
+    /// PostgreSQL rejected the authentication.
+    AuthenticationFailed,
     /// Another database error.
     Database,
 }
@@ -155,6 +159,8 @@ impl fmt::Display for RuntimeOpenError {
             Self::ParameterLogging => {
                 f.write_str("the server can log bind values; set log_parameter_max_length = 0")
             }
+            Self::Unreachable => f.write_str("PostgreSQL server is unreachable"),
+            Self::AuthenticationFailed => f.write_str("PostgreSQL authentication failed"),
             Self::Database => f.write_str("database error"),
         }
     }
