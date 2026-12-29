@@ -100,6 +100,7 @@ export interface MenuListProps {
   filter?: "type" | "none";
   /** An editable filter in the menu, including on touch devices. */
   searchLabel?: string;
+  pinSearch?: boolean;
   /** The filter text from the caller's field (listbox mode). */
   query?: () => string;
   /** Several choices (listbox mode: `aria-multiselectable`). */
@@ -155,6 +156,14 @@ export function MenuList(props: MenuListProps): JSX.Element {
   };
   const setTyped = (value: string): void => {
     const next = normalize(value);
+    if (props.pinSearch && (next === "") !== (typed() === "")) {
+      const layer = listEl?.closest<HTMLElement>(".ui-popover");
+      if (layer) {
+        const { width, height } = layer.getBoundingClientRect();
+        layer.style.width = next ? `${width}px` : "";
+        layer.style.height = next ? `${height}px` : "";
+      }
+    }
     if (search && search.value !== next) search.value = next;
     writeTyped(next);
   };
@@ -889,7 +898,7 @@ export function Menu(props: MenuProps): JSX.Element {
     if (reason === "escape" || reason === "select" || reason === "back") props.returnFocus?.()?.focus();
   };
   return (
-    <Popover open={props.open} anchor={props.anchor} placement={props.placement} layer={layer} onClose={close} testid={props.layerTestid} dismissable={() => !props.waiting}>
+    <Popover open={props.open} anchor={props.anchor} placement={props.placement} layer={layer} onClose={close} testid={props.layerTestid} class={props.pinSearch ? "ui-menu-pin-search" : undefined} dismissable={() => !props.waiting}>
       <MenuList {...props} layer={layer} mode="menu" onClose={close} returnFocus={props.returnFocus} />
     </Popover>
   );
