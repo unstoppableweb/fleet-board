@@ -568,7 +568,7 @@ async fn writer_stop_exits_during_savepoint_cleanup() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writer_stop_exits_and_keeps_a_committed_item() -> TestResult {
-    check_writer_exit("panic", false, 1).await
+    check_writer_exit("panic", true, 1).await
 }
 
 async fn check_writer_exit(mode: &str, unknown: bool, stored: usize) -> TestResult {
@@ -622,6 +622,31 @@ async fn check_writer_exit(mode: &str, unknown: bool, stored: usize) -> TestResu
         let log = String::from_utf8_lossy(&output.stderr);
         assert_eq!(log.matches("sqlite.writer.stopped").count(), 1);
         assert_eq!(log.lines().filter(|line| line.contains("ERROR")).count(), 1);
+        let stop = log
+            .lines()
+            .find(|line| line.contains("sqlite.writer.stopped"))
+            .ok_or("writer stop log missing")?;
+        let (step, class) = match mode {
+            "open" => ("commit", "Some(DatabaseBusy)"),
+            "panic" => ("panic", "None"),
+            _ => {
+                let step = match mode {
+                    "key-prune" => "key_prune_rollback",
+                    "inbox-prune" => "inbox_prune_rollback",
+                    "savepoint" => "savepoint_rollback",
+                    _ => return Err("unknown writer stop mode".into()),
+                };
+                (step, "Some(AuthorizationForStatementDenied)")
+            }
+        };
+        assert!(stop.contains(&format!("step=\"{step}\"")), "writer step");
+        assert!(
+            stop.contains(&format!("sqlite_error_class={class}")),
+            "SQLite error class"
+        );
+        for value in [token, "Review", "review-request", "not authorized"] {
+            assert!(!log.contains(value), "writer log contains a private value");
+        }
         let unavailable = reply["error"]["code"] == "unavailable";
         assert!(unavailable, "the write reports unavailable");
         let outcome_unknown = reply["error"]["details"]["outcome"] == "unknown";

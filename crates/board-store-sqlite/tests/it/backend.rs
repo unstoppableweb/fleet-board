@@ -3871,6 +3871,65 @@ async fn scoped_fixture_board(
 }
 
 #[tokio::test]
+async fn a_writer_panic_reports_the_outcome_of_the_active_batch() -> TestResult {
+    use std::{
+        future::{Future, poll_fn},
+        pin::pin,
+        task::Poll,
+        time::Duration,
+    };
+
+    for after_commit in [false, true] {
+        let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+        let board = scoped_fixture_board(&store, &admin, "writer-batch").await?;
+        let item = store
+            .create_item(&admin, task_input(board, "Item to delete")?, None)
+            .await?
+            .value
+            .item;
+        if after_commit {
+            test_support::set_commit_probe(
+                &store,
+                Some(Arc::new(|_, _| panic!("stop after the commit"))),
+            );
+        } else {
+            test_support::set_commit_fault(&store, test_support::CommitFault::PanicBeforeCommit);
+        }
+        let (release, reached) = test_support::hold_next_batch(&store);
+        let mut first = pin!(store.create_item(&admin, task_input(board, "First item")?, None));
+        let mut second = pin!(store.create_item(&admin, task_input(board, "Second item")?, None));
+        let mut alone =
+            pin!(store.delete_item(&admin, item.id, false, false, Precondition::default()));
+        poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(second.as_mut().poll(cx).is_pending());
+            assert!(alone.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(5))).await??;
+        assert_eq!(test_support::queued_jobs(&store), 2);
+        release.send(())?;
+        let (first, second, alone) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(first, second, alone)
+        })
+        .await?;
+        for result in [first, second] {
+            if after_commit {
+                assert!(matches!(result, Err(StoreError::WriteOutcomeUnknown)));
+            } else {
+                assert!(matches!(result, Err(StoreError::Unavailable(_))));
+            }
+        }
+        assert!(matches!(alone, Err(StoreError::Unavailable(_))));
+        let conn = rusqlite::Connection::open(dir.path().join("board.db"))?;
+        let count: i64 = conn.query_row("SELECT count(*) FROM items", [], |row| row.get(0))?;
+        assert_eq!(count, if after_commit { 3 } else { 1 });
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_feeds_request_ordered_replay_after_an_unknown_outcome() -> TestResult {
     use board_core::Seq;
     use board_store::{DrainStatus, FeedError};
