@@ -4,6 +4,7 @@
 
 mod connect;
 mod fixture;
+mod grants;
 mod harness;
 mod lock;
 mod schema;

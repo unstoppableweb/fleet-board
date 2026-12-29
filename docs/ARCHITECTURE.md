@@ -6285,6 +6285,10 @@ daemon turns the targets that start with `rustls`, `tokio_rustls`,
 `BOARD_DATABASE_*` variable, and the pin helper starts with an empty
 environment. The runbook is [`postgres.md`](postgres.md).
 
+`boardd migrate --database-schema NAME --print-grants ROLE` prints the
+runtime table grants to stdout without a database connection. After
+migration, apply the printed SQL as the schema owner.
+
 The workspace lock (`lock.rs`) is a session-level advisory lock on one
 64-bit key: the first 8 bytes of a SHA-256 hash of a fixed domain text
 and the schema name, with the top bit cleared. The domain text and the

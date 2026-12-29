@@ -217,6 +217,7 @@ if the check returns the same store ID.
 | `--database-schema NAME` | `BOARD_DATABASE_SCHEMA` | Required. A plain lowercase identifier. There is no default. |
 | `--database-sslmode MODE` | `BOARD_DATABASE_SSLMODE` | `verify-full` (default) checks the certificate chain and the server name. `disable` is plain text. It needs a loopback IP address (`127.0.0.1`, `::1`) or a Unix socket, and prints one warning line. |
 | `--database-ca-file PATH` | `BOARD_DATABASE_CA_FILE` | PEM file of the certificates to trust, in place of the system roots. `verify-full` only. |
+| `--print-grants ROLE` | None | Prints the runtime table grants to stdout without a database connection. |
 
 ### Exit codes
 
@@ -569,9 +570,10 @@ A second line can identify a TLS problem. Use the text to select the checks.
 | `PostgreSQL authentication failed` | Check the runtime role name and password. Check that PostgreSQL permits the role to log in from the daemon's address. |
 | `could not open the database: connection, authentication or server error; check the runtime URL, the role and the network` | Check the database name and password in the runtime URL. Check that PostgreSQL accepts writes and supports the selected TLS mode. If a TLS line appears, check the problem it describes. Check the PostgreSQL server log. |
 
-To upgrade: stop boardd, run `boardd migrate` with the owner
-role, start the new boardd. A schema at another version is exit 4: never
-migrate down. On Linux, boardd sets the process non-dumpable before it
+To upgrade, stop boardd and run `boardd migrate` as the owner. Apply the
+[runtime table grants](#runtime-table-grants) as the owner, then start the
+new boardd. Boardd exits with code 4 if the schema is at a different version.
+Never migrate down. On Linux, boardd sets the process non-dumpable before it
 reads the URL. macOS has no such switch: use the URL file and never the
 plist (see [`macos-launchd.md`](macos-launchd.md)).
 

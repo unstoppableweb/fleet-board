@@ -50,7 +50,7 @@ const TLS_OFF_WARNING: &str = "database TLS is off (loopback only)";
 pub(crate) const USAGE: &str = "boardd: usage: boardd [OPTIONS] [COMMAND]; run boardd --help for the options; database credentials come from the environment, never from arguments";
 
 /// The usage line of `boardd migrate`, printed for every usage error.
-pub(crate) const MIGRATE_USAGE: &str = "boardd: usage: boardd migrate --database-schema NAME [--database-sslmode MODE] [--database-ca-file PATH]; database credentials come from the environment, never from arguments";
+pub(crate) const MIGRATE_USAGE: &str = "boardd: usage: boardd migrate --database-schema NAME [--database-sslmode MODE] [--database-ca-file PATH] [--print-grants ROLE]; database credentials come from the environment, never from arguments";
 
 /// The two environment variables of one database role: the URL itself and
 /// the path of a file that holds it.
