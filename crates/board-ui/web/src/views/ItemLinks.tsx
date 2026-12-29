@@ -6,7 +6,7 @@ import type { ItemController } from "../store/itemController";
 import { Button } from "../ui/Button";
 import { afterRowRemoval, onItemAction, type ItemActionRequest } from "./itemActions";
 import { addForm, ColumnRow, SectionAdd, SectionHeading } from "./addForm";
-import { LinkIcon } from "../ui/icons";
+import { LinkIcon } from "../ui/panelIcons";
 
 import { capped } from "./capped";
 

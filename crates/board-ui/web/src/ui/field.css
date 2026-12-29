@@ -1,33 +1,5 @@
-/* Fields (docs/design/forms.md): rounded rectangles, the field's surface and
-   edge at rest (--shadow-input-base plus a hairline), the focus ring when
-   focused, --bg-disabled only when disabled, the destructive edge when
-   invalid. */
-.ui-field {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-tight);
-  min-width: 0;
-}
-
-.ui-field-label {
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
-  font-weight: var(--font-weight-medium);
-  color: var(--fg-primary);
-}
-
-.ui-field-help,
-.ui-field-error {
-  margin: 0;
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
-  color: var(--fg-tertiary);
-}
-
-.ui-field-error {
-  color: var(--fg-destructive);
-}
-
+/* Base single-line input and visually-hidden label helper
+   (docs/design/forms.md); form field wrappers load via `ui/form-field.css`. */
 .ui-input {
   box-sizing: border-box;
   width: 100%;
@@ -41,20 +13,6 @@
   font-family: var(--font-sans);
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
-}
-
-.ui-input[data-size="md"] {
-  height: 36px;
-  border-radius: var(--radius-lg);
-  font-size: var(--text-s);
-  line-height: var(--text-s--line-height);
-}
-
-.ui-textarea,
-.ui-textarea[data-size="md"] {
-  height: auto;
-  padding: var(--space-inline);
-  resize: vertical;
 }
 
 .ui-input::placeholder {

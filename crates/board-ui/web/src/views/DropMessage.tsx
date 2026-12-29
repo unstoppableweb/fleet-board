@@ -6,6 +6,7 @@ import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
 import { keepFocusOnChange, wrapTab } from "../ui/layers";
 import { Notice } from "../ui/Notice";
+import "../styles/item-panel.css";
 
 export interface PendingDrop {
   task: string;

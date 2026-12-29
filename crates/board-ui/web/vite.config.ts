@@ -25,7 +25,7 @@ export default defineConfig({
         // These panels open only after an action. Their imports still load
         // the JS graph, and the preload helper still waits for all their CSS.
         // Keep the hints for startup, direct routes and the drag path.
-        const onDemand = /^assets\/(BoardActivity|CreateItemForm|FindPrMenu|InboxPanel|InstructionsPanel|Members|Palette|SignInHelp|WaitingList)-/;
+        const onDemand = /^assets\/(BoardActivity|CreateItemForm|FindPrMenu|InboxPanel|Members|Palette|SignInHelp|WaitingList)-/;
         return hostType === "js" && hostId.startsWith("assets/index-") && onDemand.test(file)
           ? dependencies.filter((dependency) => dependency.endsWith(".css"))
           : dependencies;

@@ -22,7 +22,7 @@ import { resolvedExcerpt } from "./threadExcerpt";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
 import { Badge } from "../ui/Marker";
-import { CheckIcon } from "../ui/icons";
+import { CheckIcon } from "../ui/panelIcons";
 import { keyLabel } from "../ui/shortcuts";
 import { addCommentFiles, CommentFiles, reportUpload } from "./Attachments";
 import { CommentSize, commentBytes, MAX_COMMENT_BYTES } from "./commentLimit";

@@ -1,5 +1,6 @@
 import { Show, type JSX } from "solid-js";
 import { settingsHash } from "../route";
+import "./panelStyles";
 
 export default function InstructionsPanel(props: {
   version: number;

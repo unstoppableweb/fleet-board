@@ -84,20 +84,3 @@
   color: var(--fg-primary);
 }
 
-.page-error {
-  display: flex;
-  align-items: center;
-  gap: var(--space-inline);
-  margin: 0 0 var(--space-inline);
-}
-
-.item-missing {
-  display: flex;
-  align-items: center;
-  gap: var(--space-inline);
-}
-
-.item-missing p {
-  margin: 0;
-}
-

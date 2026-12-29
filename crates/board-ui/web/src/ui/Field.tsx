@@ -7,6 +7,7 @@ import { Show, type JSX } from "solid-js";
 import { uid } from "./ids";
 import { isApple } from "./shortcuts";
 import "./field.css";
+import "./form-field.css";
 
 interface FieldCommon {
   label: string;

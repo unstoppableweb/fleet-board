@@ -37,7 +37,10 @@
   font-size: var(--text-xs);
 }
 
-.more {
-  display: block;
+button.more {
   margin: 0 auto var(--space-inline);
+}
+
+button.more:not(.ui-button) {
+  display: block;
 }

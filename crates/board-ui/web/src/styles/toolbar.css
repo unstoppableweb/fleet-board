@@ -98,54 +98,6 @@
   color: var(--fg-secondary);
 }
 
-.role-chip {
-  font-size: var(--text-2xs);
-  padding: 0 var(--space-tight);
-  border: 1px solid var(--line-primary);
-  border-radius: var(--radius-full);
-  color: var(--fg-secondary);
-}
-
-.panel-head h2 {
-  margin: 0;
-  font-size: var(--text-s);
-}
-
-.instructions-text {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-size: var(--text-xs);
-  line-height: var(--text-s--line-height);
-}
-
-.panel {
-  position: fixed;
-  top: 52px;
-  right: 0;
-  bottom: 0;
-  width: min(460px, 100vw);
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-secondary);
-  border-left: 1px solid var(--line-primary);
-  box-shadow: var(--shadow-surface-lg);
-  z-index: var(--z-index-drawer);
-}
-
-.panel-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-inline);
-  padding: var(--space-item) var(--space-group);
-}
-
-.panel-body {
-  flex: 1 1 auto;
-  overflow: auto;
-  padding: var(--space-item) var(--space-group);
-}
-
-
 /* The omni-search field: first among the filters, as wide as
    a short title, narrowing with the toolbar. */
 .board-search {

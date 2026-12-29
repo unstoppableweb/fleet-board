@@ -4,6 +4,7 @@ import { createSignal, type JSX } from "solid-js";
 import { PROTOCOL } from "../api/client";
 import type { Welcome } from "../api/types";
 import { writeClipboard } from "../egress";
+import "../styles/sign-in-help.css";
 
 export const SIGN_IN_COMMAND = "board web --as <your human agent>";
 

@@ -22,7 +22,8 @@
 // has left the document hands focus back to the trigger (`returnFocus`).
 // Agent-written labels are text only.
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js";
-import { CheckIcon, ChevronDownIcon, ChevronRightIcon, PlusIcon } from "./icons";
+import { ChevronDownIcon } from "./icons";
+import { CheckIcon, ChevronRightIcon, PlusIcon } from "./panelIcons";
 import { SearchField } from "./SearchField";
 import { uid } from "./ids";
 import { isComposing } from "./layers";

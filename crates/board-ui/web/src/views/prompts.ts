@@ -4,5 +4,6 @@
 // load: App starts fetching it as soon as a link is being checked or a draft
 // blocks a move, and nothing is adopted or left while it loads (a failed fetch
 // shows Retry, and the link stays unadopted).
+import "../styles/item-panel.css";
 export { TokenSwitch } from "./TokenSwitch";
 export { UnsavedPrompt } from "./UnsavedPrompt";
