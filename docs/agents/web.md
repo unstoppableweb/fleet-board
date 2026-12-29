@@ -195,7 +195,7 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40,960 B** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 400,974 B** (about 391.6 KB) covers all JS and CSS in
+- **Total at most 402,089 B** (about 392.7 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -3156,6 +3156,9 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
   the card's write target (`properties/target.ts`), the item write queue
   (`properties/queue.ts`) and its stylesheet (`styles/properties.css`). `properties/model.ts` is pure: the label tree,
   the toggle and the `Group/Name` parser.
+- **Members**: lazy `properties/MemberPicker.tsx` supplies the searchable
+  rows for Owner, Lead, Add subscriber, Ask and Redirect. The caller owns the
+  candidate list and the write. Board membership annotates those options.
 - **Menus** (`<kind>-menu`), each with the current value(s) checked and
   type-to-filter:
   - **Status** (`status-option`): the item kind's statuses with their

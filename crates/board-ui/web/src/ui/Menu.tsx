@@ -155,16 +155,17 @@ export function MenuList(props: MenuListProps): JSX.Element {
     if (props.create) setFiltered((was) => next !== value || (was && next.includes("…")));
     return next;
   };
+  const holdSearchSize = (value: string): void => {
+    if (!props.pinSearch) return;
+    const layer = listEl?.closest<HTMLElement>(".ui-popover");
+    if (!layer || (value && (props.pinSearchReady === false || layer.style.height || shown().length === 0))) return;
+    const { width, height } = layer.getBoundingClientRect();
+    layer.style.width = value ? `${width}px` : "";
+    layer.style.height = value ? `${height}px` : "";
+  };
   const setTyped = (value: string): void => {
     const next = normalize(value);
-    if (props.pinSearch && (next === "" || props.pinSearchReady !== false) && (next === "") !== (typed() === "")) {
-      const layer = listEl?.closest<HTMLElement>(".ui-popover");
-      if (layer) {
-        const { width, height } = layer.getBoundingClientRect();
-        layer.style.width = next ? `${width}px` : "";
-        layer.style.height = next ? `${height}px` : "";
-      }
-    }
+    holdSearchSize(next);
     if (search && search.value !== next) search.value = next;
     writeTyped(next);
   };
@@ -235,6 +236,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   });
   const cap = (): number => props.maxItems ?? 200;
   const shown = createMemo(() => matched().slice(0, cap()));
+  createEffect(() => { if (typed()) holdSearchSize(typed()); });
   const createRow = createMemo((): MenuItem | null => {
     const q = query().trim();
     if (props.create === undefined || q === "" || filtered() || redactText(q) !== q || all().some((item) => item.label.toLowerCase() === q.toLowerCase())) return null;
