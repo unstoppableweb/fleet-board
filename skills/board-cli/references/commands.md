@@ -112,11 +112,11 @@ board favorite list [--item ID | [--limit N] [--after TOKEN]]
 ```
 
 Add and remove accept a task or project reference. Repeating either in the
-same state succeeds without another change. Use the same stable ID and
-`--idempotency-key` to retry a keyed write. JSON writes return `cursor`,
-`replayed` and, when changed, `inbox_cursor`. Missing or unreadable targets
-return `not_found` (exit 5). A daemon without favorites returns `unsupported`
-(exit 1).
+same state succeeds without another change. Prefer a stable ID on the first
+attempt. On retry, keep the original item reference and `--idempotency-key`.
+JSON writes return `cursor`, `replayed` and, when changed, `inbox_cursor`.
+Missing or unreadable targets return `not_found` (exit 5). A daemon without
+favorites returns `unsupported` (exit 1).
 
 List returns your readable favorite IDs across boards in ID order, with
 `inbox_cursor` and optional `next`. Pages default to 50 and allow 1 to 200
