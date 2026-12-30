@@ -1125,10 +1125,9 @@ impl FleetJob<'_> {
         }
         if output.code == Some(FLEET_FAILURE)
             && let Ok(stderr) = std::str::from_utf8(&output.stderr)
-            && let Some(message) = stderr.strip_prefix("fleet: get session: NotFound: ")
-            && let Some(message) = message.strip_suffix('\n')
-            && !message.trim().is_empty()
-            && !message.contains(['\r', '\n'])
+            && let Some(stderr) = stderr.strip_suffix('\n')
+            && let Some(words) = board_core::delivery::fleet_error_words(stderr, "not_found")
+            && words == format!("get session: NotFound: {session} not found")
         {
             return Ok(None);
         }

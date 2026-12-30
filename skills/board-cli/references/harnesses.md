@@ -115,7 +115,7 @@ indented `error` line: the reason, `exit=N` (a process) or `http=N` (a
 webhook). boardd never stores or shows a process's stderr, because it can
 hold a secret or echoed message text. The one exception is fleet's caller
 refusal, for which boardd writes `fleet refused the caller: session ses_…,
-target mode M, caller floor F` only when fleet's stderr is exactly its refusal line for this channel's session. `agent show` prints the same line under the channel, with
+target mode M, caller floor F` only when fleet's stderr holds its refusal for this channel's session (the text line, or the JSON error object on the last line). `agent show` prints the same line under the channel, with
 `since <age>`, until a delivery or a successful probe clears it. Reasons are
 `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
 program did not start), `maybe_started` (it may have started and may have
@@ -124,7 +124,7 @@ before the retry, except for a batch that a restart or an expired lease
 reclaimed, whose process was not observed), `fleet_not_found`,
 `http_status`, `network` and `refused`.
 `unauthorized_caller` means that fleetd refused boardd as an unverified
-caller: fleet exited 1 and printed exactly its refusal line (`fleet: send turn: Unauthorized: Refused to act on session …`) for this channel's session. Any other failure, one that quotes that text included, is `exit_status`. It is
+caller: fleet exited 1 and printed exactly its refusal line (`fleet: send turn: Unauthorized: Refused to act on session …`, or the same text in the JSON error object on the last stderr line) for this channel's session. Any other failure, one that quotes that text included, is `exit_status`. It is
 `dead` at once, not retried, and the channel degrades at once. Its notices
 (the refused ones too) wait, and the next successful probe re-arms them. A `hint:` line follows: run boardd under launchd, not from
 a fleet session ([launchd](../../../docs/macos-launchd.md)), then probe again. Three consecutive dead batches (or one
