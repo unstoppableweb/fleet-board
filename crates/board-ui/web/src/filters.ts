@@ -42,9 +42,14 @@ export function cardCategory(card: ItemCard, statusCategory: (status: string) =>
   return card.status_category ?? statusCategory(card.status_id);
 }
 
-/** Whether an owned card's owner was last active before `now - ms` (an unowned card is never stale). */
+function ownerLivenessAt(card: ItemCard): number {
+  return Math.max(card.owner_active_at ?? -Infinity, card.owner_assigned_at ?? -Infinity);
+}
+
+/** Whether the current owner's liveness clock is older than `now - ms`. */
 export function isStale(card: ItemCard, ms: number, now: number): boolean {
-  return card.owner !== undefined && card.owner_active_at !== undefined && card.owner_active_at < now - ms;
+  const at = ownerLivenessAt(card);
+  return card.owner !== undefined && at !== -Infinity && at < now - ms;
 }
 
 /**
@@ -74,7 +79,8 @@ export function matchesFilters(
 export function sortByActivity(ids: readonly ItemId[], card: (id: ItemId) => ItemCard | undefined): ItemId[] {
   const key = (id: ItemId): number => {
     const c = card(id);
-    return c?.owner !== undefined && c.owner_active_at !== undefined ? c.owner_active_at : Number.POSITIVE_INFINITY;
+    const at = c?.owner !== undefined ? ownerLivenessAt(c) : -Infinity;
+    return at === -Infinity ? Infinity : at;
   };
   const keyed = ids.map((id, index) => ({ id, index, at: key(id) }));
   keyed.sort((a, b) => (a.at === b.at ? a.index - b.index : a.at < b.at ? -1 : 1));

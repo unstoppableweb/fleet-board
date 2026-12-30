@@ -682,6 +682,7 @@ pub(in crate::store) fn mark_duplicate(
     }
     let old_owner = duplicate.card.owner.take();
     (duplicate.card.claimed_at, duplicate.card.owner_active_at) = (None, None);
+    duplicate.card.owner_assigned_at = None;
     for wait in &old_waits {
         super::waits::mark_ended(
             &mut m.c,

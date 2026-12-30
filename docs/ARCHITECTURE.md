@@ -548,7 +548,7 @@ history, status changes and notifications are implemented once.
 | `child_count`, `open_child_count` | task | counters of direct child tasks, and of those not in a `done` status, using the same rule as `open_task_count`; reliable when the manifest announces `item.open_child_count` |
 | `dep_count`, `open_deps` | task | counters of the task's dependencies, and of those not in a `done` status; both omitted when it has none (§3 "Ordering, parents and dependencies") |
 | `task_count`, `open_task_count` | project | counters of the project's tasks, and of those not in a `done` status |
-| `created_by`, timestamps | both | `claimed_at` (owner set by a claim), `owner_active_at` (the owner's last activity on the item, present exactly when it has an owner; §7 "Owner liveness"), `completed_at` (entering `done`) |
+| `created_by`, timestamps | both | `claimed_at` (owner set by a claim), optional `owner_assigned_at` and `owner_active_at` (§7 "Owner liveness"), `completed_at` (entering `done`) |
 | `deleted` | both | `true` only on a tombstone: a keyed result's copy of an item that an item or board delete removed (§5 "What an item or board delete clears"); it keeps the id, number and kind and holds no text. Omitted otherwise |
 
 `move_item_board` moves tasks only. It allocates the destination board's next
@@ -2034,7 +2034,7 @@ can guard against a change that its sender did not see (the Waiting on you
 view's Quick Reply). Error text renders agent
 refs as prose, for example `already owned by @orch-a`.
 
-The manifest feature `item.owner_activity` announces `owner_active_at` on
+The manifest feature `item.owner_activity` announces owner activity on
 cards, the `heartbeat_item` method, the `owner_activity` event, and the
 optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
@@ -2528,7 +2528,7 @@ Every list is **keyset-paginated** and filtered server-side: `{limit
 (default 100, max 500), after: <opaque page token>}` → `{items, next}`.
 Tokens encode the sort key (for tasks in a column `(rank, id)`; for boards
 `(slug)`; for comments and history `(seq or created_at, id)`; for
-`sort: activity` `(owner_active_at, id)`, unowned items after), so a page is
+`sort: activity` `(owner liveness time, id)`, missing clocks after), so a page is
 an index range scan, never an `OFFSET`. A task token names its column by id (`(status_id, rank, id)`),
 so reordering, inserting or deleting other columns never breaks paging
 within a column; a token whose column was deleted is `invalid_request`. An
@@ -6569,6 +6569,9 @@ Migration `0015` upgrades workspace schema 14 to 15. It takes the workspace
 write lock, reserves the item JSON keys for project appearance, and sets
 `meta.sqlite_schema` to `52` without rewriting item rows.
 
+Migration `0016` adds the owner assignment clock and sets `meta.sqlite_schema`
+to `53`. Both stores preserve the old clock when upgrading.
+
 ## 7. Agent coordination semantics
 
 - **Identity.** Every mutation runs as the authenticated agent (§9), and the
@@ -6619,18 +6622,22 @@ write lock, reserves the item JSON keys for project appearance, and sets
   child task moved to review without watching the whole board.
 - **Owner liveness: activity, not leases** (maintainer decision, orchestrator
   gaps B2). Claims never expire; whether a delegated owner is still alive is
-  the orchestrator's call, and the board gives it the data. Every owned item
-  carries `owner_active_at`: set to the hand-off time when an owner is
-  assigned or claims, cleared on release, and moved forward (never back) by
-  any change the owner itself makes to the item, by the owner's comments,
-  and by `heartbeat_item` (owner only; anyone else gets
-  `conflict/owner_mismatch`). Changes by anyone else leave it alone. A
+  the orchestrator's call. Each new owner tenure starts at `owner_assigned_at`.
+  The card's `owner_active_at` records the owner's own actions, including taking
+  ownership for themselves, owner edits and comments, and `heartbeat_item`
+  (owner only; anyone else gets `conflict/owner_mismatch`). A delegated hand-off
+  starts without activity. An owner change discards the former owner's clock
+  and release clears both fields. Activity moves forward within a tenure. A
   heartbeat or an owner comment bumps no `version` and writes one
   `owner_activity` event; a keyed retry of a heartbeat replays without a
   second event. `list_items` and `find_items` take `stale_for_secs` (owned
-  and inactive for at least that long, against the daemon's clock),
+  and with a liveness time older than the daemon's cutoff),
   `owner_state` (`active` or `disabled`) and `sort: activity` (stalest
-  first, unowned last), served by indexes on `owner_active_at`. A clean
+  first, unowned last). Liveness is the later of activity and assignment.
+  SQLite 53 and PostgreSQL 16 add `owner_assigned_at` and keep the effective
+  time in the existing indexed SQL `items.owner_active_at` column. Stored
+  cards, details and the wire keep the two optional times separately.
+  Pre-upgrade rows have no assignment time and keep their stored activity. A clean
   hand-off is `set_owner`/`release_item` with `steal` and a `message`, which
   history records with the actor and `reason: stolen`.
 - **Disabling an agent releases its claims** in the disable transaction:

@@ -43,6 +43,7 @@
         }
       },
       "owner_active_at": 0,
+      "owner_assigned_at": 0,
       "priority": "high",
       "rank": "a0",
       "status_category": "backlog",
@@ -83,6 +84,7 @@
         }
       },
       "owner_active_at": 0,
+      "owner_assigned_at": 0,
       "priority": "low",
       "rank": "a0",
       "status_category": "active",

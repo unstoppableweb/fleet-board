@@ -768,8 +768,8 @@ fn activity_items(
         db::head(conn, timeline)?,
         |card: &ItemCard| {
             (
-                card.owner_active_at.is_none(),
-                card.owner_active_at.map_or(i64::MAX, |at| at.0),
+                card.owner_liveness_at().is_none(),
+                card.owner_liveness_at().map_or(i64::MAX, |at| at.0),
                 card.id.to_string(),
             )
         },
@@ -3883,8 +3883,8 @@ pub(crate) fn find_items(
         cards.last().map(|(card, pass, sort_at)| {
             let key = if activity_sort {
                 FindKey::Activity(
-                    card.owner_active_at.is_none(),
-                    card.owner_active_at.map_or(i64::MAX, |at| at.0),
+                    card.owner_liveness_at().is_none(),
+                    card.owner_liveness_at().map_or(i64::MAX, |at| at.0),
                     card.id.to_string(),
                 )
             } else if waiting_sort {

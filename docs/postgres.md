@@ -173,6 +173,10 @@ three indexes, and the `guard_milestone()` trigger function. The
 for the reserved `icon` and `color` keys and advances the SQLite format
 marker to 52. It preserves item rows and needs no additional grant.
 
+**Version 16 (owner assignment).** Migration `0016` adds a nullable
+`items.owner_assigned_at` column and advances the SQLite format marker to 53.
+It preserves item rows and needs no additional grant.
+
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
 creates or upgrades the schema. A run on a current schema changes
@@ -188,7 +192,7 @@ The command prints these lines on stdout:
 ```text
 schema: SCHEMA
 store_id: dbs_...
-version: 0 -> 15 (created)       # or "14 -> 15 (upgraded)", or "15 -> 15 (already current)"
+version: 0 -> 16 (created)       # or "15 -> 16 (upgraded)", or "16 -> 16 (already current)"
 ```
 
 The `store_id` stays the same on every next run.

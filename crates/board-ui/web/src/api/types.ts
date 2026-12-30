@@ -367,6 +367,7 @@ export interface ItemCard {
    * bump through `owner_activity` events, reconciled by seq.
    */
   owner_active_at?: Timestamp;
+  owner_assigned_at?: Timestamp;
 }
 
 /**

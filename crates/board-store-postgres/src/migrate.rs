@@ -73,12 +73,14 @@ const PROJECT_MILESTONES_SQL: &str = include_str!("../migrations/0014_project_mi
 const PROJECT_MILESTONES_VERSION: i64 = 14;
 const PROJECT_APPEARANCE_SQL: &str = include_str!("../migrations/0015_project_appearance.sql");
 const PROJECT_APPEARANCE_VERSION: i64 = 15;
+const OWNER_ASSIGNMENT_SQL: &str = include_str!("../migrations/0016_owner_assignment.sql");
+const OWNER_ASSIGNMENT_VERSION: i64 = 16;
 
 /// Events that one scope backfill step reads.
 const EVENT_SCOPE_BATCH: usize = 1000;
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = PROJECT_APPEARANCE_VERSION;
+pub const CURRENT_VERSION: i64 = OWNER_ASSIGNMENT_VERSION;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -2120,6 +2122,9 @@ fn migrate_on(
         if version < PROJECT_APPEARANCE_VERSION {
             transaction.batch_execute(&workspace_sql(PROJECT_APPEARANCE_SQL, schema))?;
         }
+        if version < OWNER_ASSIGNMENT_VERSION {
+            transaction.batch_execute(&workspace_sql(OWNER_ASSIGNMENT_SQL, schema))?;
+        }
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
         if version >= 1 {
             transaction.batch_execute("SET LOCAL log_parameter_max_length_on_error = 0")?;
@@ -2529,7 +2534,8 @@ pub(crate) fn verify_schema(
     version: &str,
     meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
-    let milestones = matches!(version, "14" | "15");
+    let assignments = version == "16";
+    let milestones = matches!(version, "14" | "15") || assignments;
     let title_fold = milestones || matches!(version, "12" | "13");
     let trgm = title_fold || version == TRGM_VERSION.to_string();
     let scope = trgm || version == EVENT_SCOPE_VERSION.to_string();
@@ -2655,6 +2661,18 @@ pub(crate) fn verify_schema(
     } else {
         String::new()
     };
+    if assignments
+        && let Some(row) = actual.iter_mut().find(|r| {
+            r.get(..4).is_some_and(|p| {
+                p[0] == "column"
+                    && p[1] == "items"
+                    && p[3] == "owner_assigned_at"
+                    && p[2].parse::<i16>().is_ok_and(|n| n >= 42)
+            })
+        })
+    {
+        row[2] = "42".into();
+    }
     let mut expected: Vec<Vec<&str>> = facts
         .iter()
         .enumerate()
@@ -2667,6 +2685,7 @@ pub(crate) fn verify_schema(
             .trim()
             .lines()
         })
+        .chain(assignments.then_some("column|items|42|owner_assigned_at|bigint|false||||"))
         .map(|line| line.split('|').collect())
         .collect();
     actual.sort_unstable();
@@ -2688,6 +2707,7 @@ pub(crate) fn verify_schema(
         &[&VERSION_KEY, &meta_oid],
     )?;
     let sqlite_schema = match version {
+        "16" => "53",
         "15" => "52",
         "14" => "51",
         "13" => "50",
