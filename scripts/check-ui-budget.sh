@@ -6,8 +6,9 @@
 # The user-facing guards (what a user loads):
 # - first load: the entry script and stylesheet that dist/index.html
 #   references, plus every file it preloads (<link rel="modulepreload">,
-#   <link rel="preload">), at most UI_BUDGET_KB (default 80). This cap is the
-#   owner's (2026-11-13), and only the owner changes it;
+#   <link rel="preload">), at most UI_BUDGET_KB (default 82). This cap is the
+#   owner's (80 on 2026-11-13, 82 on 2026-12-30), and only the owner changes it.
+#   A further raise needs a browser measurement of the time to the first board;
 # - task open: what a typical task open loads (the first load, the board
 #   view, the task panel, its lazy sections and the comment box), at most
 #   169,552 B plus 7,831 B for the shared navigation shell and 3,393 B for
@@ -97,7 +98,7 @@
 # references a file that isn't in dist, or when the module graph is missing.
 set -euo pipefail
 
-budget_kb="${UI_BUDGET_KB:-80}"
+budget_kb="${UI_BUDGET_KB:-82}"
 total_budget_kb="${UI_TOTAL_BUDGET_KB:-}"
 chunk_budget_kb="${UI_CHUNK_BUDGET_KB:-40}"
 task_panel="${UI_TASK_PANEL:-src/views/ItemPanel.tsx}"

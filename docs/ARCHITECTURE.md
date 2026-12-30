@@ -7056,7 +7056,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     Playwright harness reads `BOARD_REPORT_PROBE=1` for the opt-in test (§9).
     Source, tab changes and close destroy the current
     guest and channel (§9).
-- **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
+- **Budgets**: ≤ 82 KB gzipped JS + CSS for the **first load**: the entry
   script and stylesheet `index.html` references plus every file it
   preloads. Panels opened on interaction (the item panel, the unified
   view, the create form, the board settings page, the board activity
@@ -7078,7 +7078,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   load directly with `BoardSettings.tsx`. The board empty-filter summary
   `NoMatches.tsx` also loads lazily. The Members list is lazy while the
   presence dots and cache stay in the entry. The first load stays within
-  80 KB. Playwright measures a typical task open in CI. All views share
+  82 KB. Playwright measures a typical task open in CI. All views share
   the navigation shell. Its named files have a separate 7,831 B limit
   (7,731 B measured plus 100 B of room). A configured board icon loads
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured

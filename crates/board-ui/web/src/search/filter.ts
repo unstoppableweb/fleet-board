@@ -1,6 +1,6 @@
 // The omni-search's filter in place, a lazy chunk: the views
 // load it on the first non-empty query, so the fuzzy matcher never weighs on
-// the first load (the owner's 80 KB budget).
+// the first load (the owner's 82 KB budget).
 import type { ItemCard } from "../api/types";
 import { cardText, matchCard } from "./cards";
 import { prepare, type Folded, type FuzzyQuery } from "./fuzzy";

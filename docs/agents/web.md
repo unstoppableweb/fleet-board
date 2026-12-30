@@ -158,11 +158,15 @@ file gzipped at level 9 by Node's zlib (`scripts/ui-size.mjs`), the same
 compressor on a Mac and on CI, so the same bundle measures the same
 everywhere; it fails above a checked limit:
 
-- **First load ≤ 80 KB** (`UI_BUDGET_KB`; the maintainers' cap, which only the
+- **First load ≤ 82 KB** (`UI_BUDGET_KB`; the maintainers' cap, which only the
   owner changes): the entry script and stylesheet
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
-  it can show a board.
+  it can show a board. The cap was raised once from 80 KB on 2026-12-30: the
+  board runs on the person's own computer or a fast line, where 2 KB more is
+  not felt, while splitting parts to stay under 80 KB made them slower or
+  wrong. A further raise needs a browser measurement of the time to the first
+  board.
 - **Task content at most 169,552 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
