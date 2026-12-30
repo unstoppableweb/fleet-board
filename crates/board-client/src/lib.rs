@@ -926,6 +926,7 @@ impl Client {
     ///
     /// A deadline or connection loss after body transmission begins returns
     /// [`ClientError::Timeout`], because the daemon may have committed the row.
+    /// A deadline before the request goes to Hyper returns [`ClientError::NotSent`].
     pub async fn upload_attachment(
         &self,
         meta: UploadAttachment,
@@ -977,6 +978,7 @@ impl Client {
         let empty = meta.content_length == Some(0);
         let started = Arc::new(AtomicBool::new(false));
         let body = streaming_body(body, Arc::clone(&started));
+        let mut submitted = false;
         request_with_timeout(&self.options, "upload_attachment", async {
             let reply = match self
                 .send_attachment_http_body(
@@ -990,6 +992,7 @@ impl Client {
                     },
                     body,
                     &extra_headers,
+                    &mut submitted,
                 )
                 .await
             {
@@ -1025,7 +1028,10 @@ impl Client {
             }
         })
         .await
-        .map_err(|error| error.with_retryable(meta.idempotency_key.is_some()))
+        .map_err(|error| match error {
+            ClientError::Timeout { method, .. } if !submitted => connect_deadline_error(method),
+            error => error.with_retryable(meta.idempotency_key.is_some()),
+        })
     }
 
     /// Opens attachment content while retaining its HTTP connection in `reader`.
@@ -1198,7 +1204,8 @@ impl Client {
     ) -> Result<HttpReply, ClientError> {
         let use_tcp = matches!(self.options.credential, Credential::Agent(_))
             && self.daemon.http_url.is_some();
-        self.send_http_body_with_transport(request_options, full_body(body), &[], use_tcp, true)
+        let body = full_body(body);
+        self.send_http_body_with_transport(request_options, body, &[], use_tcp, true, None)
             .await
     }
 
@@ -1208,7 +1215,7 @@ impl Client {
         body: ClientBody,
         extra_headers: &[(String, String)],
     ) -> Result<HttpReply, ClientError> {
-        self.send_http_body_with_transport(request_options, body, extra_headers, false, false)
+        self.send_http_body_with_transport(request_options, body, extra_headers, false, false, None)
             .await
     }
 
@@ -1217,11 +1224,19 @@ impl Client {
         request_options: OutgoingRequest<'_>,
         body: ClientBody,
         extra_headers: &[(String, String)],
+        submitted: &mut bool,
     ) -> Result<HttpReply, ClientError> {
         let use_tcp = matches!(self.options.credential, Credential::Agent(_))
             && self.daemon.http_url.is_some();
-        self.send_http_body_with_transport(request_options, body, extra_headers, use_tcp, true)
-            .await
+        self.send_http_body_with_transport(
+            request_options,
+            body,
+            extra_headers,
+            use_tcp,
+            true,
+            Some(submitted),
+        )
+        .await
     }
 
     async fn send_http_body_with_transport(
@@ -1231,6 +1246,7 @@ impl Client {
         extra_headers: &[(String, String)],
         use_tcp: bool,
         attachment: bool,
+        upload_submitted: Option<&mut bool>,
     ) -> Result<HttpReply, ClientError> {
         // An attachment request whose connect fails sent nothing: not sent. A
         // stream open keeps its transport error, which it reconnects on.
@@ -1262,13 +1278,25 @@ impl Client {
             )
         };
         let request = self.http_request(request_options, body, extra_headers, uri, host)?;
-        let response = if attachment
+        let empty_upload = attachment
             && request.method() == HttpMethod::PUT
             && request
                 .headers()
                 .get(CONTENT_LENGTH)
-                .is_some_and(|length| length == "0")
-        {
+                .is_some_and(|length| length == "0");
+        if empty_upload {
+            // Wait for the driver before giving Hyper the request.
+            connection
+                .sender
+                .ready()
+                .await
+                .map_err(|error| connect(hyper_io_error(error)))?;
+        }
+        if let Some(submitted) = upload_submitted {
+            // A deadline after this handoff has an unknown outcome.
+            *submitted = true;
+        }
+        let response = if empty_upload {
             // Hyper skips the reader for an empty upload. Check if it took the request.
             post(&mut connection, request, "upload_attachment").await?
         } else {
@@ -1991,19 +2019,30 @@ async fn connect_until(
 ) -> Result<HttpConnection, ClientError> {
     match timeout_at(deadline, connection).await {
         Ok(result) => result.map_err(connect_not_sent),
-        Err(_) => Err(ClientError::NotSent(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("no connection to the daemon before the {method} deadline"),
-        ))),
+        Err(_) => Err(connect_deadline_error(method)),
     }
+}
+
+fn connect_deadline_error(method: &'static str) -> ClientError {
+    ClientError::NotSent(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("no connection to the daemon before the {method} deadline"),
+    ))
 }
 
 /// One HTTP/1 connection to the daemon's Unix socket.
 async fn unix_connection(socket: &Path) -> Result<HttpConnection, ClientError> {
+    #[cfg(test)]
+    tests::hold_upload_step(tests::UploadStep::Connect).await;
     let stream = UnixStream::connect(socket).await?;
     let (sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(hyper_io_error)?;
+    #[cfg(test)]
+    let driver = async move {
+        tests::hold_upload_step(tests::UploadStep::Driver).await;
+        driver.await
+    };
     Ok(HttpConnection {
         sender,
         task: tokio::spawn(driver),
@@ -3374,6 +3413,64 @@ mod tests {
         let result = connect_until(Instant::now(), "wiki.create", std::future::pending()).await;
         assert!(
             matches!(result, Err(ClientError::NotSent(source)) if source.kind() == io::ErrorKind::TimedOut),
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum UploadStep {
+        Connect,
+        Driver,
+    }
+
+    thread_local! {
+        static HOLD_UPLOAD_STEP: std::cell::Cell<Option<UploadStep>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) async fn hold_upload_step(step: UploadStep) {
+        if HOLD_UPLOAD_STEP.get() == Some(step) {
+            HOLD_UPLOAD_STEP.set(None);
+            std::future::pending::<()>().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_connection_deadline_reports_not_sent() {
+        assert_upload_not_sent(UploadStep::Connect, Bytes::from_static(b"note")).await;
+    }
+
+    #[tokio::test]
+    async fn upload_empty_driver_deadline_reports_not_sent() {
+        assert_upload_not_sent(UploadStep::Driver, Bytes::new()).await;
+    }
+
+    async fn assert_upload_not_sent(step: UploadStep, body: Bytes) {
+        let home = tempfile::tempdir().unwrap();
+        let client = test_client(
+            home.path(),
+            home.path().join("boardd.sock"),
+            Duration::from_millis(100),
+        );
+        let _listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        HOLD_UPLOAD_STEP.set(Some(step));
+        let error = client
+            .upload_attachment(
+                UploadAttachment {
+                    item: ItemRef::Id(ItemId::Task(board_core::TaskId::new())),
+                    comment: None,
+                    name: "note.txt".to_owned(),
+                    content_type: None,
+                    content_length: Some(body.len() as u64),
+                    idempotency_key: None,
+                    if_owner: None,
+                },
+                std::io::Cursor::new(body),
+            )
+            .await
+            .unwrap_err();
+        assert!(HOLD_UPLOAD_STEP.get().is_none(), "expected the held step");
+        assert!(
+            matches!(&error, ClientError::NotSent(source) if source.kind() == io::ErrorKind::TimedOut),
+            "expected a request with no bytes sent, got {error}"
         );
     }
 
