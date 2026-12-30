@@ -15,6 +15,7 @@ use crate::{
 };
 
 const UNREAD_LIMIT: u64 = 10_000;
+const WARN_LIMIT: u64 = board_core::limits::INBOX_WARNING_THRESHOLD;
 const EVENT_RETENTION: i64 = 30 * 86_400_000;
 
 pub(crate) fn settings(conn: &Connection) -> Result<Settings> {
@@ -359,36 +360,42 @@ fn moved_to(conn: &Connection, message: &Message) -> Result<Option<board_core::S
 }
 
 fn regular_unread(conn: &Connection, agent: AgentId) -> Result<u64> {
-    let sql = "SELECT COUNT(*) FROM messages WHERE recipient=? AND topic IN ('overflow','inbox_warning') AND read_at IS NULL";
-    let exempt = conn
-        .query_row(sql, [agent.to_string()], |r| db::unsigned(r, 0))
+    let sql = "SELECT EXISTS(SELECT 1 FROM messages INDEXED BY messages_digest WHERE recipient=?1 AND topic='overflow' AND read_at IS NULL)+(SELECT COUNT(*) FROM messages WHERE recipient=?1 AND topic='inbox_warning' AND read_at IS NULL)";
+    let ex = conn.query_row(sql, [agent.to_string()], |r| db::unsigned(r, 0));
+    Ok(unread(conn, agent)?.saturating_sub(ex.map_err(db::error)?))
+}
+
+fn clear_warned(conn: &Connection, agent: AgentId) -> Result<()> {
+    let sql = "UPDATE settings SET value='false' WHERE key=? AND value='true'";
+    conn.execute(sql, [format!("inbox.warned:{agent}")])
         .map_err(db::error)?;
-    Ok(unread(conn, agent)?.saturating_sub(exempt))
+    Ok(())
 }
 
 fn maybe_warn(m: &mut Mutation<'_>, agent: AgentId) -> Result<()> {
-    let limit = board_core::limits::INBOX_WARNING_THRESHOLD;
     let key = format!("inbox.warned:{agent}");
-    let sql = "SELECT kind='agent' AND unread_count>=?2 AND NOT EXISTS(SELECT 1 FROM settings WHERE key=?3 AND value='true') AND NOT EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND topic='inbox_warning' AND read_at IS NULL) FROM agents WHERE id=?1";
-    let p = params![agent.to_string(), db::integer(limit)?, &key];
+    let sql = "SELECT kind='agent' AND NOT EXISTS(SELECT 1 FROM settings WHERE key=?2 AND value='true') FROM agents WHERE id=?1";
     let ok = m
         .conn
-        .query_row(sql, p, |r| r.get(0))
+        .query_row(sql, params![agent.to_string(), &key], |r| r.get(0))
         .optional()
-        .map_err(db::error)?
-        .unwrap_or(false);
-    if ok && regular_unread(m.conn, agent)? >= limit {
+        .map_err(db::error)?;
+    if ok.unwrap_or(false) {
         let up = "INSERT INTO settings(key,value) VALUES(?1,'true') ON CONFLICT(key) DO UPDATE SET value='true'";
         m.conn.execute(up, [&key]).map_err(db::error)?;
-        insert(
-            m,
-            &mut board_core::inbox::inbox_warning_message(agent, m.ctx.now),
-        )?;
+        let mut msg = board_core::inbox::inbox_warning_message(agent, m.ctx.now);
+        insert(m, &mut msg)?;
     }
     Ok(())
 }
 
 fn insert(m: &mut Mutation<'_>, message: &mut Message) -> Result<()> {
+    let regular_before = (message.topic != Some(Topic::InboxWarning))
+        .then(|| regular_unread(m.conn, message.recipient))
+        .transpose()?;
+    if regular_before.is_some_and(|n| n < WARN_LIMIT) {
+        clear_warned(m.conn, message.recipient)?;
+    }
     // Delivery lanes: record the classifier's answer with the message; the
     // outbox row's lane comes from it and the recipient's preferences. An
     // overflow aggregate folds many actors' notices, so the last fold's
@@ -429,7 +436,8 @@ fn insert(m: &mut Mutation<'_>, message: &mut Message) -> Result<()> {
         )
         .map_err(db::error)?;
     crate::delivery::enqueue(m, message, human)?;
-    if message.topic != Some(Topic::InboxWarning) {
+    let add = u64::from(message.topic != Some(Topic::Overflow));
+    if regular_before.is_some_and(|n| n + add >= WARN_LIMIT) {
         maybe_warn(m, message.recipient)?;
     }
     Ok(())
@@ -532,14 +540,8 @@ pub(crate) fn mark(m: &mut Mutation<'_>, ids: Option<Vec<MessageId>>) -> Result<
         )?;
     }
     crate::delivery::cancel_agent(m.conn, agent, m.ctx.now)?;
-    if !changed.is_empty() {
-        let sql = "UPDATE settings SET value='false' WHERE key=?1 AND value='true' AND (SELECT a.unread_count-(SELECT COUNT(*) FROM messages WHERE recipient=?2 AND topic IN ('overflow','inbox_warning') AND read_at IS NULL) FROM agents a WHERE a.id=?2)<?3";
-        let p = params![
-            format!("inbox.warned:{agent}"),
-            agent.to_string(),
-            db::integer(board_core::limits::INBOX_WARNING_THRESHOLD)?
-        ];
-        m.conn.execute(sql, p).map_err(db::error)?;
+    if !changed.is_empty() && regular_unread(m.conn, agent)? < WARN_LIMIT {
+        clear_warned(m.conn, agent)?;
     }
     Ok(changed)
 }

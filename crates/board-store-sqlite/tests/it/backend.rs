@@ -23363,13 +23363,20 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
         counted,
         ("marker-reads".to_owned(), i64::try_from(item_b.number)?, 1)
     );
-    assert_eq!(
-        inbox_of(asker_b.id, Some(board_core::Topic::InboxWarning))
-            .await?
-            .len(),
-        1
-    );
+    let wt = Some(board_core::Topic::InboxWarning);
+    assert_eq!(inbox_of(asker_b.id, wt).await?.len(), 1);
     drop(connection);
+    let sql = "UPDATE agents SET unread_count=8001 WHERE id=?";
+    Connection::open(&path)?.execute(sql, [asker_b.id.to_string()])?;
+    let msg = board_store::SendMessage {
+        recipients: vec![asker_b.id],
+        subject: None,
+        body: board_core::MessageBody::parse("recross")?,
+        reference: None,
+        urgent: false,
+    };
+    store.send_message(&ctx_a, msg).await?;
+    assert_eq!(inbox_of(asker_b.id, wt).await?.len(), 2);
     store.close().await?;
     Ok(())
 }

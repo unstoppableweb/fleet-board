@@ -7247,10 +7247,8 @@ mod delivery_r2 {
             Some(board_core::Topic::Overflow),
             "first batch must carry an overflow digest"
         );
-        assert_eq!(
-            first_batch.payload.messages[1].topic,
-            Some(board_core::Topic::InboxWarning)
-        );
+        let wt = Some(board_core::Topic::InboxWarning);
+        assert_eq!(first_batch.payload.messages[1].topic, wt);
         // Park digest #1's frozen batch in retrying far in the future.
         rt.block_on(store.finish_delivery(
             &first_batch,
@@ -7259,14 +7257,12 @@ mod delivery_r2 {
             },
             Timestamp(125),
         ))?;
-        let recip_ctx = WriteCtx {
-            actor: ActorRef::Agent {
-                agent: board_core::AgentRef::from(&recip),
-                token_digest: TokenDigest::new([74; 32]),
-            },
-            ..admin_ctx(126)
+        let (mut rc, digest) = (admin_ctx(126), TokenDigest::new([74; 32]));
+        rc.actor = ActorRef::Agent {
+            agent: (&recip).into(),
+            token_digest: digest,
         };
-        rt.block_on(store.mark_read(&recip_ctx, Some(vec![first_batch.payload.messages[1].id])))?;
+        rt.block_on(store.mark_read(&rc, Some(vec![first_batch.payload.messages[1].id])))?;
 
         // Second overflow notice supersedes digest #1; its retrying batch must be
         // cancelled so digest #2 is claimable right away without waiting for 9_000_000.
@@ -7297,6 +7293,19 @@ mod delivery_r2 {
             second_batch.key, first_batch.key,
             "old retrying batch must be cancelled, not reclaimed"
         );
+        assert_eq!(second_batch.payload.messages.len(), 1);
+        let q = format!(
+            "UPDATE {}.agents SET unread_count=8000 WHERE id=$1",
+            workspace.schema
+        );
+        workspace.admin()?.execute(&q, &[&recip.id.to_string()])?;
+        let c = board_core::CommentBody::parse("recross")?;
+        let (ck, pre) = (board_core::CommentKind::Comment, Default::default());
+        rt.block_on(store.add_comment(&sender_ctx(145), item2, c, ck, None, pre))?;
+        let mut wf = board_store::InboxFilter::default();
+        (wf.topic, wf.unread_only) = (wt, true);
+        let pg = rt.block_on(store.list_inbox(recip.id, wf, board_core::PageRequest::first()))?;
+        assert_eq!(pg.items.len(), 1);
         Ok(())
     }
 

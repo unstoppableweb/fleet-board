@@ -317,9 +317,10 @@ pub(super) fn mark(
             &[&delta, &agent.to_string()],
         )?;
         let limit = integer(board_core::limits::INBOX_WARNING_THRESHOLD)?;
+        let sql = "UPDATE @.settings SET value='false' WHERE key=$1 AND value='true' \
+             AND (SELECT a.unread_count-CASE WHEN EXISTS(SELECT 1 FROM @.messages WHERE recipient=$2 AND topic='overflow' AND read_at IS NULL) THEN 1 ELSE 0 END-(SELECT COUNT(*) FROM @.messages WHERE recipient=$2 AND topic='inbox_warning' AND read_at IS NULL) FROM @.agents a WHERE a.id=$2)<$3";
         m.c.exec(
-            "UPDATE @.settings SET value='false' WHERE key=$1 AND value='true' \
-             AND (SELECT a.unread_count-(SELECT COUNT(*) FROM @.messages WHERE recipient=$2 AND topic IN ('overflow','inbox_warning') AND read_at IS NULL) FROM @.agents a WHERE a.id=$2)<$3",
+            sql,
             &[&format!("inbox.warned:{agent}"), &agent.to_string(), &limit],
         )?;
         super::delivery::cancel_agent(&mut m.c, agent, m.ctx.now)?;
@@ -446,7 +447,7 @@ fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<Ag
     let rows = m.c.rows(
         "SELECT requested.id, a.unread_count, a.inbox_seq, digest.id, CASE WHEN $2 THEN a.data END, \
          a.kind='agent', \
-         EXISTS(SELECT 1 FROM @.messages w WHERE w.recipient=a.id AND w.topic='inbox_warning' AND w.read_at IS NULL), \
+         (SELECT COUNT(*) FROM @.messages w WHERE w.recipient=a.id AND w.topic='inbox_warning' AND w.read_at IS NULL), \
          EXISTS(SELECT 1 FROM @.settings s WHERE s.key='inbox.warned:' || a.id AND s.value='true') \
          FROM unnest($1::text[]) WITH ORDINALITY requested(id,ord) \
          LEFT JOIN @.agents a ON a.id=requested.id \
@@ -455,15 +456,21 @@ fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<Ag
         &[&recipients, &direct],
     )?;
     let mut inboxes = BTreeMap::new();
+    let mut clear_keys = Vec::new();
+    let warn_limit = board_core::limits::INBOX_WARNING_THRESHOLD;
     for row in &rows {
         let recipient = col::<&str>(row, 0)?.parse().map_err(invalid)?;
         let missing = StoreError::NotFound { what: "agent" };
         let unread = unsigned(col::<Option<i64>>(row, 1)?.ok_or(missing)?)?;
         let digest = super::db::parsed(row, 3)?;
         let is_agent: bool = col(row, 5)?;
-        let has_warning: bool = col(row, 6)?;
-        let warned = has_warning || col::<bool>(row, 7)?;
-        let regular = unread.saturating_sub(u64::from(digest.is_some()) + u64::from(has_warning));
+        let warnings = unsigned(col::<i64>(row, 6)?)?;
+        let mut warned: bool = col(row, 7)?;
+        let regular = unread.saturating_sub(u64::from(digest.is_some()) + warnings);
+        if warned && regular < warn_limit {
+            warned = false;
+            clear_keys.push(format!("inbox.warned:{recipient}"));
+        }
         if direct {
             let agent: board_core::Agent = decode(col(row, 4)?)?;
             if agent.state != AgentState::Active
@@ -489,6 +496,10 @@ fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<Ag
                 warned,
             },
         );
+    }
+    if !clear_keys.is_empty() {
+        let sql = "UPDATE @.settings SET value='false' WHERE key=ANY($1::text[]) AND value='true'";
+        m.c.exec(sql, &[&clear_keys])?;
     }
     Ok(inboxes)
 }
@@ -549,22 +560,17 @@ pub(super) fn insert(m: &mut Mutation<'_, '_>, mut messages: &mut [Message]) -> 
         messages = rest;
     }
     let limit = board_core::limits::INBOX_WARNING_THRESHOLD;
-    let mut warned_keys = Vec::new();
-    let warnings: Vec<_> = inboxes
-        .iter_mut()
-        .filter(|(_, i)| i.is_agent && !i.warned && i.regular >= limit)
-        .map(|(&id, i)| {
+    let (mut keys, mut warnings) = (Vec::new(), Vec::new());
+    for (&id, i) in &mut inboxes {
+        if i.is_agent && !i.warned && i.regular >= limit {
             i.warned = true;
-            warned_keys.push(format!("inbox.warned:{id}"));
-            board_core::inbox::inbox_warning_message(id, m.ctx.now)
-        })
-        .collect();
+            keys.push(format!("inbox.warned:{id}"));
+            warnings.push(board_core::inbox::inbox_warning_message(id, m.ctx.now));
+        }
+    }
     if !warnings.is_empty() {
-        m.c.exec(
-            "INSERT INTO @.settings(key,value) SELECT k,'true' FROM unnest($1::text[]) AS k \
-             ON CONFLICT(key) DO UPDATE SET value='true'",
-            &[&warned_keys],
-        )?;
+        let sql = "INSERT INTO @.settings(key,value) SELECT k,'true' FROM unnest($1::text[]) AS k ON CONFLICT(key) DO UPDATE SET value='true'";
+        m.c.exec(sql, &[&keys])?;
         insert_rows(&mut m.c, &warnings)?;
         receive(m, &warnings, &mut inboxes)?;
         super::delivery::enqueue(m, &warnings, false)?;

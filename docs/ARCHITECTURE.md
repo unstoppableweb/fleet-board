@@ -1512,13 +1512,14 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   inbox event for each affected agent.
 - **Admission, not eviction.** No unread message is ever dropped. The limit for ordinary admission is 10,000 unread
   rows per agent. Only the overflow digest and the 80% warning (`inbox_warning`) are exempt from this count.
-  - When an `agent`'s regular unread count is at or above 8,000 (80%), the
-    store inserts one system `inbox_warning` (`immediate` urgency, subject to
-    the recipient's delivery lane preferences) naming `board inbox list` and
-    `board inbox mark-read <id>...`. No second warning is sent while the count
-    stays at or above 8,000 (even after reading or pruning the warning); the
-    episode resets once regular unread drops below 8,000. Human accounts do
-    not receive it.
+  - When an `agent`'s regular unread count is at or above 8,000 (80%) on an
+    admitted message or overflow fold, the store inserts one system
+    `inbox_warning` (`immediate` urgency, subject to the recipient's delivery
+    lane preferences) naming `board inbox list` and `board inbox mark-read <id>...`.
+    No second warning is sent while the count stays at or above 8,000 (even
+    after reading or pruning the warning); the episode resets once regular
+    unread drops below 8,000 (at a read or before an insert), and all unread
+    warnings stay exempt from the limit count. Human accounts do not receive it.
   - At or above the limit, the store refuses **direct messages** with
     `conflict/inbox_full`.
   - The store always inserts a **removal notice** (`member_removed`) as its
