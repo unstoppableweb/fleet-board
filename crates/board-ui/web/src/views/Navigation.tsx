@@ -118,12 +118,14 @@ export function Shell(props: {
     when: () => !drawer() && !nav.contains(document.activeElement) && !overlay() && !document.querySelector(".is-dragging"),
     run: enter,
   }));
-  createEffect(on(() => props.route, () => {
-    if (drawer() || nav.contains(document.activeElement)) {
+  createEffect(on(() => props.route, (route, before) => {
+    if (!before) return;
+    const closedItem = (before.item || before.unifiedItem) && !(route.item || route.unifiedItem) && route.view === before.view && route.settings === before.settings;
+    if (drawer() || (!closedItem && nav.contains(document.activeElement))) {
       inbox?.setOpen(false);
       skip();
     }
-  }, { defer: true }));
+  }));
   createEffect(on(pageOpen, (open) => {
     if (drawer() && open) {
       if (document.activeElement === document.body || nav.contains(document.activeElement)) skip();
