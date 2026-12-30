@@ -599,7 +599,6 @@ function Members(props: {
   const [error, setError] = createSignal<string | null>(null);
   const [adding, setAdding] = createSignal("");
   const [addRole, setAddRole] = createSignal<"member" | "admin">("member");
-  let roleField: HTMLSelectElement | undefined;
   const [removing, setRemoving] = createSignal<Member | null>(null);
   /** The viewer's own demotion, waiting for its confirmation (M3), with the picker to put back on Cancel. */
   const [demoting, setDemoting] = createSignal<{ member: Member; select: HTMLSelectElement } | null>(null);
@@ -611,18 +610,22 @@ function Members(props: {
   // The picker's agents: read once, when an admin opens the section.
   const [agents] = createResource(() => (props.admin !== null && props.ctx.editable() ? props.admin : false), (admin) => admin.agents().catch(() => []));
   /** Active agents that are not members (as loaded). */
-  const candidates = (): Agent[] => {
+  const candidates = createMemo(() => {
     props.tick();
-    return (agents() ?? []).filter((agent) => agent.state === "active" && !props.list.rows.some((row) => row.agent.id === agent.id));
-  };
-  const chosenLabel = (): string | undefined => {
-    const chosen = candidates().find((agent) => agent.id === adding());
-    return chosen && agentLabel(chosen);
-  };
+    const members = new Set(props.list.rows.map((row) => row.agent.id));
+    return (agents() ?? []).filter((agent) => agent.state === "active" && !members.has(agent.id));
+  });
+  const chosen = createMemo(() => candidates().find((agent) => agent.id === adding()));
+  const label = createMemo(() => {
+    const agent = chosen();
+    return agent && agentLabel(agent);
+  });
+  createEffect(() => { if (adding() && !chosen()) setAdding(""); });
   const add = async (): Promise<void> => {
-    const agent = adding();
+    const agent = chosen()?.id;
+    const role = addRole();
     const admin = props.admin;
-    if (agent === "" || busy() !== null || admin === null) return;
+    if (agent === undefined || busy() !== null || admin === null) return;
     setBusy(agent);
     setError(null);
     try {
@@ -634,7 +637,7 @@ function Members(props: {
         return;
       }
       // A member is added without a role: the daemon's default never demotes.
-      const result = await props.ctx.write(`add:${agent}`, "add_member", { board: props.ctx.board(), agent, ...(addRole() === "admin" ? { role: "admin" as const } : {}) }, setError);
+      const result = await props.ctx.write(`add:${agent}`, "add_member", { board: props.ctx.board(), agent, ...(role === "admin" ? { role } : {}) }, setError);
       if (result === undefined) return;
       if (props.ctx.accept(result)) props.list.applyMember(result.member, result.cursor);
       // Only the choice that was sent is cleared.
@@ -759,24 +762,33 @@ function Members(props: {
           >
             <div class="settings-add-agent">
               <SelectTrigger label="Agent to add" hideLabel testid="member-add-agent"
-                value={chosenLabel()} placeholder={agents.loading ? "Loading agents…" : "Choose an agent"}
-                menu={(state) => <Show when={state.open}>
-                  <AddMemberPicker {...state} agents={candidates()} ready={agents() !== undefined} self={null}
-                    presence={props.presence} selected={adding() ? [adding()] : []} optionTestid="member-add-option"
-                    onPick={(id) => {
-                      if (id === null) return;
-                      setAdding(id);
-                      queueMicrotask(() => {
-                        if (document.activeElement === state.anchor()) roleField?.focus();
-                      });
-                    }} />
-                </Show>} />
+                value={label()} placeholder={agents.loading ? "Loading agents…" : "Choose an agent"}
+                menu={(state) => {
+                  createEffect(() => {
+                    if (!state.open) return;
+                    // Until the menu loads, focus is still on the trigger.
+                    const anchor = state.returnFocus?.();
+                    const escape = (event: KeyboardEvent): void => {
+                      if (event.key !== "Escape" || event.defaultPrevented || isComposing(event)) return;
+                      event.preventDefault();
+                      state.onOpenChange(false);
+                    };
+                    anchor?.addEventListener("keydown", escape);
+                    onCleanup(() => anchor?.removeEventListener("keydown", escape));
+                  });
+                  return <Show when={state.open}>
+                    <AddMemberPicker {...state} agents={candidates()} ready={agents() !== undefined} self={null}
+                      emptyText={agents.loading ? "Loading agents…" : undefined}
+                      presence={props.presence} selected={adding() ? [adding()] : []} optionTestid="member-add-option"
+                      onPick={(id) => { if (id !== null) setAdding(id); }} />
+                  </Show>;
+                }} />
             </div>
-            <select ref={roleField} class="settings-role" data-testid="member-add-role" aria-label="Role" value={addRole()} onChange={(e) => setAddRole(e.currentTarget.value === "admin" ? "admin" : "member")}>
+            <select class="settings-role" data-testid="member-add-role" aria-label="Role" value={addRole()} onChange={(e) => setAddRole(e.currentTarget.value === "admin" ? "admin" : "member")}>
               <option value="member">member</option>
               <option value="admin">admin</option>
             </select>
-            <Button variant="primary" size="sm" type="submit" testid="member-add" disabled={adding() === "" || busy() !== null}>
+            <Button variant="primary" size="sm" type="submit" testid="member-add" disabled={!chosen() || busy() !== null}>
               Add member
             </Button>
           </form>
