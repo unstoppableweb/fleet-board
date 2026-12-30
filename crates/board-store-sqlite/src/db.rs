@@ -79,9 +79,10 @@ pub(crate) const PROJECT_MILESTONES_SCHEMA_VERSION: u32 = 51;
 
 const PROJECT_APPEARANCE_SCHEMA_VERSION: u32 = 52;
 const OWNER_ASSIGNMENT_SCHEMA_VERSION: u32 = 53;
+pub(crate) const BOARD_ORDER_SCHEMA_VERSION: u32 = 54;
 
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = OWNER_ASSIGNMENT_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = BOARD_ORDER_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1115,6 +1116,12 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
                 .map_err(error)?;
         }
         conn.pragma_update(None, "user_version", OWNER_ASSIGNMENT_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
+    if from < BOARD_ORDER_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0054_board_order.sql"))
+            .map_err(error)?;
+        conn.pragma_update(None, "user_version", BOARD_ORDER_SCHEMA_VERSION)
             .map_err(error)?;
     }
     Ok(())

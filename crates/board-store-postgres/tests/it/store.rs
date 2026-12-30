@@ -131,7 +131,7 @@ mod items {
     // The cases that these item methods carry end to end. The others need
     // methods that this backend does not have yet.
     contracts! {
-        board_delete_favorites_contract, board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
+        board_delete_favorites_contract, board_order_contract, board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
         default_categories_contract, due_write_contract, estimate_write_contract,
         expired_item_owner_release_contract, favorites_contract, heartbeat_idempotency_contract,
         heartbeat_steal_race_contract, hosted_existing_key_replay_contract,

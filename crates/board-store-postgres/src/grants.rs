@@ -29,6 +29,7 @@ pub fn runtime_grants_sql(schema: &str, role: &str) -> Result<String, GrantsErro
     "{schema}".attachments, "{schema}".blob_erasures, "{schema}".item_relations,
     "{schema}".item_subscribers, "{schema}".items, "{schema}".project_milestones TO "{role}";
 GRANT SELECT, INSERT, UPDATE ON
+    "{schema}".agent_board_order,
     "{schema}".blob_states, "{schema}".comments, "{schema}".item_waits,
     "{schema}".mention_events, "{schema}".mention_sources, "{schema}".wiki_pages,
     "{schema}".wiki_vault_usage TO "{role}";

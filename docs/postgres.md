@@ -191,6 +191,11 @@ marker to 52. It preserves item rows and needs no additional grant.
 It preserves item rows and needs no additional grant. For rollback, see the
 [downgrade step](#downgrade-from-version-16-to-version-15).
 
+**Version 17 (personal board order).** Migration `0017` adds
+`agent_board_order` and advances the SQLite format marker to 54.
+Apply the runtime grants again to let the daemon use the new table.
+See the [downgrade step](#downgrade-from-version-17-to-version-16).
+
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
 creates or upgrades the schema. A run on a current schema changes
@@ -262,6 +267,30 @@ Check the owner URL and the owner role.
 
 After a TLS failure, a second line names the class: the certificate is not
 trusted, not valid for the host, or expired.
+
+### Downgrade from version 17 to version 16
+
+Stop the workspace and drain its connections. Keep the schema 16 backup.
+Replace `__workspace__` with the validated workspace name. Run the SQL as
+the migrator with `psql -X -v ON_ERROR_STOP=1 -f FILE`. This step removes
+personal board orders.
+
+```sql
+BEGIN;
+SET LOCAL search_path TO pg_catalog, pg_temp;
+SELECT "__workspace__".acquire_workspace_write_lock();
+DO $$
+BEGIN
+    IF (SELECT value FROM "__workspace__".meta WHERE key = 'postgres_schema') IS DISTINCT FROM '17'
+       OR (SELECT value FROM "__workspace__".meta WHERE key = 'sqlite_schema') IS DISTINCT FROM '54' THEN
+        RAISE EXCEPTION 'this step needs postgres_schema 17 and sqlite_schema 54';
+    END IF;
+END $$;
+DROP TABLE "__workspace__".agent_board_order;
+UPDATE "__workspace__".meta SET value = '16' WHERE key = 'postgres_schema';
+UPDATE "__workspace__".meta SET value = '53' WHERE key = 'sqlite_schema';
+COMMIT;
+```
 
 ### Downgrade from version 16 to version 15
 

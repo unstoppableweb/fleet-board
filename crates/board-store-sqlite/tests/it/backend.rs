@@ -31,7 +31,7 @@ const V13_DOWNGRADE: &str = "DROP INDEX item_links_target;
      ALTER TABLE item_subscribers DROP COLUMN level;";
 
 /// Undoes migrations 0038 through 0021 (the 0036 estimate column stays; its step checks for it) before removing mention tables, leaving version 18.
-const V19_DOWNGRADE: &str = "DROP TABLE blob_erasure_sources; DROP TABLE blob_erasures; ALTER TABLE events DROP COLUMN redacted; DROP INDEX inbox_events_message_item; DROP INDEX idempotency_method; DROP INDEX deliveries_batch_data; DROP TRIGGER comments_resolved_by_comment_set_null; DROP INDEX messages_comment; DROP TABLE comment_reaction_notices; DROP TABLE comment_reactions; DROP TABLE comment_revisions; ALTER TABLE comments DROP COLUMN deleted_by; ALTER TABLE comments DROP COLUMN deleted_at; ALTER TABLE comments DROP COLUMN edited_by; ALTER TABLE comments DROP COLUMN edited_at; ALTER TABLE comments DROP COLUMN revision; DROP INDEX items_board_kind_priority; DROP INDEX items_status_priority_owner_rank; DROP TABLE IF EXISTS comment_thread_participants; ALTER TABLE items DROP COLUMN open_child_count; UPDATE items SET card=json_remove(card,'$.open_child_count'),data=json_remove(data,'$.open_child_count'); DROP INDEX comments_thread_replies; DROP INDEX comments_resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by; ALTER TABLE comments DROP COLUMN resolved_at; ALTER TABLE comments DROP COLUMN reply_to; DROP INDEX items_kind_title; DROP INDEX items_board_kind_title; DROP INDEX items_kind_status_changed; DROP INDEX items_board_kind_status_changed; DROP INDEX items_kind_completed; DROP INDEX items_board_kind_completed; DROP INDEX items_kind_updated; DROP INDEX items_board_kind_updated; DROP INDEX items_kind_created; DROP INDEX items_board_kind_created; DROP INDEX items_kind_priority; DROP INDEX items_created_by; DROP TRIGGER item_key_aliases_live_key_insert; DROP TRIGGER item_key_aliases_live_key_update; DROP TRIGGER items_key_alias_reserved_insert; DROP TRIGGER items_key_alias_reserved_update; DROP INDEX item_key_aliases_item; DROP TABLE item_key_aliases; DROP INDEX item_aliases_item; DROP TABLE item_aliases; DROP TRIGGER boards_slug_not_alias_insert; DROP TRIGGER boards_slug_not_alias_update; DROP TABLE board_aliases; ALTER TABLE events DROP COLUMN via;
+const V19_DOWNGRADE: &str = "DROP TABLE IF EXISTS agent_board_order; DROP TABLE blob_erasure_sources; DROP TABLE blob_erasures; ALTER TABLE events DROP COLUMN redacted; DROP INDEX inbox_events_message_item; DROP INDEX idempotency_method; DROP INDEX deliveries_batch_data; DROP TRIGGER comments_resolved_by_comment_set_null; DROP INDEX messages_comment; DROP TABLE comment_reaction_notices; DROP TABLE comment_reactions; DROP TABLE comment_revisions; ALTER TABLE comments DROP COLUMN deleted_by; ALTER TABLE comments DROP COLUMN deleted_at; ALTER TABLE comments DROP COLUMN edited_by; ALTER TABLE comments DROP COLUMN edited_at; ALTER TABLE comments DROP COLUMN revision; DROP INDEX items_board_kind_priority; DROP INDEX items_status_priority_owner_rank; DROP TABLE IF EXISTS comment_thread_participants; ALTER TABLE items DROP COLUMN open_child_count; UPDATE items SET card=json_remove(card,'$.open_child_count'),data=json_remove(data,'$.open_child_count'); DROP INDEX comments_thread_replies; DROP INDEX comments_resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by; ALTER TABLE comments DROP COLUMN resolved_at; ALTER TABLE comments DROP COLUMN reply_to; DROP INDEX items_kind_title; DROP INDEX items_board_kind_title; DROP INDEX items_kind_status_changed; DROP INDEX items_board_kind_status_changed; DROP INDEX items_kind_completed; DROP INDEX items_board_kind_completed; DROP INDEX items_kind_updated; DROP INDEX items_board_kind_updated; DROP INDEX items_kind_created; DROP INDEX items_board_kind_created; DROP INDEX items_kind_priority; DROP INDEX items_created_by; DROP TRIGGER item_key_aliases_live_key_insert; DROP TRIGGER item_key_aliases_live_key_update; DROP TRIGGER items_key_alias_reserved_insert; DROP TRIGGER items_key_alias_reserved_update; DROP INDEX item_key_aliases_item; DROP TABLE item_key_aliases; DROP INDEX item_aliases_item; DROP TABLE item_aliases; DROP TRIGGER boards_slug_not_alias_insert; DROP TRIGGER boards_slug_not_alias_update; DROP TABLE board_aliases; ALTER TABLE events DROP COLUMN via;
      DROP INDEX items_status_priority;
      DROP TABLE board_watches;
      DROP INDEX item_relations_one_canonical;
@@ -73,7 +73,7 @@ const V12_DOWNGRADE: &str = "UPDATE boards SET data=json_remove(data,'$.move_pol
 
 /// Undoes 0038 through 0021, `0019` (mentions) and `0018` (presence);
 /// every older fixture runs it before the 0017 attachment downgrade.
-const V18_DOWNGRADE: &str = "DROP TABLE blob_erasure_sources; DROP TABLE blob_erasures; ALTER TABLE events DROP COLUMN redacted; DROP INDEX inbox_events_message_item; DROP INDEX idempotency_method; DROP INDEX deliveries_batch_data; DROP TRIGGER comments_resolved_by_comment_set_null; DROP INDEX messages_comment; DROP TABLE comment_reaction_notices; DROP TABLE comment_reactions; DROP TABLE comment_revisions; ALTER TABLE comments DROP COLUMN deleted_by; ALTER TABLE comments DROP COLUMN deleted_at; ALTER TABLE comments DROP COLUMN edited_by; ALTER TABLE comments DROP COLUMN edited_at; ALTER TABLE comments DROP COLUMN revision; DROP INDEX items_board_kind_priority; DROP INDEX items_status_priority_owner_rank; DROP TABLE IF EXISTS comment_thread_participants; ALTER TABLE items DROP COLUMN open_child_count; UPDATE items SET card=json_remove(card,'$.open_child_count'),data=json_remove(data,'$.open_child_count'); DROP INDEX comments_thread_replies; DROP INDEX comments_resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by; ALTER TABLE comments DROP COLUMN resolved_at; ALTER TABLE comments DROP COLUMN reply_to; DROP INDEX items_kind_title; DROP INDEX items_board_kind_title; DROP INDEX items_kind_status_changed; DROP INDEX items_board_kind_status_changed; DROP INDEX items_kind_completed; DROP INDEX items_board_kind_completed; DROP INDEX items_kind_updated; DROP INDEX items_board_kind_updated; DROP INDEX items_kind_created; DROP INDEX items_board_kind_created; DROP INDEX items_kind_priority; DROP INDEX items_created_by; DROP TRIGGER item_key_aliases_live_key_insert; DROP TRIGGER item_key_aliases_live_key_update; DROP TRIGGER items_key_alias_reserved_insert; DROP TRIGGER items_key_alias_reserved_update; DROP INDEX item_key_aliases_item; DROP TABLE item_key_aliases; DROP INDEX item_aliases_item; DROP TABLE item_aliases; DROP TRIGGER boards_slug_not_alias_insert; DROP TRIGGER boards_slug_not_alias_update; DROP TABLE board_aliases; ALTER TABLE events DROP COLUMN via;
+const V18_DOWNGRADE: &str = "DROP TABLE IF EXISTS agent_board_order; DROP TABLE blob_erasure_sources; DROP TABLE blob_erasures; ALTER TABLE events DROP COLUMN redacted; DROP INDEX inbox_events_message_item; DROP INDEX idempotency_method; DROP INDEX deliveries_batch_data; DROP TRIGGER comments_resolved_by_comment_set_null; DROP INDEX messages_comment; DROP TABLE comment_reaction_notices; DROP TABLE comment_reactions; DROP TABLE comment_revisions; ALTER TABLE comments DROP COLUMN deleted_by; ALTER TABLE comments DROP COLUMN deleted_at; ALTER TABLE comments DROP COLUMN edited_by; ALTER TABLE comments DROP COLUMN edited_at; ALTER TABLE comments DROP COLUMN revision; DROP INDEX items_board_kind_priority; DROP INDEX items_status_priority_owner_rank; DROP TABLE IF EXISTS comment_thread_participants; ALTER TABLE items DROP COLUMN open_child_count; UPDATE items SET card=json_remove(card,'$.open_child_count'),data=json_remove(data,'$.open_child_count'); DROP INDEX comments_thread_replies; DROP INDEX comments_resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by; ALTER TABLE comments DROP COLUMN resolved_at; ALTER TABLE comments DROP COLUMN reply_to; DROP INDEX items_kind_title; DROP INDEX items_board_kind_title; DROP INDEX items_kind_status_changed; DROP INDEX items_board_kind_status_changed; DROP INDEX items_kind_completed; DROP INDEX items_board_kind_completed; DROP INDEX items_kind_updated; DROP INDEX items_board_kind_updated; DROP INDEX items_kind_created; DROP INDEX items_board_kind_created; DROP INDEX items_kind_priority; DROP INDEX items_created_by; DROP TRIGGER item_key_aliases_live_key_insert; DROP TRIGGER item_key_aliases_live_key_update; DROP TRIGGER items_key_alias_reserved_insert; DROP TRIGGER items_key_alias_reserved_update; DROP INDEX item_key_aliases_item; DROP TABLE item_key_aliases; DROP INDEX item_aliases_item; DROP TABLE item_aliases; DROP TRIGGER boards_slug_not_alias_insert; DROP TRIGGER boards_slug_not_alias_update; DROP TABLE board_aliases; ALTER TABLE events DROP COLUMN via;
      DROP INDEX items_status_priority;
      DROP TABLE board_watches;
      DROP INDEX item_relations_one_canonical;
@@ -141,7 +141,7 @@ fn downgrade_comment_edits(conn: &Connection) -> Result<(), rusqlite::Error> {
     )?;
     if has_revision {
         conn.execute_batch(
-            "DROP TABLE blob_erasure_sources;
+            "DROP TABLE IF EXISTS agent_board_order; DROP TABLE blob_erasure_sources;
              DROP TABLE blob_erasures;
              ALTER TABLE events DROP COLUMN redacted;
              DROP INDEX inbox_events_message_item;
@@ -3023,7 +3023,7 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
 }
 
 /// Undoes migrations 0038 through 0021 (the 0036 estimate column stays; its step checks for it), leaving schema version 20 intact.
-const V21_DOWNGRADE: &str = "DROP TABLE blob_erasure_sources; DROP TABLE blob_erasures; ALTER TABLE events DROP COLUMN redacted; DROP INDEX inbox_events_message_item; DROP INDEX idempotency_method; DROP INDEX deliveries_batch_data; DROP TRIGGER comments_resolved_by_comment_set_null; DROP INDEX messages_comment; DROP TABLE comment_reaction_notices; DROP TABLE comment_reactions; DROP TABLE comment_revisions; ALTER TABLE comments DROP COLUMN deleted_by; ALTER TABLE comments DROP COLUMN deleted_at; ALTER TABLE comments DROP COLUMN edited_by; ALTER TABLE comments DROP COLUMN edited_at; ALTER TABLE comments DROP COLUMN revision; DROP INDEX items_board_kind_priority; DROP INDEX items_status_priority_owner_rank; DROP TABLE IF EXISTS comment_thread_participants; ALTER TABLE items DROP COLUMN open_child_count; UPDATE items SET card=json_remove(card,'$.open_child_count'),data=json_remove(data,'$.open_child_count'); DROP INDEX comments_thread_replies; DROP INDEX comments_resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by; ALTER TABLE comments DROP COLUMN resolved_at; ALTER TABLE comments DROP COLUMN reply_to; DROP INDEX items_kind_title; DROP INDEX items_board_kind_title; DROP INDEX items_kind_status_changed; DROP INDEX items_board_kind_status_changed; DROP INDEX items_kind_completed; DROP INDEX items_board_kind_completed; DROP INDEX items_kind_updated; DROP INDEX items_board_kind_updated; DROP INDEX items_kind_created; DROP INDEX items_board_kind_created; DROP INDEX items_kind_priority; DROP INDEX items_created_by; DROP TRIGGER item_key_aliases_live_key_insert; DROP TRIGGER item_key_aliases_live_key_update; DROP TRIGGER items_key_alias_reserved_insert; DROP TRIGGER items_key_alias_reserved_update; DROP INDEX item_key_aliases_item; DROP TABLE item_key_aliases; DROP INDEX item_aliases_item; DROP TABLE item_aliases; DROP TRIGGER boards_slug_not_alias_insert; DROP TRIGGER boards_slug_not_alias_update; DROP TABLE board_aliases; ALTER TABLE events DROP COLUMN via;
+const V21_DOWNGRADE: &str = "DROP TABLE IF EXISTS agent_board_order; DROP TABLE blob_erasure_sources; DROP TABLE blob_erasures; ALTER TABLE events DROP COLUMN redacted; DROP INDEX inbox_events_message_item; DROP INDEX idempotency_method; DROP INDEX deliveries_batch_data; DROP TRIGGER comments_resolved_by_comment_set_null; DROP INDEX messages_comment; DROP TABLE comment_reaction_notices; DROP TABLE comment_reactions; DROP TABLE comment_revisions; ALTER TABLE comments DROP COLUMN deleted_by; ALTER TABLE comments DROP COLUMN deleted_at; ALTER TABLE comments DROP COLUMN edited_by; ALTER TABLE comments DROP COLUMN edited_at; ALTER TABLE comments DROP COLUMN revision; DROP INDEX items_board_kind_priority; DROP INDEX items_status_priority_owner_rank; DROP TABLE IF EXISTS comment_thread_participants; ALTER TABLE items DROP COLUMN open_child_count; UPDATE items SET card=json_remove(card,'$.open_child_count'),data=json_remove(data,'$.open_child_count'); DROP INDEX comments_thread_replies; DROP INDEX comments_resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by; ALTER TABLE comments DROP COLUMN resolved_at; ALTER TABLE comments DROP COLUMN reply_to; DROP INDEX items_kind_title; DROP INDEX items_board_kind_title; DROP INDEX items_kind_status_changed; DROP INDEX items_board_kind_status_changed; DROP INDEX items_kind_completed; DROP INDEX items_board_kind_completed; DROP INDEX items_kind_updated; DROP INDEX items_board_kind_updated; DROP INDEX items_kind_created; DROP INDEX items_board_kind_created; DROP INDEX items_kind_priority; DROP INDEX items_created_by; DROP TRIGGER item_key_aliases_live_key_insert; DROP TRIGGER item_key_aliases_live_key_update; DROP TRIGGER items_key_alias_reserved_insert; DROP TRIGGER items_key_alias_reserved_update; DROP INDEX item_key_aliases_item; DROP TABLE item_key_aliases; DROP INDEX item_aliases_item; DROP TABLE item_aliases; DROP TRIGGER boards_slug_not_alias_insert; DROP TRIGGER boards_slug_not_alias_update; DROP TABLE board_aliases; ALTER TABLE events DROP COLUMN via;
      DROP INDEX items_status_priority;
      DROP TABLE board_watches;
      DROP INDEX item_relations_one_canonical;
@@ -3033,7 +3033,7 @@ const V21_DOWNGRADE: &str = "DROP TABLE blob_erasure_sources; DROP TABLE blob_er
      ALTER TABLE statuses DROP COLUMN role;";
 
 /// Undoes migrations 0038 through 0021 (the 0036 estimate column stays; its step checks for it), then removes 0020 (mention savers), leaving version 19.
-const V20_DOWNGRADE: &str = "DROP TABLE blob_erasure_sources; DROP TABLE blob_erasures; ALTER TABLE events DROP COLUMN redacted; DROP INDEX inbox_events_message_item; DROP INDEX idempotency_method; DROP INDEX deliveries_batch_data; DROP TRIGGER comments_resolved_by_comment_set_null; DROP INDEX messages_comment; DROP TABLE comment_reaction_notices; DROP TABLE comment_reactions; DROP TABLE comment_revisions; ALTER TABLE comments DROP COLUMN deleted_by; ALTER TABLE comments DROP COLUMN deleted_at; ALTER TABLE comments DROP COLUMN edited_by; ALTER TABLE comments DROP COLUMN edited_at; ALTER TABLE comments DROP COLUMN revision; DROP INDEX items_board_kind_priority; DROP INDEX items_status_priority_owner_rank; DROP TABLE IF EXISTS comment_thread_participants; ALTER TABLE items DROP COLUMN open_child_count; UPDATE items SET card=json_remove(card,'$.open_child_count'),data=json_remove(data,'$.open_child_count'); DROP INDEX comments_thread_replies; DROP INDEX comments_resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by; ALTER TABLE comments DROP COLUMN resolved_at; ALTER TABLE comments DROP COLUMN reply_to; DROP INDEX items_kind_title; DROP INDEX items_board_kind_title; DROP INDEX items_kind_status_changed; DROP INDEX items_board_kind_status_changed; DROP INDEX items_kind_completed; DROP INDEX items_board_kind_completed; DROP INDEX items_kind_updated; DROP INDEX items_board_kind_updated; DROP INDEX items_kind_created; DROP INDEX items_board_kind_created; DROP INDEX items_kind_priority; DROP INDEX items_created_by; DROP TRIGGER item_key_aliases_live_key_insert; DROP TRIGGER item_key_aliases_live_key_update; DROP TRIGGER items_key_alias_reserved_insert; DROP TRIGGER items_key_alias_reserved_update; DROP INDEX item_key_aliases_item; DROP TABLE item_key_aliases; DROP INDEX item_aliases_item; DROP TABLE item_aliases; DROP TRIGGER boards_slug_not_alias_insert; DROP TRIGGER boards_slug_not_alias_update; DROP TABLE board_aliases; ALTER TABLE events DROP COLUMN via;
+const V20_DOWNGRADE: &str = "DROP TABLE IF EXISTS agent_board_order; DROP TABLE blob_erasure_sources; DROP TABLE blob_erasures; ALTER TABLE events DROP COLUMN redacted; DROP INDEX inbox_events_message_item; DROP INDEX idempotency_method; DROP INDEX deliveries_batch_data; DROP TRIGGER comments_resolved_by_comment_set_null; DROP INDEX messages_comment; DROP TABLE comment_reaction_notices; DROP TABLE comment_reactions; DROP TABLE comment_revisions; ALTER TABLE comments DROP COLUMN deleted_by; ALTER TABLE comments DROP COLUMN deleted_at; ALTER TABLE comments DROP COLUMN edited_by; ALTER TABLE comments DROP COLUMN edited_at; ALTER TABLE comments DROP COLUMN revision; DROP INDEX items_board_kind_priority; DROP INDEX items_status_priority_owner_rank; DROP TABLE IF EXISTS comment_thread_participants; ALTER TABLE items DROP COLUMN open_child_count; UPDATE items SET card=json_remove(card,'$.open_child_count'),data=json_remove(data,'$.open_child_count'); DROP INDEX comments_thread_replies; DROP INDEX comments_resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by_comment; ALTER TABLE comments DROP COLUMN resolved_by; ALTER TABLE comments DROP COLUMN resolved_at; ALTER TABLE comments DROP COLUMN reply_to; DROP INDEX items_kind_title; DROP INDEX items_board_kind_title; DROP INDEX items_kind_status_changed; DROP INDEX items_board_kind_status_changed; DROP INDEX items_kind_completed; DROP INDEX items_board_kind_completed; DROP INDEX items_kind_updated; DROP INDEX items_board_kind_updated; DROP INDEX items_kind_created; DROP INDEX items_board_kind_created; DROP INDEX items_kind_priority; DROP INDEX items_created_by; DROP TRIGGER item_key_aliases_live_key_insert; DROP TRIGGER item_key_aliases_live_key_update; DROP TRIGGER items_key_alias_reserved_insert; DROP TRIGGER items_key_alias_reserved_update; DROP INDEX item_key_aliases_item; DROP TABLE item_key_aliases; DROP INDEX item_aliases_item; DROP TABLE item_aliases; DROP TRIGGER boards_slug_not_alias_insert; DROP TRIGGER boards_slug_not_alias_update; DROP TABLE board_aliases; ALTER TABLE events DROP COLUMN via;
      DROP INDEX items_status_priority;
      DROP TABLE board_watches;
      DROP INDEX item_relations_one_canonical;
@@ -16384,6 +16384,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     // `lane` column (a partial manual change) but not the lane index gets
     // the index on open, which every claim needs by name, and loses the old
     // head index.
+    board_order_predecessor(&path)?;
     {
         let connection = Connection::open(&path)?;
         connection.execute_batch(
@@ -16614,7 +16615,49 @@ fn runbook_51_to_50() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 51 → 50: remove the project milestones table, column, indexes and triggers.")
 }
 
+fn board_order_step() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 54 → 53: remove personal board order.")
+}
+
+fn board_order_predecessor(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &board_order_step()?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn board_order_upgrade_and_downgrade_keep_workspace() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board-order.db");
+    let before = SqliteStore::open(&path)?;
+    let actor = test_actor(&before).await?;
+    let head = before.head().await?;
+    before.close().await?;
+    board_order_predecessor(&path)?;
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.head().await?, head);
+    assert_eq!(
+        upgraded.get_board_order(&actor).await?,
+        board_core::board::BoardOrder::default()
+    );
+    assert!(dir.path().join("board-order.db.pre-54.bak").exists());
+    upgraded.close().await?;
+    Connection::open(&path)?.pragma_update(None, "user_version", 55)?;
+    refused_44_to_43(
+        &path,
+        &board_order_step()?,
+        "this step needs user_version 54",
+        55,
+    )?;
+    let conn = Connection::open(&path)?;
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM agent_board_order", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
 fn step_down_52_to_51(path: &std::path::Path) -> TestResult {
+    board_order_predecessor(path)?;
     Connection::open(path)?.pragma_update(None, "user_version", 52)?;
     run_in_sqlite3_shell(
         path,
@@ -17303,16 +17346,14 @@ async fn owner_assignment_upgrade_and_downgrade_preserve_liveness() -> TestResul
         .await?
         .value;
     store.close().await?;
-    Connection::open(&path)?.execute_batch(
-        "UPDATE items SET card=json_remove(card,'$.owner_assigned_at'),
-                          data=json_remove(data,'$.owner_assigned_at');
-         ALTER TABLE items DROP COLUMN owner_assigned_at; PRAGMA user_version=52;",
-    )?;
+    board_order_predecessor(&path)?;
+    let step = runbook_step("  -- 53 → 52: restore the single owner activity clock.")?;
+    run_in_sqlite3_shell(&path, &step)?;
     let store = SqliteStore::open(&path)?;
     assert_eq!(store.store_id(), store_id);
     let card = store.get_item(item).await?.value.card;
     assert_eq!(card.owner_assigned_at, None);
-    assert_eq!(card.owner_active_at, legacy.owner_active_at);
+    assert_eq!(card.owner_active_at, legacy.owner_liveness_at());
     assert_eq!(card.owner_liveness_at(), Some(ctx.now));
     assert!(dir.path().join("legacy-owner.db.pre-53.bak").exists());
 
@@ -17328,11 +17369,9 @@ async fn owner_assignment_upgrade_and_downgrade_preserve_liveness() -> TestResul
     assert_eq!(assigned.owner_active_at, None);
     store.close().await?;
 
-    let step = runbook_step("  -- 53 → 52: restore the single owner activity clock.")?;
     let constraint = "this step needs user_version 53";
-    Connection::open(&path)?.pragma_update(None, "user_version", 54)?;
     refused_44_to_43(&path, &step, constraint, 54)?;
-    Connection::open(&path)?.pragma_update(None, "user_version", 53)?;
+    board_order_predecessor(&path)?;
     run_in_sqlite3_shell(&path, &step)?;
     refused_44_to_43(&path, &step, constraint, 52)?;
 

@@ -5,6 +5,20 @@
 
 .nav-heading .nav-row { font-size: var(--text-2xs); }
 
+.nav-board-row { display: flex; }
+#nav-boards [data-dragging] { opacity: 0.6; }
+#nav-boards [data-drop] { position: relative; }
+#nav-boards [data-drop]::after { content: ""; position: absolute; inset-inline: 0; border-top: 2px solid var(--fg-accent); pointer-events: none; }
+#nav-boards [data-drop="before"]::after { inset-block-start: 0; }
+#nav-boards [data-drop="after"]::after { inset-block-end: 0; }
+
+@media (min-width: 900px) {
+  .nav-board-row:not(:hover, :focus-within) .nav-board-menu { opacity: 0; }
+}
+@media (max-width: 899px) {
+  .nav-board-menu { min-width: 44px; min-height: 44px; }
+}
+
 #nav-boards .entity-icon { margin-inline-end: var(--space-tight); }
 
 #nav-boards {

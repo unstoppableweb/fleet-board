@@ -2742,8 +2742,11 @@ nor the target. Clients refresh from the current readable scope.
 MCP, the daemon itself). Clients **pull on open** (`get_board_view`,
 `get_item`, `list_*`) and **re-sync from events** after that. A change that
 changes nothing (setting what is already there) emits nothing and does not
-bump `version`. Two deliberate exceptions, both bookkeeping rather than
-board or inbox state:
+bump `version`. Deliberate exceptions:
+- Personal board order (`board.order.v1`) has one row per authenticated
+  agent. The store filters unreadable boards on read and checks access and
+  revision in the write transaction. It emits no event. A second window
+  reads the order when it opens the tree or when its save conflicts.
 - an agent's `last_seen_at` is telemetry, updated at most once a minute, and
   writes no event. If the stamp fails, the daemon logs `agent.touch.failed`
   and continues the request.
@@ -5012,7 +5015,8 @@ One database file `$BOARD_HOME/board.db`.
     and detail JSON without rewriting rows.
   - `0053` (owner assignment) adds nullable `items.owner_assigned_at` and
     preserves existing clocks. See the 53 → 52 downgrade below.
-    `CURRENT_SCHEMA_VERSION = 53` (exported as
+  - `0054` (board order) adds `agent_board_order`. See the 54 → 53
+    downgrade below. `CURRENT_SCHEMA_VERSION = 54` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -5099,6 +5103,23 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN resolved_at;
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
+  DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **54 → 53 downgrade (board order).** Stop the daemon and keep the schema
+  53 backup. This step removes personal board orders.
+
+  ```sql
+  -- 54 → 53: remove personal board order.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 54" CHECK (v=54));
+  INSERT INTO downgrade_guard SELECT user_version FROM pragma_user_version();
+  DROP TABLE agent_board_order;
+  PRAGMA user_version=53;
   DROP TABLE downgrade_guard;
   COMMIT;
   ```
@@ -7130,13 +7151,13 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `NoMatches.tsx` also loads lazily. The Members list is lazy while the
   presence dots and cache stay in the entry. The first load stays within
   80 KB. Playwright measures a typical task open in CI. All views share
-  the navigation shell. Its named files have a separate 7,831 B limit
-  (7,731 B measured plus 100 B of room). A configured board icon loads
+  the navigation shell. Its named files have a separate 9,035 B limit
+  (8,935 B measured plus 100 B of room). A configured board icon loads
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 169,916 B together
-  (169,816 B measured, plus 100 B of room). The task
+  stylesheets, including the first load, stay within 170,019 B together
+  (169,919 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   The item panel preloads its store, controller and thread state as the
   static `itemState.js` chunk.

@@ -226,11 +226,11 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await board.press("Space");
   await expect(board).toHaveAttribute("aria-expanded", "true");
   await expect(board).toBeFocused();
-  await board.locator("..").getByRole("link", { name: "Projects" }).click();
+  await board.locator("xpath=ancestor::li[1]").getByRole("link", { name: "Projects" }).click();
   await expect(page).toHaveURL(new RegExp(`#/b/${second}/projects$`));
   await expect(current).toHaveText("Projects");
 
-  await board.locator("..").getByRole("link", { name: "Tasks", exact: true }).click();
+  await board.locator("xpath=ancestor::li[1]").getByRole("link", { name: "Tasks", exact: true }).click();
   await expect(current).toHaveText("Tasks");
   await page.setViewportSize({ width: 1440, height: 420 });
   const tree = nav.locator("#nav-boards");
@@ -325,7 +325,7 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await expect(nav.locator(`[data-slug="${alias}"]`)).toHaveCount(0);
   const updated = nav.locator(`[data-testid="nav-board"][data-slug="${renamed}"]`);
   await expect(updated).toHaveText("New board name");
-  await expect(updated.locator("..").getByRole("link", { name: "Tasks" })).toHaveAttribute("href", `#/b/${renamed}`);
+  await expect(updated.locator("xpath=ancestor::li[1]").getByRole("link", { name: "Tasks" })).toHaveAttribute("href", `#/b/${renamed}`);
   await rpc(state, "delete_board", { board: renamed });
   await expect(updated).toHaveCount(0);
 
@@ -355,7 +355,7 @@ test("a released slug opens its new board from the drawer", async ({ page }) => 
     const replacement = nav.locator(`[data-slug="${original}"]`);
     await expect(replacement).toHaveText("Replacement board");
     await replacement.click();
-    await replacement.locator("..").getByRole("link", { name: target, exact: true }).click();
+    await replacement.locator("xpath=ancestor::li[1]").getByRole("link", { name: target, exact: true }).click();
     await expect(nav).toBeHidden();
     await expect(page.locator(".nav-content[inert]")).toHaveCount(0);
     if (target === "Settings") await expect(page.getByTestId("general-slug-current")).toHaveText(original);

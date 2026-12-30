@@ -1,5 +1,5 @@
 use board_core::{ActorRef, AgentId, InboxEventBody, ItemId, ItemRef, PageRequest};
-use board_store::{FavoritesPage, favorite_owner};
+use board_store::{FavoritesPage, personal_owner};
 
 use super::{Mutation, PgStore, Result, db, inbox, ops::items};
 
@@ -48,7 +48,7 @@ impl PgStore {
         item: Option<ItemId>,
         page: Option<PageRequest>,
     ) -> Result<FavoritesPage> {
-        let agent = favorite_owner(actor)?;
+        let agent = personal_owner(actor)?;
         let actor = actor.clone();
         let (limit, after) = FavoritesPage::bounds(item, page.as_ref())?;
         let scoped = members_only || self.grants_only();

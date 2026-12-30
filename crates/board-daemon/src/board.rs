@@ -1228,6 +1228,17 @@ impl Board {
                 !matches!(name.as_str(), "favorite" | "unfavorite" | "list_favorites")
             });
         }
+        if !self.store.supports_board_order() {
+            manifest
+                .features
+                .retain(|name| name != feature::BOARD_ORDER);
+            manifest
+                .methods
+                .retain(|name| !matches!(name.as_str(), "get_board_order" | "set_board_order"));
+            manifest
+                .conflict_reasons
+                .retain(|name| name != "board_order_changed");
+        }
         if !self.store.supports_milestones() {
             manifest
                 .features
@@ -2638,9 +2649,20 @@ impl Board {
     async fn authorize(&self, body: &RequestBody, actor: &ActorRef) -> Result<(), ApiError> {
         if matches!(
             body,
+            RequestBody::GetBoardOrder(_) | RequestBody::SetBoardOrder(_)
+        ) {
+            board_store::personal_owner(actor).map_err(map_store_error)?;
+            return self
+                .store
+                .supports_board_order()
+                .then_some(())
+                .ok_or_else(|| ApiError::store_unsupported("personal board order"));
+        }
+        if matches!(
+            body,
             RequestBody::Favorite(_) | RequestBody::Unfavorite(_) | RequestBody::ListFavorites(_)
         ) {
-            board_store::favorite_owner(actor).map_err(map_store_error)?;
+            board_store::personal_owner(actor).map_err(map_store_error)?;
             return self.require_favorites();
         }
         if MILESTONE_METHODS.contains(&body.name()) {
@@ -4252,6 +4274,23 @@ impl Board {
                 value(&rpc::ResolveItemsResult {
                     items: snapshot.value,
                     cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::GetBoardOrder(_) => value_capped(
+                &self
+                    .store
+                    .get_board_order(&ctx.actor)
+                    .await
+                    .map_err(map_store_error)?,
+            ),
+            RequestBody::SetBoardOrder(params) => {
+                let saved = self
+                    .store
+                    .set_board_order(ctx, params.ids, params.if_revision)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::BoardOrderSaved {
+                    revision: saved.value,
                 })
             }
             RequestBody::Favorite(params) => favorite_ack(
@@ -6606,6 +6645,8 @@ pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Targ
         | RequestBody::LeaveBoard(_)
         | RequestBody::ListBoards(_)
         | RequestBody::GetBoard(_)
+        | RequestBody::GetBoardOrder(_)
+        | RequestBody::SetBoardOrder(_)
         | RequestBody::GetItem(_)
         | RequestBody::ResolveItems(_)
         | RequestBody::ListFavorites(_)
@@ -7613,6 +7654,9 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
         "reorder_project_milestones" => milestones_written(restored(stored)?),
         "delete_project_milestone" => milestone_deleted(&restored(stored)?),
         "favorite" | "unfavorite" => favorite_ack(&restored(stored)?),
+        "set_board_order" => value(&rpc::BoardOrderSaved {
+            revision: restored(stored)?.value,
+        }),
         "delete_label" | "leave_board" => {
             let written = restored::<()>(stored)?;
             value(&serde_json::json!({"cursor":written.cursor,"replayed":true}))

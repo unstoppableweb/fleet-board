@@ -998,6 +998,11 @@ fn requests() -> Vec<Request> {
             limit: Some(1),
             after: Some(PageToken(project_id().to_string())),
         })),
+        request(RequestBody::GetBoardOrder(GetBoardOrderParams {})),
+        request(RequestBody::SetBoardOrder(SetBoardOrderParams {
+            ids: vec![board_id()],
+            if_revision: 2,
+        })),
         request(RequestBody::ResolveItems(ResolveItemsParams {
             refs: vec![
                 "web#42".to_owned(),
@@ -2619,6 +2624,14 @@ fn results() -> Vec<(String, Value)> {
             }),
         ),
         (
+            "get_board_order",
+            round_trip(&board_core::board::BoardOrder {
+                ids: vec![board_id()],
+                revision: 2,
+            }),
+        ),
+        ("set_board_order", round_trip(&BoardOrderSaved { revision: 3 })),
+        (
             "resolve_items",
             serde_json::to_value(ResolveItemsResult {
                 items: vec![
@@ -3612,6 +3625,7 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
             "board_appearance_mismatch",
             ConflictReason::BoardAppearanceMismatch,
         ),
+        ("board_order_changed", ConflictReason::BoardOrderChanged),
         (
             "status_mismatch",
             ConflictReason::StatusMismatch {
@@ -4769,6 +4783,7 @@ fn request_mutation_classification_is_consistent() {
         "create_item",
         "favorite",
         "unfavorite",
+        "set_board_order",
         "update_item",
         "move_item",
         "move_item_board",
