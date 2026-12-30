@@ -87,7 +87,7 @@ export function BoardPalette(props: {
     };
     const server = kit.titleSearch("daemon", props.client, { kind, preferBoard: () => store.board()?.id, slugOf: boardSlug, describe });
     const local = kit.loadedCards("board", known, kind);
-    const places = kit.boards("boards", props.client);
+    const places = kit.boards("boards");
     return server === null ? [local, places] : [local, server, places];
   };
   return <Palette providers={providers} placeholder={kind === "project" ? "Find a project or board" : "Find a task or board"} onClose={props.onClose} />;
@@ -95,7 +95,7 @@ export function BoardPalette(props: {
 
 export function Palette(props: PaletteProps): JSX.Element {
   const id = uid("palette");
-  const board = useBoardInventory();
+  const { byId: board, read } = useBoardInventory();
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
   const [query, setQuery] = createSignal("");
   const [rows, setRows] = createSignal<MenuItem[]>([]);
@@ -107,7 +107,7 @@ export function Palette(props: PaletteProps): JSX.Element {
   const providers = props.providers({
     loadedCards,
     titleSearch: (id, client, options) => titleSearch(id, client, options, life.signal),
-    boards: (providerId, client, signal) => boards(providerId, client, signal ?? life.signal),
+    boards: (providerId) => boards(providerId, read),
   });
   /**
    * What each row runs, by id. Kept across queries (an id is one item, whichever

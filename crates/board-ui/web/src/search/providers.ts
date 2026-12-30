@@ -63,7 +63,7 @@ export interface PaletteProvider {
 export interface PaletteKit {
   loadedCards: typeof loadedCards;
   titleSearch: typeof titleSearch;
-  boards: typeof boards;
+  boards: (id: string) => PaletteProvider;
 }
 
 /** Most results one card provider gives. */
@@ -113,44 +113,10 @@ export function matchBoard(query: FuzzyQuery, name: string, slug?: string): { sc
   return { score: Math.max(byName?.score ?? -Infinity, bySlug?.score ?? -Infinity), spans: byName?.spans ?? [] };
 }
 
-const BOARD_LIST_PAGES = 20;
-
 type BoardEntry = { id: string; slug: string; name: string };
 
-async function fetchBoardEntries(client: Pick<ApiClient, "rpc">, signal?: AbortSignal): Promise<BoardEntry[]> {
-  const entries: BoardEntry[] = [];
-  let after: PageToken | undefined;
-  for (let page = 0; page < BOARD_LIST_PAGES; page += 1) {
-    signal?.throwIfAborted();
-    const result = await client.rpc("list_boards", { limit: 500, after }, signal);
-    for (const { id, slug, name } of result.items) entries.push({ id, slug, name });
-    if (!result.next) break;
-    after = result.next;
-  }
-  signal?.throwIfAborted();
-  return entries;
-}
-
-/**
- * Boards returned by `list_boards`, plus Unified (`#/unified`), matched fuzzily
- * by name and slug. Loaded once when first needed and cached on success for the
- * palette's life.
- */
-export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: AbortSignal): PaletteProvider {
-  let cached: readonly BoardEntry[] | undefined;
-  let ready: Promise<readonly BoardEntry[] | null> | undefined;
-  const load = (): Promise<readonly BoardEntry[] | null> => {
-    if (ready !== undefined) return ready;
-    const pending = fetchBoardEntries(client, signal).then(
-      (list) => (cached = list),
-      () => {
-        if (ready === pending) ready = undefined;
-        return null;
-      },
-    );
-    ready = pending;
-    return pending;
-  };
+/** Matches names and slugs in the shared board inventory, plus Unified. */
+export function boards(id: string, read: () => readonly BoardEntry[] | Promise<readonly BoardEntry[]> | undefined): PaletteProvider {
   const match = (query: string, list: readonly BoardEntry[] | null): PaletteResult[] => {
     const prepared = prepare(query);
     if (prepared === null) return [];
@@ -181,16 +147,15 @@ export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: Abor
       { id: "board:unified", label: "Unified", spans: unified.spans, detail: "View · All boards", score: -1, run: () => setHash(UNIFIED_HASH) },
     ];
   };
-  let latest = 0;
   return {
     id,
     label: "Boards",
     afterSettled: true,
     search: (query, querySignal) => {
-      latest += 1;
-      const mine = latest;
-      if (cached !== undefined) return match(query, cached);
-      return load().then((list) => (mine !== latest || querySignal?.aborted === true ? [] : match(query, list)));
+      const list = read();
+      if (!(list instanceof Promise)) return match(query, list ?? null);
+      const finish = (items: readonly BoardEntry[] | null) => querySignal?.aborted ? [] : match(query, items);
+      return list.then(finish, () => finish(null));
     },
   };
 }
