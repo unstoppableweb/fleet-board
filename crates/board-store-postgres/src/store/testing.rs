@@ -1265,42 +1265,46 @@ pub fn lost_sessions_reconnect_and_revalidate(new: NewFixture<'_>) -> TestResult
         expect!(read, Err(StoreError::Unavailable(text)) if text.contains("store_id"));
         Ok(())
     })?;
-    // A schema-version change on reconnect returns SchemaMismatch.
-    let (ws2, store2) = self::workspace(new)?;
-    let admin2 = Arc::new(Mutex::new(ws2.admin.connect(NoTls)?));
-    let mut mig2 = ws2.migrator.connect(NoTls)?;
-    let role2 = format!("{}_rt", ws2.schema);
-    let ctx2 = run(async { agent(&store2, "ver-check").await })?;
-    let bumped = crate::migrate::CURRENT_VERSION + 1;
-    mig2.batch_execute(&format!(
-        "UPDATE {}.meta SET value = '{bumped}' WHERE key = 'postgres_schema'",
-        ws2.schema
-    ))?;
-    run(async {
-        as_admin(
-            &admin2,
-            format!(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                 WHERE usename = '{role2}'"
-            ),
-        )
-        .await?;
-        let write = until_ok(2, || async {
-            store2.create_board(&ctx2, board("bumped")?).await
-        })
-        .await;
-        expect!(write, Err(StoreError::SchemaMismatch(_)));
-        let read = until_ok(7, || async {
-            let result = store2.head().await;
-            if matches!(result, Err(StoreError::Unavailable(_))) {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            result
-        })
-        .await;
-        expect!(read, Err(StoreError::SchemaMismatch(_)));
-        Ok(())
-    })
+    // A schema-version change or a corrupt schema on reconnect returns
+    // SchemaMismatch.
+    let current = crate::migrate::CURRENT_VERSION;
+    for value in [(current + 1).to_string(), format!("0{current}")] {
+        let (ws2, store2) = self::workspace(new)?;
+        let admin2 = Arc::new(Mutex::new(ws2.admin.connect(NoTls)?));
+        let mut mig2 = ws2.migrator.connect(NoTls)?;
+        let role2 = format!("{}_rt", ws2.schema);
+        let ctx2 = run(async { agent(&store2, "ver-check").await })?;
+        mig2.batch_execute(&format!(
+            "UPDATE {}.meta SET value = '{value}' WHERE key = 'postgres_schema'",
+            ws2.schema
+        ))?;
+        run(async {
+            as_admin(
+                &admin2,
+                format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                     WHERE usename = '{role2}'"
+                ),
+            )
+            .await?;
+            let write = until_ok(2, || async {
+                store2.create_board(&ctx2, board("bumped")?).await
+            })
+            .await;
+            expect!(write, Err(StoreError::SchemaMismatch(_)));
+            let read = until_ok(7, || async {
+                let result = store2.head().await;
+                if matches!(result, Err(StoreError::Unavailable(_))) {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                result
+            })
+            .await;
+            expect!(read, Err(StoreError::SchemaMismatch(_)));
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// Both event readers refuse a membership predicate until PostgreSQL can apply it.
