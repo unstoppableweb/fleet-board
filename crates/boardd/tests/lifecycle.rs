@@ -1357,12 +1357,12 @@ async fn a_failed_migrate_prints_no_part_of_the_url() -> TestResult {
         (
             sentinel_url(port),
             "verify-full",
-            "boardd: database error\n",
+            "boardd: PostgreSQL server is unreachable\n",
         ),
         (
             plain,
             "disable",
-            "boardd: warning: database TLS is off (loopback only)\nboardd: database error\n",
+            "boardd: warning: database TLS is off (loopback only)\nboardd: PostgreSQL server is unreachable\n",
         ),
     ] {
         for log in [&[][..], &["--log", "trace"][..]] {
@@ -1656,21 +1656,23 @@ async fn connection_failures_have_fixed_text() -> TestResult {
     const DATABASE: &str = "boardd: could not open the database: connection, authentication or server error; check the runtime URL, the role and the network";
     const SCHEMA: &str = "sentinel_schema";
     let home = tempfile::Builder::new().prefix("fb-pg-log-").tempdir()?;
+    let mut missing = Vec::new();
     for (response, expected) in [
         (Some("tls_off"), DATABASE),
         (Some("password"), DATABASE),
         (None, UNREACHABLE),
         (Some(""), UNREACHABLE),
+        (Some("tls_close"), UNREACHABLE),
         (Some("tls"), UNREACHABLE),
         (Some("28P01"), AUTHENTICATION),
-        (Some("migrate:28P01"), "boardd: database error"),
+        (Some("migrate:28P01"), AUTHENTICATION),
         (Some("28000"), AUTHENTICATION),
         (Some("3D000"), DATABASE),
         (Some("57P03"), DATABASE),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let (url, mode) = if matches!(response, Some("tls" | "tls_off")) {
+        let (url, mode) = if matches!(response, Some("tls" | "tls_off" | "tls_close")) {
             (
                 format!("{}&connect_timeout=1", sentinel_url(port)),
                 "verify-full",
@@ -1711,6 +1713,7 @@ async fn connection_failures_have_fixed_text() -> TestResult {
                     socket.read_u8().await?;
                 }
                 "tls_off" => socket.write_all(b"N").await?,
+                "tls_close" => (),
                 "password" => socket.write_all(b"R\0\0\0\x08\0\0\0\x03").await?,
                 code => {
                     let code = code.strip_prefix("migrate:").unwrap_or(code);
@@ -1758,11 +1761,39 @@ async fn connection_failures_have_fixed_text() -> TestResult {
         {
             assert!(!stderr.contains(part), "{response:?}: connection details");
         }
-        assert!(
-            has_line(&stderr, expected),
-            "{response:?}: expected {expected}"
-        );
+        if !has_line(&stderr, expected) {
+            missing.push((response, expected));
+        }
     }
+    assert!(missing.is_empty(), "missing refusal lines: {missing:?}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL TLS server and its other CA file"]
+async fn start_reports_an_untrusted_postgres_certificate() -> TestResult {
+    let url = std::env::var("BOARD_TEST_POSTGRES_TLS_URL")?;
+    checked_destination(&url)?;
+    let ca = std::env::var_os("BOARD_TEST_POSTGRES_WRONG_CA_FILE")
+        .ok_or("BOARD_TEST_POSTGRES_WRONG_CA_FILE is not set")?;
+    let home = tempfile::tempdir()?;
+    let mut command = migrate_command(home.path());
+    command
+        .args(["--store", "postgres", "--database-schema", "workspace"])
+        .arg("--database-ca-file")
+        .arg(ca)
+        .env("BOARD_DATABASE_URL", url)
+        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string());
+    let (code, stdout, stderr) = finished(command).await?;
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert!(has_line(
+        &stderr,
+        "boardd: could not open the database: connection, authentication or server error; check the runtime URL, the role and the network"
+    ));
+    assert!(has_line(
+        &stderr,
+        "boardd: TLS: the server certificate is not trusted; check --database-ca-file"
+    ));
     Ok(())
 }
 
@@ -1879,7 +1910,7 @@ async fn a_migrate_url_file_must_be_private_and_small() -> TestResult {
             assert_eq!(code, Some(1), "mode {mode:o}: the file passes the check");
             assert_eq!(
                 (stdout.as_str(), stderr.as_str()),
-                ("", "boardd: database error\n")
+                ("", "boardd: PostgreSQL server is unreachable\n")
             );
         }
     }

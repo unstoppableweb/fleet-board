@@ -239,6 +239,10 @@ if the check returns the same store ID.
 | 3 | Another session holds the workspace lock. |
 | 4 | The workspace refuses migration: the schema is missing, not empty, corrupt, not usable as the current schema, newer than this build, or has an unreadable version. |
 
+If the lock connection fails, `boardd migrate` can print
+`PostgreSQL server is unreachable` or `PostgreSQL authentication failed`.
+Check the owner URL and the owner role.
+
 After a TLS failure, a second line names the class: the certificate is not
 trusted, not valid for the host, or expired.
 
@@ -575,6 +579,9 @@ versions, WAL, or backups.
 
 For connection failures, boardd prints fixed text with no connection values.
 A second line can identify a TLS problem. Use the text to select the checks.
+If a host name resolves to several addresses, boardd can try another address
+after a login refusal. If that address accepts the login and the workspace
+check finds a schema or permission error, boardd reports that error.
 
 | Refusal text | Operator action |
 |---|---|
