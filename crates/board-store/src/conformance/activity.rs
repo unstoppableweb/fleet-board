@@ -71,6 +71,7 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
         )
         .await?;
     assert_eq!(assigned.value.owner_active_at, Some(Timestamp(10)));
+    assert_eq!(assigned.value.owner_assigned_at, Some(Timestamp(10)));
 
     let label = store
         .create_label(
@@ -349,7 +350,12 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
             Precondition::default(),
         )
         .await?;
-    assert_eq!(transferred.value.owner_active_at, Some(Timestamp(26)));
+    assert_eq!(transferred.value.owner_active_at, None);
+    assert_eq!(transferred.value.owner_assigned_at, Some(Timestamp(26)));
+    assert!(transferred.events.iter().any(|event| matches!(
+        &event.body, EventBody::OwnerChanged { item, .. }
+            if item.owner_active_at.is_none() && item.owner_assigned_at == Some(Timestamp(26))
+    )));
     let released = store
         .release_item(
             &at(&bystander, 27),
@@ -362,6 +368,7 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
         )
         .await?;
     assert_eq!(released.value.owner_active_at, None);
+    assert_eq!(released.value.owner_assigned_at, None);
 
     let cleared_item = make_item(&store, board.board.id, None, "Clear owner", 28)
         .await?
@@ -386,6 +393,7 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
         )
         .await?;
     assert_eq!(cleared.value.owner_active_at, None);
+    assert_eq!(cleared.value.owner_assigned_at, None);
 
     let claimed_item = make_item(&store, board.board.id, None, "Claim activity", 21)
         .await?
@@ -405,6 +413,100 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
         )
         .await?;
     assert_eq!(claimed.value.owner_active_at, Some(Timestamp(22)));
+    assert_eq!(claimed.value.owner_assigned_at, Some(Timestamp(22)));
+    let done = status_id(&board, StatusCategory::Done)?;
+    store
+        .move_item(
+            &at(&owner, 23),
+            claimed_item.id,
+            MoveTo {
+                status: done,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let reopened = store
+        .claim_item(
+            &at(&bystander, 24),
+            claimed_item.id,
+            ClaimItem {
+                owner: owner_id,
+                to_status: None,
+                message: None,
+                steal: false,
+                reopen: true,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(reopened.value.owner_assigned_at, Some(Timestamp(24)));
+    assert_eq!(reopened.value.owner_liveness_at(), Some(Timestamp(24)));
+    assert_eq!(reopened.value.owner_active_at, Some(Timestamp(23)));
+    let delegated = store
+        .claim_item(
+            &at(&owner, 25),
+            claimed_item.id,
+            ClaimItem {
+                owner: actor_id(&bystander)?,
+                to_status: None,
+                message: None,
+                steal: true,
+                reopen: false,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(delegated.value.owner_assigned_at, Some(Timestamp(25)));
+    assert_eq!(delegated.value.owner_active_at, None);
+    let returned = store
+        .set_owner(
+            &at(&bystander, 26),
+            claimed_item.id,
+            SetOwner {
+                owner: Some(owner_id),
+                ..SetOwner::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(returned.value.owner_assigned_at, Some(Timestamp(26)));
+    assert_eq!(returned.value.owner_active_at, None);
+
+    for (actor, new_owner, now, steal) in [
+        (&owner, owner_id, 28, false),
+        (&bystander, actor_id(&bystander)?, 30, true),
+    ] {
+        store
+            .move_item(
+                &at(&owner, now - 1),
+                claimed_item.id,
+                MoveTo {
+                    status: done,
+                    position: Position::Bottom,
+                },
+                None,
+                Precondition::default(),
+            )
+            .await?;
+        let reopened = store
+            .claim_item(
+                &at(actor, now),
+                claimed_item.id,
+                ClaimItem {
+                    owner: new_owner,
+                    to_status: None,
+                    message: None,
+                    steal,
+                    reopen: true,
+                },
+                Precondition::default(),
+            )
+            .await?;
+        assert_eq!(reopened.value.owner_assigned_at, Some(Timestamp(now)));
+        assert_eq!(reopened.value.owner_active_at, Some(Timestamp(now)));
+    }
 
     let queued_item = make_item(
         &store,
@@ -449,7 +551,8 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
     let created = store
         .create_item(&at(&creator, 25), new_owned, None)
         .await?;
-    assert_eq!(created.value.item.owner_active_at, Some(Timestamp(25)));
+    assert_eq!(created.value.item.owner_active_at, None);
+    assert_eq!(created.value.item.owner_assigned_at, Some(Timestamp(25)));
 
     // A board-wide side effect is not the owner acting on the item: deleting
     // a label the owned item carries bumps its version, not its activity.
@@ -608,16 +711,9 @@ async fn activity_queries(store: Arc<dyn Store>, find: bool) -> CaseResult {
         (&tie_b, second_id, 10),
         (&recent, second_id, 35),
     ] {
-        store
+        let assigned = store
             .set_owner(
-                &at(
-                    if owner == first_id {
-                        &first_owner
-                    } else {
-                        &second_owner
-                    },
-                    now,
-                ),
+                &at(&creator, now),
                 item.id,
                 SetOwner {
                     owner: Some(owner),
@@ -626,7 +722,15 @@ async fn activity_queries(store: Arc<dyn Store>, find: bool) -> CaseResult {
                 Precondition::default(),
             )
             .await?;
+        assert_eq!(assigned.value.owner_active_at, None);
+        assert_eq!(assigned.value.owner_assigned_at, Some(Timestamp(now)));
     }
+    // A backwards wall-clock adjustment cannot make a fresh assignment stale.
+    let beat = store
+        .heartbeat_item(&at(&second_owner, 29), recent.id)
+        .await?;
+    assert_eq!(beat.value.owner_active_at, Some(Timestamp(29)));
+    assert_eq!(beat.value.owner_liveness_at(), Some(Timestamp(35)));
 
     let mut stale_rank = super::item_query(
         board.board.id,
@@ -638,6 +742,9 @@ async fn activity_queries(store: Arc<dyn Store>, find: bool) -> CaseResult {
     assert_eq!(stale_rank_items.len(), 3);
     assert!(!stale_rank_items.iter().any(|item| item.id == unowned.id));
     assert!(!stale_rank_items.iter().any(|item| item.id == recent.id));
+    let mut on_boundary = super::item_query(board.board.id, None);
+    on_boundary.active_before = Some(Timestamp(5));
+    assert_eq!(list_all(store.as_ref(), on_boundary).await?, []);
 
     let mut list_activity = super::item_query(board.board.id, None);
     list_activity.sort = ItemSort::Activity;
@@ -838,6 +945,9 @@ pub async fn disable_agent_releases_owned_items_contract(store: Arc<dyn Store>) 
         store.get_item(assigned_item.id).await?.value.card,
     ];
 
+    assert_eq!(before[0].owner_assigned_at, Some(Timestamp(3)));
+    assert_eq!(before[1].owner_assigned_at, Some(Timestamp(5)));
+
     let disabled = store.disable_agent(&admin(20), owner_id).await?;
     assert_eq!(disabled.value.state, AgentState::Disabled);
     let releases = disabled
@@ -860,6 +970,7 @@ pub async fn disable_agent_releases_owned_items_contract(store: Arc<dyn Store>) 
         assert_eq!(after.owner, None);
         assert_eq!(after.claimed_at, None);
         assert_eq!(after.owner_active_at, None);
+        assert_eq!(after.owner_assigned_at, None);
         assert_eq!(after.status_id, previous.status_id);
         assert_eq!(after.version, previous.version + 1);
         assert!(releases.iter().any(|(item, old_owner, reason, message)| {
@@ -867,6 +978,7 @@ pub async fn disable_agent_releases_owned_items_contract(store: Arc<dyn Store>) 
                 && item.owner.is_none()
                 && item.claimed_at.is_none()
                 && item.owner_active_at.is_none()
+                && item.owner_assigned_at.is_none()
                 && item.status_id == previous.status_id
                 && item.version == previous.version + 1
                 && old_owner.id == owner_id

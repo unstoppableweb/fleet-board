@@ -1766,7 +1766,8 @@ export class BoardStore {
    */
   private newerActivity(previous: ItemCard, incoming: ItemCard, sourceSeq: number): number | undefined {
     if (sourceSeq <= (this.activitySeq.get(previous.id) ?? -1)) return undefined;
-    if (previous.owner === undefined || incoming.owner?.id !== previous.owner.id) return undefined;
+    if (previous.owner === undefined || incoming.owner?.id !== previous.owner.id ||
+        incoming.owner_assigned_at !== previous.owner_assigned_at) return undefined;
     const at = incoming.owner_active_at;
     return at === undefined || at === previous.owner_active_at ? undefined : at;
   }
@@ -1781,7 +1782,8 @@ export class BoardStore {
   private reconcileActivity(card: ItemCard, sourceSeq: number, previous: ItemCard | undefined): void {
     let seq = sourceSeq;
     const held = this.activitySeq.get(card.id);
-    if (previous !== undefined && held !== undefined && held > sourceSeq && card.owner !== undefined && previous.owner?.id === card.owner.id) {
+    if (previous !== undefined && held !== undefined && held > sourceSeq && card.owner !== undefined &&
+        previous.owner?.id === card.owner.id && previous.owner_assigned_at === card.owner_assigned_at) {
       if (previous.owner_active_at !== undefined) card.owner_active_at = previous.owner_active_at;
       seq = held;
     }

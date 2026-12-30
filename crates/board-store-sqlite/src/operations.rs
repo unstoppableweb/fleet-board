@@ -2039,6 +2039,7 @@ fn mark_duplicate(
     duplicate.card.owner = None;
     duplicate.card.claimed_at = None;
     duplicate.card.owner_active_at = None;
+    duplicate.card.owner_assigned_at = None;
     for wait in &old_waits {
         crate::waits::mark_ended(
             m.conn,
@@ -5947,7 +5948,8 @@ impl Store for SqliteStore {
             let old_item = item.clone();
             let previous_owner = std::mem::replace(&mut item.card.owner, owner);
             item.card.claimed_at = None;
-            item.card.owner_active_at = item.card.owner.as_ref().map(|_| m.ctx.now);
+            item.card
+                .reset_owner_activity(previous_owner.as_ref(), m.ctx.now);
             let removed = if let Some(owner) = &item.card.owner {
                 if item.card.subscriber_ids.contains(&owner.id) {
                     item.card.subscriber_ids.retain(|id| *id != owner.id);
@@ -7280,6 +7282,7 @@ impl Store for SqliteStore {
             t.card.owner = None;
             t.card.claimed_at = None;
             t.card.owner_active_at = None;
+            t.card.owner_assigned_at = None;
             if old.owner.is_some() || t.card.status_id != old.status_id {
                 changed(m, &mut t)?;
                 let mut changes =
@@ -8711,7 +8714,8 @@ fn claim_one(
     t.card.subscriber_count = u64::try_from(t.card.subscriber_ids.len()).map_err(db::invalid)?;
     t.card.owner = Some(owner);
     t.card.claimed_at = Some(m.ctx.now);
-    t.card.owner_active_at = Some(m.ctx.now);
+    t.card.reset_owner_activity(old.owner.as_ref(), m.ctx.now);
+    t.card.owner_assigned_at = Some(m.ctx.now);
     changed(m, &mut t)?;
     let reason = if was_done {
         HandOffReason::Reopened
@@ -9088,6 +9092,7 @@ fn release_owned_items(
         item.card.owner = None;
         item.card.claimed_at = None;
         item.card.owner_active_at = None;
+        item.card.owner_assigned_at = None;
         changed_without_activity(m, &mut item)?;
         m.emit(
             item.card.board_id,
@@ -10423,7 +10428,9 @@ fn create_item(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let owner_active_at = owner.as_ref().map(|_| m.ctx.now);
+    let owner_assigned_at = owner.as_ref().map(|_| m.ctx.now);
+    let owner_active_at =
+        owner_assigned_at.filter(|_| owner.as_ref().map(|o| o.id) == m.ctx.actor.id());
     let labels = apply_labels(
         m,
         new.board,
@@ -10526,6 +10533,7 @@ fn create_item(
         status_changed_at: m.ctx.now,
         claimed_at: None,
         owner_active_at,
+        owner_assigned_at,
         completed_at: (status.category == StatusCategory::Done).then_some(m.ctx.now),
         deleted: false,
     };

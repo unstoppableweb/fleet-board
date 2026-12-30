@@ -521,6 +521,7 @@ fn item_card() -> ItemCard {
         status_changed_at: Timestamp(1_800_000_000_000),
         claimed_at: Some(Timestamp(1_799_999_950_000)),
         owner_active_at: Some(Timestamp(1_799_999_950_000)),
+        owner_assigned_at: None,
         completed_at: None,
         deleted: false,
     }
@@ -1557,6 +1558,7 @@ fn event_envelopes() -> Vec<EventEnvelope> {
         owner: None,
         claimed_at: None,
         owner_active_at: None,
+        owner_assigned_at: None,
         ..card.clone()
     };
     let label_snapshot = LabelSnapshot {

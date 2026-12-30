@@ -532,6 +532,9 @@ pub fn event_scope_index_contract(new: NewFixture<'_>) -> TestResult {
          DROP INDEX {schema}.items_title_trgm; \
          ALTER TABLE {schema}.items DROP COLUMN title_fold; \
          DROP TABLE {schema}.event_scope_boards; \
+         UPDATE {schema}.items SET card=(card::jsonb-'owner_assigned_at')::text, \
+             data=(data::jsonb-'owner_assigned_at')::text; \
+         ALTER TABLE {schema}.items DROP COLUMN owner_assigned_at; \
          UPDATE {schema}.meta SET value = '9' WHERE key = 'postgres_schema'; \
          UPDATE {schema}.meta SET value = '48' WHERE key = 'sqlite_schema'"
     ))?;

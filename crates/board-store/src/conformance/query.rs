@@ -746,7 +746,7 @@ async fn filter_cases(
     let now = fx.catalog.now.0;
     let owned_before = |cutoff: i64| {
         fx.expect(|card| {
-            card.owner.is_some() && card.owner_active_at.is_some_and(|at| at.0 < cutoff)
+            card.owner.is_some() && card.owner_liveness_at().is_some_and(|at| at.0 < cutoff)
         })
     };
     let owner_ids: HashSet<AgentId> = fx

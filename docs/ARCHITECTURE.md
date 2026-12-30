@@ -548,7 +548,7 @@ history, status changes and notifications are implemented once.
 | `child_count`, `open_child_count` | task | counters of direct child tasks, and of those not in a `done` status, using the same rule as `open_task_count`; reliable when the manifest announces `item.open_child_count` |
 | `dep_count`, `open_deps` | task | counters of the task's dependencies, and of those not in a `done` status; both omitted when it has none (§3 "Ordering, parents and dependencies") |
 | `task_count`, `open_task_count` | project | counters of the project's tasks, and of those not in a `done` status |
-| `created_by`, timestamps | both | `claimed_at` (owner set by a claim), `owner_active_at` (the owner's last activity on the item, present exactly when it has an owner; §7 "Owner liveness"), `completed_at` (entering `done`) |
+| `created_by`, timestamps | both | `claimed_at` (owner set by a claim), optional `owner_assigned_at` and `owner_active_at` (§7 "Owner liveness"), `completed_at` (entering `done`) |
 | `deleted` | both | `true` only on a tombstone: a keyed result's copy of an item that an item or board delete removed (§5 "What an item or board delete clears"); it keeps the id, number and kind and holds no text. Omitted otherwise |
 
 `move_item_board` moves tasks only. It allocates the destination board's next
@@ -2034,7 +2034,7 @@ can guard against a change that its sender did not see (the Waiting on you
 view's Quick Reply). Error text renders agent
 refs as prose, for example `already owned by @orch-a`.
 
-The manifest feature `item.owner_activity` announces `owner_active_at` on
+The manifest feature `item.owner_activity` announces owner activity on
 cards, the `heartbeat_item` method, the `owner_activity` event, and the
 optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
@@ -2528,7 +2528,7 @@ Every list is **keyset-paginated** and filtered server-side: `{limit
 (default 100, max 500), after: <opaque page token>}` → `{items, next}`.
 Tokens encode the sort key (for tasks in a column `(rank, id)`; for boards
 `(slug)`; for comments and history `(seq or created_at, id)`; for
-`sort: activity` `(owner_active_at, id)`, unowned items after), so a page is
+`sort: activity` `(owner liveness time, id)`, missing clocks after), so a page is
 an index range scan, never an `OFFSET`. A task token names its column by id (`(status_id, rank, id)`),
 so reordering, inserting or deleting other columns never breaks paging
 within a column; a token whose column was deleted is `invalid_request`. An
@@ -4553,8 +4553,9 @@ One database file `$BOARD_HOME/board.db`.
   keyed replay. A new table either gets an INTEGER PRIMARY KEY or joins this
   list with the same proof.
 - **Migrations**: embedded SQL files `migrations/NNNN_name.sql`, numbered,
-  forward-only, applied at open inside a transaction, tracked by `PRAGMA
-  user_version`. Before applying a migration to an existing non-empty file,
+  and applied forward at open inside a transaction tracked by `PRAGMA
+  user_version`. Use the explicit downgrade steps below before opening the
+  database with an older daemon. Before applying a migration to an existing non-empty file,
   a consistent backup is written with `VACUUM INTO
   'board.db.pre-<version>.bak'` (it reads through the WAL, so committed but
   uncheckpointed writes are included; copying the file alone would not).
@@ -5006,7 +5007,11 @@ One database file `$BOARD_HOME/board.db`.
     `project_milestones`. PostgreSQL migration `0014` adds the same table,
     column, indexes, and triggers.
   - `0052` (project appearance) reserves `icon` and `color` in the item card
-    and detail JSON without rewriting rows. `CURRENT_SCHEMA_VERSION = 52` (exported as
+    and detail JSON without rewriting rows.
+  - `0053` (owner assignment) adds nullable `items.owner_assigned_at` and
+    preserves existing clocks. See the 53 → 52 downgrade below.
+  - `0054` (board order) adds `agent_board_order`. See the 54 → 53
+    downgrade below. `CURRENT_SCHEMA_VERSION = 54` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -5097,20 +5102,49 @@ One database file `$BOARD_HOME/board.db`.
   COMMIT;
   ```
 
-  **53 → 52 downgrade (board order).** Stop the daemon and keep the schema
-  52 backup. This step removes personal board orders.
+  **54 → 53 downgrade (board order).** Stop the daemon and keep the schema
+  53 backup. This step removes personal board orders.
 
   ```sql
-  -- 53 → 52: remove personal board order.
+  -- 54 → 53: remove personal board order.
   .bail on
   PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
   CREATE TEMP TABLE downgrade_guard (
-    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 53" CHECK (v=53));
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 54" CHECK (v=54));
   INSERT INTO downgrade_guard SELECT user_version FROM pragma_user_version();
   DROP TABLE agent_board_order;
-  PRAGMA user_version=52;
+  PRAGMA user_version=53;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **53 → 52 downgrade (owner assignment).** Stop the daemon and all agents
+  that can start it. Keep the pre-upgrade backup and back up the schema 53
+  database before running the file-based procedure above. Version 52 uses
+  one clock for display, stale scans and ordering. Copy the indexed liveness
+  time into both current item JSON projections before dropping the assignment
+  column. This loses the split
+  between assignment and actual activity on current items. The older UI
+  can show activity on assignment again. Event history and saved results
+  stay as recorded. Version 52 accepts absent activity and ignores the
+  optional assignment field on those copies.
+
+  ```sql
+  -- 53 → 52: restore the single owner activity clock.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 53" CHECK (v=53));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version();
+  UPDATE items SET
+    card=json_patch(json_remove(card,'$.owner_assigned_at'),json_object('owner_active_at',owner_active_at)),
+    data=json_patch(json_remove(data,'$.owner_assigned_at'),json_object('owner_active_at',owner_active_at))
+  WHERE owner_assigned_at IS NOT NULL;
+  ALTER TABLE items DROP COLUMN owner_assigned_at;
+  PRAGMA user_version=52;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -6592,6 +6626,9 @@ Migration `0015` upgrades workspace schema 14 to 15. It takes the workspace
 write lock, reserves the item JSON keys for project appearance, and sets
 `meta.sqlite_schema` to `52` without rewriting item rows.
 
+Migration `0016` adds the owner assignment clock and sets `meta.sqlite_schema`
+to `53`. Both stores preserve the old clock when upgrading.
+
 ## 7. Agent coordination semantics
 
 - **Identity.** Every mutation runs as the authenticated agent (§9), and the
@@ -6642,18 +6679,24 @@ write lock, reserves the item JSON keys for project appearance, and sets
   child task moved to review without watching the whole board.
 - **Owner liveness: activity, not leases** (maintainer decision, orchestrator
   gaps B2). Claims never expire; whether a delegated owner is still alive is
-  the orchestrator's call, and the board gives it the data. Every owned item
-  carries `owner_active_at`: set to the hand-off time when an owner is
-  assigned or claims, cleared on release, and moved forward (never back) by
-  any change the owner itself makes to the item, by the owner's comments,
-  and by `heartbeat_item` (owner only; anyone else gets
-  `conflict/owner_mismatch`). Changes by anyone else leave it alone. A
-  heartbeat or an owner comment bumps no `version` and writes one
+  the orchestrator's call. Each new owner tenure starts at `owner_assigned_at`.
+  The card's `owner_active_at` records the owner's own actions, including taking
+  ownership for themselves, owner edits and comments, and `heartbeat_item`
+  (owner only; anyone else gets `conflict/owner_mismatch`). A delegated hand-off
+  starts without activity. A claim that reopens a done item refreshes
+  assignment time. It advances activity only when the resulting owner makes
+  the claim. An owner change discards the former owner's clock and release
+  clears both fields. Activity moves forward within a tenure. A heartbeat or
+  an owner comment bumps no `version` and writes one
   `owner_activity` event; a keyed retry of a heartbeat replays without a
   second event. `list_items` and `find_items` take `stale_for_secs` (owned
-  and inactive for at least that long, against the daemon's clock),
+  and with a liveness time older than the daemon's cutoff),
   `owner_state` (`active` or `disabled`) and `sort: activity` (stalest
-  first, unowned last), served by indexes on `owner_active_at`. A clean
+  first, unowned last). Liveness is the later of activity and assignment.
+  SQLite 53 and PostgreSQL 16 add `owner_assigned_at` and keep the effective
+  time in the existing indexed SQL `items.owner_active_at` column. Stored
+  cards, details and the wire keep the two optional times separately.
+  Pre-upgrade rows have no assignment time and keep their stored activity. A clean
   hand-off is `set_owner`/`release_item` with `steal` and a `message`, which
   history records with the actor and `reason: stolen`.
 - **Disabling an agent releases its claims** in the disable transaction:

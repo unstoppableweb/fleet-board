@@ -78,7 +78,8 @@ const BOARD_APPEARANCE_SCHEMA_VERSION: u32 = 50;
 pub(crate) const PROJECT_MILESTONES_SCHEMA_VERSION: u32 = 51;
 
 const PROJECT_APPEARANCE_SCHEMA_VERSION: u32 = 52;
-pub(crate) const BOARD_ORDER_SCHEMA_VERSION: u32 = 53;
+const OWNER_ASSIGNMENT_SCHEMA_VERSION: u32 = 53;
+pub(crate) const BOARD_ORDER_SCHEMA_VERSION: u32 = 54;
 
 /// Latest SQLite schema version understood by this backend.
 pub(crate) const CURRENT_SCHEMA_VERSION: u32 = BOARD_ORDER_SCHEMA_VERSION;
@@ -1106,8 +1107,19 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.pragma_update(None, "user_version", PROJECT_APPEARANCE_SCHEMA_VERSION)
             .map_err(error)?;
     }
+    if from < OWNER_ASSIGNMENT_SCHEMA_VERSION {
+        // Older upgrade fixtures can already have the column.
+        let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name='owner_assigned_at')";
+        let present: bool = conn.query_row(sql, [], |row| row.get(0)).map_err(error)?;
+        if !present {
+            conn.execute_batch(include_str!("../migrations/0053_owner_assignment.sql"))
+                .map_err(error)?;
+        }
+        conn.pragma_update(None, "user_version", OWNER_ASSIGNMENT_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
     if from < BOARD_ORDER_SCHEMA_VERSION {
-        conn.execute_batch(include_str!("../migrations/0053_board_order.sql"))
+        conn.execute_batch(include_str!("../migrations/0054_board_order.sql"))
             .map_err(error)?;
         conn.pragma_update(None, "user_version", BOARD_ORDER_SCHEMA_VERSION)
             .map_err(error)?;
@@ -1435,7 +1447,7 @@ pub(crate) fn save_item(
         .iter()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
-    conn.execute("INSERT INTO items(id,board_id,kind,status_id,number,key,key_fingerprint,title,description,owner,waiting_on,waiting_by,waiting_question,waiting_since,priority,estimate,due,rank,project_id,parent_id,version,comment_count,attachment_count,child_count,open_child_count,open_deps,dep_count,task_count,open_task_count,created_by,created_by_name,created_at,updated_at,status_changed_at,claimed_at,owner_active_at,completed_at,card,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status_id=excluded.status_id,title=excluded.title,description=excluded.description,owner=excluded.owner,waiting_on=excluded.waiting_on,waiting_by=excluded.waiting_by,waiting_question=excluded.waiting_question,waiting_since=excluded.waiting_since,priority=excluded.priority,estimate=excluded.estimate,due=excluded.due,rank=excluded.rank,project_id=excluded.project_id,parent_id=excluded.parent_id,version=excluded.version,comment_count=excluded.comment_count,attachment_count=excluded.attachment_count,child_count=excluded.child_count,open_child_count=excluded.open_child_count,open_deps=excluded.open_deps,dep_count=excluded.dep_count,task_count=excluded.task_count,open_task_count=excluded.open_task_count,updated_at=excluded.updated_at,status_changed_at=excluded.status_changed_at,claimed_at=excluded.claimed_at,owner_active_at=excluded.owner_active_at,completed_at=excluded.completed_at,card=excluded.card,data=excluded.data",params![c.id.to_string(),c.board_id.to_string(),enum_text(&c.kind)?,c.status_id.to_string(),integer(c.number)?,c.key.as_ref().map(ItemKey::as_str),fingerprint.map(ToString::to_string),c.title.as_str(),t.description.as_str(),c.owner.as_ref().map(|o|o.id.to_string()),c.waiting_on.as_ref().map(|agent|agent.id.to_string()),c.waiting_by.as_ref().map(|agent|agent.id.to_string()),c.waiting_question.as_deref(),c.waiting_since.map(|at|at.0),c.priority.level(),c.estimate.map(board_core::Estimate::points),c.due.map(|due|due.to_string()),c.rank.as_str(),c.project_id.map(|v|v.to_string()),c.parent_id.map(|v|v.to_string()),integer(c.version)?,integer(c.comment_count)?,integer(c.attachment_count)?,c.child_count.map(integer).transpose()?,c.open_child_count.map(integer).transpose()?,integer(c.open_deps.unwrap_or(0))?,integer(c.dep_count.unwrap_or(0))?,c.task_count.map(integer).transpose()?,c.open_task_count.map(integer).transpose()?,c.created_by.id.to_string(),c.created_by.name.as_str(),c.created_at.0,c.updated_at.0,c.status_changed_at.0,c.claimed_at.map(|v|v.0),c.owner_active_at.map(|v|v.0),c.completed_at.map(|v|v.0),card_data,detail_data]).map_err(|cause| {
+    conn.execute("INSERT INTO items(id,board_id,kind,status_id,number,key,key_fingerprint,title,description,owner,waiting_on,waiting_by,waiting_question,waiting_since,priority,estimate,due,rank,project_id,parent_id,version,comment_count,attachment_count,child_count,open_child_count,open_deps,dep_count,task_count,open_task_count,created_by,created_by_name,created_at,updated_at,status_changed_at,claimed_at,owner_active_at,completed_at,card,data,owner_assigned_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status_id=excluded.status_id,title=excluded.title,description=excluded.description,owner=excluded.owner,waiting_on=excluded.waiting_on,waiting_by=excluded.waiting_by,waiting_question=excluded.waiting_question,waiting_since=excluded.waiting_since,priority=excluded.priority,estimate=excluded.estimate,due=excluded.due,rank=excluded.rank,project_id=excluded.project_id,parent_id=excluded.parent_id,version=excluded.version,comment_count=excluded.comment_count,attachment_count=excluded.attachment_count,child_count=excluded.child_count,open_child_count=excluded.open_child_count,open_deps=excluded.open_deps,dep_count=excluded.dep_count,task_count=excluded.task_count,open_task_count=excluded.open_task_count,updated_at=excluded.updated_at,status_changed_at=excluded.status_changed_at,claimed_at=excluded.claimed_at,owner_active_at=excluded.owner_active_at,completed_at=excluded.completed_at,card=excluded.card,data=excluded.data,owner_assigned_at=excluded.owner_assigned_at",params![c.id.to_string(),c.board_id.to_string(),enum_text(&c.kind)?,c.status_id.to_string(),integer(c.number)?,c.key.as_ref().map(ItemKey::as_str),fingerprint.map(ToString::to_string),c.title.as_str(),t.description.as_str(),c.owner.as_ref().map(|o|o.id.to_string()),c.waiting_on.as_ref().map(|agent|agent.id.to_string()),c.waiting_by.as_ref().map(|agent|agent.id.to_string()),c.waiting_question.as_deref(),c.waiting_since.map(|at|at.0),c.priority.level(),c.estimate.map(board_core::Estimate::points),c.due.map(|due|due.to_string()),c.rank.as_str(),c.project_id.map(|v|v.to_string()),c.parent_id.map(|v|v.to_string()),integer(c.version)?,integer(c.comment_count)?,integer(c.attachment_count)?,c.child_count.map(integer).transpose()?,c.open_child_count.map(integer).transpose()?,integer(c.open_deps.unwrap_or(0))?,integer(c.dep_count.unwrap_or(0))?,c.task_count.map(integer).transpose()?,c.open_task_count.map(integer).transpose()?,c.created_by.id.to_string(),c.created_by.name.as_str(),c.created_at.0,c.updated_at.0,c.status_changed_at.0,c.claimed_at.map(|v|v.0),c.owner_liveness_at().map(|v|v.0),c.completed_at.map(|v|v.0),card_data,detail_data,c.owner_assigned_at.map(|v|v.0)]).map_err(|cause| {
         if raised_item_key_exists(&cause) {
             if let Some(key) = c.key.as_ref() {
                 item_key_alias_conflict(conn, c.board_id, key, c.id, cause)

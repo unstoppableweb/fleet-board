@@ -4,4 +4,4 @@ CREATE TABLE "__workspace__".agent_board_order (
     revision pg_catalog.int8 NOT NULL,
     ids pg_catalog.text COLLATE pg_catalog."C" NOT NULL
 );
-UPDATE "__workspace__".meta SET value = '53' WHERE key OPERATOR(pg_catalog.=) 'sqlite_schema';
+UPDATE "__workspace__".meta SET value = '54' WHERE key OPERATOR(pg_catalog.=) 'sqlite_schema';

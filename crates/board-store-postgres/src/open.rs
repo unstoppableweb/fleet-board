@@ -298,12 +298,13 @@ pub fn open_runtime(
         return Err(RuntimeOpenError::InvalidSchemaName);
     }
 
-    let transaction = client
+    let mut transaction = client
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
         .read_only(true)
         .start()
         .map_err(redact)?;
+    check_server_settings(&mut transaction).map_err(redact)?;
     validate(transaction, schema, expected).map_err(RuntimeOpenError::from)
 }
 
@@ -361,8 +362,8 @@ impl Sql for Transaction<'_> {
     }
 }
 
-/// [`open_runtime`] in a started read-only `READ COMMITTED` transaction,
-/// which it commits.
+/// Checks the workspace after the server checks in a read-only
+/// `READ COMMITTED` transaction. Commits the transaction on success.
 pub(crate) fn validate(
     mut transaction: impl Sql,
     schema: &str,
@@ -371,7 +372,6 @@ pub(crate) fn validate(
     if !valid_schema_name(schema) {
         return Err(RuntimeOpenError::InvalidSchemaName.into());
     }
-    check_server_settings(&mut transaction)?;
     transaction.batch_execute("SET LOCAL lock_timeout = '5s'")?;
     set_verifier_settings(&mut transaction)?;
     let meta = format!("\"{schema}\".meta");

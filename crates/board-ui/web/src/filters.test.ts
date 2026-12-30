@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ItemCard } from "./api/types";
-import { filtersActive, matchesFilters, type CardFilters } from "./filters";
+import { filtersActive, isStale, matchesFilters, sortByActivity, type CardFilters } from "./filters";
 import { parsePrFilter } from "./pullRequests";
 
 function card(patch: Partial<ItemCard> = {}): ItemCard {
@@ -30,6 +30,18 @@ describe("board filters", () => {
   const api7 = card({ pull_requests: ["acme/api#7"], labels: ["lbl_bug"], project_id: "prj_1" });
   const web3 = card({ pull_requests: ["acme/web#3"] });
   const bare = card();
+
+  it("uses the later owner clock for stale and oldest-first, including legacy cards", () => {
+    const owner = { id: "agt_h", name: "human" };
+    const legacy = card({ owner, owner_active_at: 20 });
+    const assigned = card({ id: "tsk_2", owner, owner_assigned_at: 30 });
+    const acted = card({ ...assigned, owner_active_at: 10 });
+    expect(isStale(legacy, 10, 40)).toBe(true);
+    expect(isStale(assigned, 10, 40)).toBe(false);
+    expect(isStale(acted, 10, 40)).toBe(false);
+    expect(isStale(assigned, 10, 41)).toBe(true);
+    expect(sortByActivity([acted.id, legacy.id], (id) => id === acted.id ? acted : legacy)).toEqual([legacy.id, acted.id]);
+  });
 
   it("combines the PR filter with the label and project filters", () => {
     const repo = parsePrFilter("acme/api");

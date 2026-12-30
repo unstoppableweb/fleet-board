@@ -134,7 +134,8 @@ pub(in crate::store) fn set_owner(
         .flatten();
     let previous_owner = std::mem::replace(&mut item.card.owner, owner);
     item.card.claimed_at = None;
-    item.card.owner_active_at = item.card.owner.as_ref().map(|_| m.ctx.now);
+    item.card
+        .reset_owner_activity(previous_owner.as_ref(), m.ctx.now);
     changed(m, &before, &mut item, true)?;
     let reason = match (stolen, item.card.owner.is_some()) {
         (true, _) => HandOffReason::Stolen,
@@ -198,7 +199,9 @@ pub(in crate::store) fn claim_item(
     let removed = unsubscribe(&mut t, &owner)?;
     t.card.owner = Some(owner);
     t.card.claimed_at = Some(m.ctx.now);
-    t.card.owner_active_at = Some(m.ctx.now);
+    t.card
+        .reset_owner_activity(before.card.owner.as_ref(), m.ctx.now);
+    t.card.owner_assigned_at = Some(m.ctx.now);
     changed(m, &before, &mut t, true)?;
     let old = before.card;
     let reason = if was_done {
@@ -419,6 +422,7 @@ pub(in crate::store) fn release_item(
     t.card.owner = None;
     t.card.claimed_at = None;
     t.card.owner_active_at = None;
+    t.card.owner_assigned_at = None;
     if old.owner.is_some() || t.card.status_id != old.status_id {
         changed(m, &before, &mut t, true)?;
         let changes = status_change(&mut m.c, old.status_id, t.card.status_id)?;
@@ -474,7 +478,7 @@ pub(in crate::store) fn heartbeat_item(m: &mut Mutation<'_, '_>, id: ItemId) -> 
         // stored card and detail; the child rows of the item are not read
         // or written.
         m.c.exec(
-            "UPDATE @.items SET owner_active_at=$2,\
+            "UPDATE @.items SET owner_active_at=GREATEST(owner_assigned_at,$2),\
              card=jsonb_set(card::jsonb,'{owner_active_at}',to_jsonb($2::int8))::text,\
              data=jsonb_set(data::jsonb,'{owner_active_at}',to_jsonb($2::int8))::text WHERE id=$1",
             &[&id.to_string(), &at.0],

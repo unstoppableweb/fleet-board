@@ -91,7 +91,7 @@ pub async fn duplicate_mark_and_reopen_contract(store: Arc<dyn Store>) -> CaseRe
     let canonical = make_item(&store, board.board.id, None, "Canonical work", 10)
         .await?
         .item;
-    store
+    let assigned = store
         .set_owner(
             &actor,
             duplicate.id,
@@ -102,6 +102,7 @@ pub async fn duplicate_mark_and_reopen_contract(store: Arc<dyn Store>) -> CaseRe
             Precondition::default(),
         )
         .await?;
+    assert_eq!(assigned.value.owner_assigned_at, Some(actor.now));
     store
         .set_owner(
             &actor,
@@ -206,6 +207,7 @@ pub async fn duplicate_mark_and_reopen_contract(store: Arc<dyn Store>) -> CaseRe
     assert_eq!(marked.value.item.owner, None);
     assert_eq!(marked.value.item.claimed_at, None);
     assert_eq!(marked.value.item.owner_active_at, None);
+    assert_eq!(marked.value.item.owner_assigned_at, None);
     assert_eq!(marked.value.item.waiting_on, None);
     assert_eq!(
         marked.value.item.duplicate_of.map(|of| of.id),
@@ -224,6 +226,7 @@ pub async fn duplicate_mark_and_reopen_contract(store: Arc<dyn Store>) -> CaseRe
             changes: Some(changes),
             ..
         } if item.id == duplicate.id
+            && item.owner_assigned_at.is_none()
             && previous_owner.id == owner_id
             && changes.iter().any(|change| matches!(change, ItemChange::Status { from, to } if from.id == duplicate.status_id && to.id == role.id))
             && changes.iter().any(|change| matches!(change, ItemChange::Owner { from: Some(from), to: None } if from.id == owner_id))

@@ -92,8 +92,8 @@ It refuses `-favorite:me` and value lists such as `favorite:me,other`.
 - **Dates:** `YYYY-MM-DD` (UTC midnight) or `YYYY-MM-DDTHH:MM[:SS]Z`. With a
   date, `<` is before and `>` is after: `created>2026-11-01`.
 - **`@me`** is the calling agent (`BOARD_AGENT`).
-- **Presence:** `owner-state` has no `inactive` value. Use `stale:` for an
-  owner that is not active now.
+- **Presence:** `owner-state` has no `inactive` value. `stale:` compares the
+  later of assignment and the owner's last item action to the cutoff.
 
 ## Classes
 
