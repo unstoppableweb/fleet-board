@@ -5434,9 +5434,25 @@ fn rotation_replaces_local_credentials_and_rejects_the_old_token() -> Result<()>
     let new = fs::read_to_string(&path)?;
     assert!(old != new, "token did not rotate");
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
-    board
-        .cli()
-        .with_identity(&["whoami"], None, Some(old.trim()), 7)?;
+    let refused = board.cli().with_identity_env(
+        &["--json", "whoami"],
+        None,
+        Some(old.trim()),
+        7,
+        &[("BOARD_NOTICE", "0")],
+    )?;
+    let error: Value = serde_json::from_slice(&refused.stderr)?;
+    assert_eq!(refused.stdout.len(), 0);
+    assert!(
+        matches!(error["error"]["code"].as_str(), Some("unauthorized")),
+        "the authentication error code must be unauthorized"
+    );
+    assert!(
+        error["error"]["message"].as_str().is_some_and(
+            |message| message.contains("Ask the local administrator to rotate the token")
+        ),
+        "the authentication error needs rotation instructions"
+    );
     board
         .cli()
         .with_identity(&["whoami"], None, Some(new.trim()), 0)?;
@@ -5452,6 +5468,44 @@ fn rotation_replaces_local_credentials_and_rejects_the_old_token() -> Result<()>
     board
         .cli()
         .with_identity(&["whoami"], None, Some(current.trim()), 0)?;
+    Ok(())
+}
+
+#[test]
+fn rotation_save_error_gives_recovery_instructions() -> Result<()> {
+    let board = Board::new()?;
+    board.json(&["agent", "register", "test"])?;
+    let path = board.home.path().join("agents/test.token");
+    let sample = String::from("rotation-reply-sample");
+    let _proxy = TestProxy::start(
+        board.home.path(),
+        ProxyMode::BlockRotationSave(path.clone(), sample.clone()),
+    )?;
+    let out = board
+        .cli()
+        .run(&["--json", "agent", "rotate-token", "--print-token"])?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(path.is_dir(), "the proxy did not block the save");
+    assert_eq!(out.stdout.len(), 0);
+    let stderr =
+        String::from_utf8(out.stderr).map_err(|_| anyhow::anyhow!("invalid error encoding"))?;
+    assert!(
+        !stderr.contains(&sample),
+        "the error included the replacement value"
+    );
+    let error: Value = serde_json::from_str(&stderr)?;
+    assert!(
+        matches!(error["error"]["code"].as_str(), Some("unavailable")),
+        "the save error code must be unavailable"
+    );
+    assert_eq!(error["error"]["retryable"].as_bool(), Some(false));
+    assert!(
+        error["error"]["message"].as_str().is_some_and(|message| {
+            message.contains("The daemon rotated the token.")
+                && message.contains("Ask the local administrator to rotate the token again.")
+        }),
+        "the save error needs recovery instructions"
+    );
     Ok(())
 }
 
@@ -9175,6 +9229,7 @@ enum ProxyMode {
     ResetFirstEvents,
     WaitReplayReset(Arc<[String; 3]>, Arc<AtomicUsize>),
     UnknownCreate,
+    BlockRotationSave(PathBuf, String),
     ProbeError(String, &'static str),
     /// Answers the hello and then stops listening: every later connect to
     /// the socket is refused, so a request after the hello is not sent.
@@ -9291,6 +9346,7 @@ impl TestProxy {
             ProxyMode::ResetFirstEvents => "run/reset.sock",
             ProxyMode::WaitReplayReset(..) => "run/wait-reset.sock",
             ProxyMode::UnknownCreate => "run/unknown-create.sock",
+            ProxyMode::BlockRotationSave(..) => "run/rotation-save.sock",
             ProxyMode::ProbeError(_, "unauthorized") => "run/probe-auth.sock",
             ProxyMode::ProbeError(_, "forbidden") => "run/probe-perm.sock",
             ProxyMode::ProbeError(..) => "run/probe-lost.sock",
@@ -9722,6 +9778,7 @@ fn proxy(
                 ProxyMode::ChangeCatalog(..)
                     | ProxyMode::ChangeLabelsMidScan(..)
                     | ProxyMode::ChangeInstructions(..)
+                    | ProxyMode::BlockRotationSave(..)
             )
         {
             let length = request_line
@@ -9739,6 +9796,21 @@ fn proxy(
             let request: Value = serde_json::from_slice(&body)?;
             let method = request["method"].as_str();
             match mode {
+                ProxyMode::BlockRotationSave(path, sample)
+                    if method == Some("rotate_agent_token") =>
+                {
+                    server.write_all(&head)?;
+                    server.write_all(&body)?;
+                    let (head, body) = super::mcp::read_http(&mut BufReader::new(server))
+                        .map_err(std::io::Error::other)?
+                        .filter(|(head, _)| head.starts_with("HTTP/1.1 200 "))
+                        .ok_or_else(|| std::io::Error::other("expected a successful rotation"))?;
+                    let mut reply: Value = serde_json::from_slice(&body)?;
+                    reply["result"]["token"] = json!(sample);
+                    fs::remove_file(path)?;
+                    fs::create_dir(path)?;
+                    return reply_with(&mut client, head.as_bytes(), &serde_json::to_vec(&reply)?);
+                }
                 ProxyMode::ChangeLabelsMidScan(rpcs, seen) => {
                     let state = seen.load(Ordering::SeqCst);
                     let continuation =
@@ -9821,6 +9893,7 @@ fn proxy(
         | ProxyMode::WaitReplayReset(..)
         | ProxyMode::ProbeError(..)
         | ProxyMode::UnknownCreate
+        | ProxyMode::BlockRotationSave(..)
         | ProxyMode::EndAfterHello
         | ProxyMode::RefuseAttachments
         | ProxyMode::CutReadReplies(_)
