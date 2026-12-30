@@ -45,8 +45,8 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
 use super::{
-    LastCheck, ReplyKind, api_error, needs_credential_recheck, percent_decode_utf8,
-    release_deadline, wait_revoked, wait_shutdown,
+    LastCheck, ReplyKind, api_error, first_run_unchecked, is_placeholder_attachment_delete,
+    needs_credential_recheck, percent_decode_utf8, release_deadline, wait_revoked, wait_shutdown,
 };
 
 /// The `/mcp` request body cap (ADR 0002, "Limits"), refused before parsing.
@@ -512,8 +512,13 @@ async fn serve_request(
         .is_some_and(|value| value.starts_with("application/json"));
     if !hosted
         && response.status() == StatusCode::OK
+        && let LocalWrite::Check(check) = calls.release().committed.clone()
+    {
+        response.extensions_mut().insert(check);
+    } else if !hosted
+        && response.status() == StatusCode::OK
         && json
-        && !calls.wrote.load(Ordering::Relaxed)
+        && matches!(calls.release().committed, LocalWrite::None)
     {
         let check = match calls.generation() {
             Some(before) if calls.replayed.load(Ordering::Relaxed) => LastCheck::Replay(before),
@@ -1279,6 +1284,14 @@ impl WakeScan {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+enum LocalWrite {
+    #[default]
+    None,
+    Unchecked,
+    Check(LastCheck),
+}
+
 #[derive(Debug, Default)]
 struct Release {
     kind: Option<ReplyKind>,
@@ -1287,6 +1300,7 @@ struct Release {
     deadline: Option<tokio::time::Instant>,
     visibility: Vec<Arc<board_store::ReadWatch>>,
     own: Option<board_core::Seq>,
+    committed: LocalWrite,
 }
 
 impl Release {
@@ -1315,7 +1329,6 @@ impl Release {
 #[derive(Debug)]
 pub(crate) struct Calls {
     replayed: std::sync::atomic::AtomicBool,
-    wrote: std::sync::atomic::AtomicBool,
     /// `u64::MAX` until a read of the reply's data notes its generation.
     floor: AtomicU64,
     release: Mutex<Release>,
@@ -1334,7 +1347,6 @@ impl Default for Calls {
     fn default() -> Self {
         Self {
             replayed: std::sync::atomic::AtomicBool::default(),
-            wrote: std::sync::atomic::AtomicBool::default(),
             floor: AtomicU64::new(u64::MAX),
             release: Mutex::default(),
             event_boards: OnceLock::new(),
@@ -2485,26 +2497,41 @@ impl Backend for HttpBackend {
             }
             return result;
         }
-        self.calls
-            .note(self.board.store().redaction_generation().finished);
+        let before = self.board.store().redaction_generation().finished;
+        self.calls.note(before);
+        let method = request.body.name();
+        let unchecked = first_run_unchecked(&request.body);
+        let favorite = matches!(
+            request.body,
+            RequestBody::Favorite(_) | RequestBody::Unfavorite(_)
+        );
+        let delete_attachment = matches!(request.body, RequestBody::DeleteAttachment(_));
         // `dispatch` is a large future: box it once here, not in every caller.
         // Every write records the client surface it came through
         // (ARCHITECTURE §5 "Client surface"): here, `mcp`.
-        let result = Box::pin(self.board.dispatch_from_session(
-            request,
-            &self.auth.actor(),
-            Some(board_core::Surface::Mcp),
-            self.client_session.clone(),
+        let (result, note) = Box::pin(board_store::commit_note::scope(
+            self.board.dispatch_from_session(
+                request,
+                &self.auth.actor(),
+                Some(board_core::Surface::Mcp),
+                self.client_session.clone(),
+            ),
         ))
         .await;
         let reread = needs_credential_recheck(mutates, &result);
-        if mutates {
-            let did = if reread {
-                &self.calls.replayed
-            } else {
-                &self.calls.wrote
+        if mutates && reread {
+            self.calls.replayed.store(true, Ordering::Relaxed);
+        } else if mutates {
+            self.calls.release().committed = match &result {
+                Ok(r) if favorite || (delete_attachment && is_placeholder_attachment_delete(r)) => {
+                    LocalWrite::Check(LastCheck::Credential)
+                }
+                Ok(_) if !unchecked => LocalWrite::Check(LastCheck::Committed {
+                    expected: note.expected().unwrap_or(before),
+                    method,
+                }),
+                _ => LocalWrite::Unchecked,
             };
-            did.store(true, Ordering::Relaxed);
         }
         if reread {
             // A pending or unknown change is the retryable pending-change

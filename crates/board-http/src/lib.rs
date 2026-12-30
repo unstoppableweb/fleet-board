@@ -2072,10 +2072,7 @@ fn read_first(error: &ApiError) -> bool {
 
 /// Whether `reply` is a first-run attachment delete's answer with the
 /// placeholder metadata, which holds no removable text.
-fn placeholder_attachment_delete(body: &RequestBody, reply: &serde_json::Value) -> bool {
-    if !matches!(body, RequestBody::DeleteAttachment(_)) {
-        return false;
-    }
+fn is_placeholder_attachment_delete(reply: &serde_json::Value) -> bool {
     let Ok(deleted) =
         serde_json::from_value::<board_protocol::rpc::AttachmentDeleted>(reply.clone())
     else {
@@ -2084,6 +2081,10 @@ fn placeholder_attachment_delete(body: &RequestBody, reply: &serde_json::Value) 
     let mut placeholder = deleted.attachment.clone();
     placeholder.redact_file_metadata();
     !deleted.replayed && placeholder == deleted.attachment
+}
+
+fn placeholder_attachment_delete(body: &RequestBody, reply: &serde_json::Value) -> bool {
+    matches!(body, RequestBody::DeleteAttachment(_)) && is_placeholder_attachment_delete(reply)
 }
 
 async fn dispatch_checked(

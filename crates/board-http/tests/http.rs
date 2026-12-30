@@ -25693,6 +25693,162 @@ async fn first_run_reply_after_an_unread_count_failure_is_sent() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mcp_first_run_mutation_reply_redaction_check() -> TestResult {
+    const S1: &str = "ghp_McpFirstRunUnkeyed0123456789";
+    const S2: &str = "ghp_McpFirstRunKeyed0123456789ab";
+    async fn call_all(h: &Harness, msg: &Value) -> TestResult<McpReply> {
+        h.mcp_send(McpRequest {
+            path: "/mcp?toolsets=all",
+            token: Some(&h.token),
+            message: Some(msg),
+            ..McpRequest::default()
+        })
+        .await
+    }
+    async fn with_delete(
+        h: &Harness,
+        gate: &board_http::test_support::EgressGate,
+        other: &str,
+        msg: &Value,
+    ) -> TestResult<McpReply> {
+        let victim = add_comment(h, other, "concurrent delete").await?;
+        let (held, rel) = gate.hold_next_guard();
+        let (r, d) = tokio::join!(call_all(h, msg), delete_while_held(h, held, rel, &victim));
+        d?;
+        r
+    }
+    let (gate, _rx) = board_http::test_support::EgressGate::new();
+    let h = Harness::start_with_mcp_events_gated(Arc::clone(&gate)).await?;
+    let item = create_item(&h, "mcp-first-run").await?;
+    let other = create_item(&h, "mcp-first-run-other").await?;
+
+    let mut withheld = 0u64;
+    for (id, title, key, secret) in [
+        (1, format!("pasted {S1}"), None, S1),
+        (2, format!("pasted {S2}"), Some("mcp-first-run-key"), S2),
+    ] {
+        let mut args = json!({ "item": item, "title": title });
+        if let Some(key) = key {
+            args["idempotency_key"] = json!(key);
+        }
+        let reply =
+            with_delete(&h, &gate, &other, &mcp_call(id, "board_item_update", &args)).await?;
+        withheld += 1;
+        assert!(
+            !reply.body.to_string().contains(secret),
+            "reply {id} holds the title text"
+        );
+        assert_eq!(
+            reply.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"]["code"], "unavailable");
+        assert_eq!(reply.body["error"]["retryable"], false);
+        assert_eq!(reply.body["error"]["details"]["read_first"], true);
+        let msg = reply.body["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("the change committed"), "{}", reply.body);
+        assert_eq!(gate.first_run_withheld_count(), withheld);
+        let (_, shown) = h
+            .rpc(json!({"method":"get_item","params":{"item":item}}))
+            .await?;
+        assert_eq!(shown["result"]["item"]["title"], title);
+    }
+
+    let replay_args = json!({
+        "item": item,
+        "title": format!("pasted {S2}"),
+        "idempotency_key": "mcp-first-run-key"
+    });
+    let replay = with_delete(
+        &h,
+        &gate,
+        &other,
+        &mcp_call(3, "board_item_update", &replay_args),
+    )
+    .await?;
+    assert_eq!(
+        replay.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        replay.body
+    );
+    assert_eq!(replay.body["error"]["details"]["read_first"], true);
+    assert_eq!(gate.first_run_withheld_count(), withheld);
+
+    let own_comment = add_comment(&h, &item, "self delete comment").await?;
+    let own_item = create_item(&h, "self-delete-item").await?;
+    for msg in [
+        mcp_call(
+            4,
+            "board_comment_delete",
+            &json!({ "comment": own_comment }),
+        ),
+        mcp_call(5, "board_item_delete", &json!({ "item": own_item })),
+    ] {
+        let (held, release) = gate.hold_next_guard();
+        let (reply, driven) = tokio::join!(call_all(&h, &msg), async {
+            tokio::time::timeout(Duration::from_secs(10), held).await??;
+            let _ = release.send(());
+            TestResult::Ok(())
+        });
+        driven?;
+        let reply = reply?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let _ = reply.tool_ok();
+    }
+    assert_eq!(gate.first_run_withheld_count(), withheld);
+
+    for msg in [
+        mcp_call(6, "board_inbox_mark_read", &json!({ "all": true })),
+        mcp_call(
+            7,
+            "board_agent_update",
+            &json!({ "display_name": "Renamed" }),
+        ),
+        mcp_call(8, "board_item_favorite", &json!({ "item": item })),
+    ] {
+        let reply = with_delete(&h, &gate, &other, &msg).await?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let _ = reply.tool_ok();
+    }
+    assert_eq!(gate.first_run_withheld_count(), withheld);
+
+    gate.fail_next_unread();
+    let upd = mcp_call(
+        9,
+        "board_item_update",
+        &json!({ "item": item, "title": "After fault" }),
+    );
+    let reply = call_all(&h, &upd).await?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(!reply.headers.contains_key("x-board-unread"));
+    assert_eq!(reply.tool_ok()["item"]["title"], "After fault");
+    assert_eq!(gate.first_run_withheld_count(), withheld);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mcp_first_run_write_alone_never_withheld() -> TestResult {
+    let (gate, _rx) = board_http::test_support::EgressGate::new();
+    let h = Harness::start_with_mcp_events_gated(Arc::clone(&gate)).await?;
+    let item = create_item(&h, "mcp-alone").await?;
+    let add = json!({ "item": item, "body": "alone" });
+    let upd = json!({ "item": item, "title": "Updated alone" });
+    for msg in [
+        mcp_call(1, "board_comment_add", &add),
+        mcp_call(2, "board_item_update", &upd),
+    ] {
+        let reply = h.mcp(true, Some(&h.token), &msg).await?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let _ = reply.tool_ok();
+    }
+    assert_eq!(gate.first_run_withheld_count(), 0);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotation_reply_marks_unknown_outcome() -> TestResult {
     let mut answers = Vec::new();
     for hosted in [false, true] {

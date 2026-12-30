@@ -3392,9 +3392,10 @@ generation right before they send:
   is in process: the credential decision covers the return of the
   serialized response or the transfer of a chunk into its body frame.
   Every local reply keeps the immediate last check above.
-- **First-run mutation replies.** The reply of an RPC mutation or an
-  upload that commits (not a replay) gets its last check in the request
-  guard too, after the guard's awaits. The check compares `started` with
+- **First-run mutation replies.** The reply of an RPC mutation, a local
+  `/mcp` tool mutation or an upload that commits (not a replay) gets its
+  last check in the request guard too, after the guard's awaits. The check
+  compares `started` with
   the generation at the request's own commit, not with one noted before
   the dispatch: the writer reads `started` right after each batch commits
   (a redacting job runs alone in its batch, so the value is exact), and the
@@ -3445,7 +3446,7 @@ generation right before they send:
   `register_agent` and `rotate_agent_token` (a withheld new token would
   lock the agent out), `update_agent`, `disable_agent`,
   `repoint_fleet_channel`, `set_settings`, `mark_read` and
-  `ack_inbox_hook`. Local first-run `/mcp` tool replies are also exempt.
+  `ack_inbox_hook`.
 - **`/mcp` JSON reply.** Each backend read notes `finished` before it runs,
   and the reply keeps the oldest note of the reads that hold its data. A
   reply that holds no stored data (a wait's timeout result, `tools/list`, a
