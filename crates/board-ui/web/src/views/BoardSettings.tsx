@@ -190,13 +190,16 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   const [scale, setScale] = createSignal<Scale | null>(null);
   const [slug, setSlug] = createSignal("");
   const [confirming, setConfirming] = createSignal(false);
-  const { busy, error, setError, run } = busyState();
+  const { busy: saving, error, setError, run } = busyState();
+  const rename = busyState();
+  const busy = () => saving() || rename.busy();
   const [saved, setSaved] = createSignal(false);
   const [draft, setDraft] = createSignal<{ base: Appearance; patch: Appearance }>();
   const [anchor, setAnchor] = createSignal<HTMLElement>();
   const [hexError, setHexError] = createSignal(false);
   let appearanceTrigger: HTMLButtonElement;
   let saveButton: HTMLButtonElement;
+  let saveIncludedAppearance = false;
   const offered = canSetAppearance(props.client.manifest?.features);
   const { store } = ctx;
   const readyToSave = () => {
@@ -207,6 +210,10 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   const canOpen = () => !busy() && mayEdit();
   const closePicker = () => setAnchor(undefined);
   const discardAppearance = () => setDraft(undefined);
+  const cancelAppearance = () => {
+    discardAppearance();
+    if (saveIncludedAppearance) setError(null);
+  };
   onReadOnly(ctx, () => {
     setConfirming(false);
     closePicker();
@@ -277,14 +284,16 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   ctx.trackDirty("General", () => dirty() || (newSlug() !== "" && newSlug() !== props.board().slug),
     discardAppearance);
   const send = (action: string, params: Omit<ParamsOf<"update_board">, "board">, appearance?: ReturnType<typeof draft>): Promise<boolean> =>
-    run(async () => {
+    (action === "slug" ? rename.run : run)(async () => {
+      const reportError = action === "slug" ? rename.setError : setError;
+      if (action === "general") saveIncludedAppearance = !!appearance;
       setSaved(false);
       const sentTimeline = store.timeline;
       const liveDraft = () => draft() === appearance && sentTimeline === store.timeline && !ctx.lost();
       let mismatch: string | undefined;
       const result = await ctx.write(action, "update_board", { board: ctx.board(), ...params }, (message, error) => {
         if (appearance && errorReason(error) === "board_appearance_mismatch") mismatch = message;
-        else setError(message);
+        else reportError(message);
       }, appearance ? () => liveDraft() && mayEdit() : undefined);
       if (mismatch && liveDraft()) {
         const current = await props.client.rpc("get_board", { board: ctx.board() }).catch(() => undefined);
@@ -448,11 +457,11 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
             </Show>
             <span class="spacer" />
             <Show when={!conflict()} fallback={<>
-              <Button size="sm" disabled={busy()} onClick={discardAppearance}>Use current</Button>
+              <Button size="sm" disabled={busy()} onClick={cancelAppearance}>Use current</Button>
               <Button ref={(el) => { saveButton = el; }} variant="primary" size="sm" disabled={hexError() || !canOpen()} onClick={() => save(true)}>Save mine</Button>
             </>}>
               <Show when={draft()}>
-                <Button size="sm" disabled={busy()} onClick={() => { discardAppearance(); appearanceTrigger?.focus(); }}>Cancel</Button>
+                <Button size="sm" disabled={busy()} onClick={() => { cancelAppearance(); appearanceTrigger?.focus(); }}>Discard icon and color edits</Button>
               </Show>
               <Button ref={(el) => { saveButton = el; }} variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || hexError() || !readyToSave() || !dirty()}>
                 {busy() ? "Saving…" : "Save"}
@@ -476,7 +485,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
             <div class="editor-actions">
               <input class="editor" data-testid="slug-input" aria-label="New slug" placeholder="new-slug" maxLength={40} spellcheck={false} value={slug()} onInput={(e) => setSlug(e.currentTarget.value)} />
               <Button variant="secondary" size="sm" testid="slug-rename" disabled={busy() || newSlug() === "" || newSlug() === props.board().slug} onClick={() => {
-                  setError(null);
+                  rename.setError(null);
                   setConfirming(true);
                 }}>
                 Rename…
@@ -491,7 +500,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
           ok="Rename slug"
           typed={newSlug()}
           busy={busy()}
-          error={error()}
+          error={rename.error()}
           cancel={() => setConfirming(false)}
           confirm={() =>
             void send("slug", { slug: newSlug() }).then((ok) => {

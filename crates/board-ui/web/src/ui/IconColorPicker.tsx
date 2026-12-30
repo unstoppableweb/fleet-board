@@ -71,6 +71,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
   const [plane, setPlane] = createSignal<HSV>();
   const color = () => props.value.color;
   const invalid = () => hex() !== undefined && !parseHex(hex()!);
+  const shorthand = () => hex()?.trim().length === 4 && !invalid();
   createEffect(() => { props.onInvalid(custom() && invalid()); onCleanup(() => props.onInvalid(false)); });
   const hsv = () => plane() ?? toHSV(color() ?? fallbackColor);
 
@@ -156,7 +157,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
           <label>Hue <input type="range" min="0" max="359" value={hsv()[0]} disabled={props.busy}
             onInput={(event) => selectHSV([event.currentTarget.valueAsNumber, hsv()[1], hsv()[2]])} /></label>
           <label>Hex
-            <input class="editor" value={hex() ?? color() ?? fallbackColor} readOnly={props.busy} aria-invalid={invalid()} aria-describedby={invalid() ? "appearance-invalid" : undefined}
+            <input class="editor" value={hex() ?? color() ?? fallbackColor} readOnly={props.busy} aria-invalid={invalid()} aria-describedby={invalid() ? "appearance-invalid" : shorthand() ? "appearance-hex-hint" : undefined}
               onInput={(event) => {
                 const value = event.currentTarget.value;
                 undoHex?.();
@@ -166,6 +167,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
               }} onChange={(event) => selectColor(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") selectColor(event.currentTarget.value); }} />
           </label>
           <Show when={invalid()}><p id="appearance-invalid" class="notice error" role="alert">Enter a color like #3976cb.</p></Show>
+          <Show when={shorthand()}><p id="appearance-hex-hint" class="muted" role="status">Enter or Tab applies three-digit colors.</p></Show>
         </div>
       </Show>
       <For each={matches()} fallback={<p role="status">No matching icons.</p>}>{([name, icons]) => [
