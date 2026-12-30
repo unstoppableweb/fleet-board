@@ -15,7 +15,7 @@ import { countText, WaitingFeed } from "../store/waiting";
 import type { InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
 import { navigationMenu } from "../ui/dismiss";
-import { ChevronDownIcon, WaitingIcon } from "../ui/icons";
+import { NavTriangle, WaitingIcon } from "../ui/icons";
 import { Count } from "../ui/Marker";
 
 export function hasWaiting(manifest: Manifest | null): boolean {
@@ -79,19 +79,17 @@ export function WaitingEntry(props: { current?: boolean; waiting: WaitingUi | nu
   const count = (): string => countText(feed());
   const failed = (): boolean => hosted && feed().error !== null;
   const name = (): string => failed() ? "Waiting on me, could not load" : count() ? `Waiting on me, ${count()}` : "Waiting on me";
-  const label = () => (
-    <>
-      <WaitingIcon />Waiting on me
-      <Show when={count() && !failed()} fallback={failed() && <span class="muted">Error</span>}>
-        <Count variant="capsule" tone="neutral" value={feed().items.length} partial={feed().more} testid="waiting-count" />
-      </Show>
-    </>
+  const label = () => <><WaitingIcon />Waiting on me</>;
+  const badge = () => (
+    <Show when={count() && !failed()} fallback={failed() && <span class="muted">Error</span>}>
+      <Count variant="capsule" value={feed().items.length} partial={feed().more} testid="waiting-count" />
+    </Show>
   );
   return (
     <div class="waiting" ref={menu.ref} onKeyDown={menu.keydown}>
       {waiting.ordered && (
         <a class="nav-row waiting-link" href="#/waiting" aria-current={props.current ? "page" : undefined} data-testid="waiting-link" aria-label={name()} title={name()}>
-          {label()}
+          {label()}{badge()}
         </a>
       )}
       <button
@@ -106,7 +104,8 @@ export function WaitingEntry(props: { current?: boolean; waiting: WaitingUi | nu
         onClick={menu.toggle}
       >
         {!waiting.ordered && label()}
-        <ChevronDownIcon />
+        <NavTriangle />
+        {!waiting.ordered && badge()}
       </button>
       <Show when={menu.open()}>
         <div

@@ -67,6 +67,8 @@ const CHANNEL: Handling = Handling::Skip("a delivery channel spec (place 26, by 
 /// table that it does not name, whatever its column types, so a new table
 /// with only INTEGER columns gets one of them here as a skip.
 pub const COLUMNS: &[(&str, &str, Handling)] = &[
+    ("agent_board_order", "agent_id", ID),
+    ("agent_board_order", "ids", ID),
     ("agents", "id", ID),
     ("agents", "name", Special(18)),
     ("agents", "token_sha256", HASH),
@@ -540,6 +542,7 @@ pub fn count(path: &Path, approved: &std::fs::Metadata) -> std::result::Result<C
                 && matches!(*table, "wiki_pages" | "wiki_revisions" | "wiki_vault_usage"))
             || (schema_version < db::ITEM_WAITS_SCHEMA_VERSION && *table == "item_waits")
             || (schema_version < db::FAVORITES_SCHEMA_VERSION && *table == "favorites")
+            || (schema_version < db::BOARD_ORDER_SCHEMA_VERSION && *table == "agent_board_order")
             || (schema_version < db::EVENT_SCOPE_BOARDS_SCHEMA_VERSION
                 && *table == "event_scope_boards")
             || (schema_version < db::PROJECT_MILESTONES_SCHEMA_VERSION

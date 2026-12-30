@@ -471,11 +471,12 @@ board task own "web/$RUN/api" orch-w2 --steal --if-owner orch-w1 --message "w1 s
 board task release "web/$RUN/api" --steal --if-owner orch-w1 --to Queued --message "w1 silent 45m; back to the queue"
 ```
 
-- Owner activity (`owner_active_at`) moves when the owner edits the item,
-  comments or heartbeats, and never otherwise.
-- `--stale` selects owned items quiet for longer than the duration.
-  `--owner-state` filters on the owner being active or disabled; it is not
-  presence.
+- Owner activity (`owner_active_at`) records the current owner's own item
+  actions. The store sets `owner_assigned_at` at assignment, claim and reopen.
+  A delegated assignment starts without activity.
+- `--stale` and `--sort activity` use the later of assignment and activity.
+  Older cards with no assignment time use their stored activity time.
+  `--owner-state` filters on the agent's active or disabled account state.
 - Presence (`active`, `inactive`) is for display only. Never steal because
   an owner shows `inactive`.
 - `--steal` is required to take or release someone else's item. Without it
@@ -635,5 +636,5 @@ id: `inbox read --unread` can't take a key.
 | `idempotency_key_reused` | Same key, different request | Use a new key for a different request |
 | `dependency_cycle` | The edge would close a cycle (`details.dependency`) | Restructure the dependencies |
 | `has_children`, `has_tasks` | Deleting a parent or a project | `--cascade` for child tasks, `--detach` for project tasks |
-| `inbox_full` | The recipient has at least 10,000 unread rows, excluding the overflow digest | Reach the recipient another way. The server keeps each `member_removed` notice in its own row. It folds other board notices into the digest. |
+| `inbox_full` | The recipient has at least 10,000 unread rows, excluding the overflow digest | Reach the recipient another way. The server keeps each `member_removed` notice in its own row, and for agent accounts keeps `mentioned` and `waiting_on` rows through 10,500 regular unread messages. It folds other board notices into the digest. |
 | `quota_exceeded`, `storage_full` | Attachment space is used up | Remove attachments, or ask the operator to raise the cap |

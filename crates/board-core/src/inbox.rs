@@ -2540,6 +2540,7 @@ mod tests {
             status_changed_at: Timestamp(1),
             claimed_at: None,
             owner_active_at: None,
+            owner_assigned_at: None,
             completed_at: None,
             deleted: false,
         };

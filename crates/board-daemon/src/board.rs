@@ -1228,6 +1228,17 @@ impl Board {
                 !matches!(name.as_str(), "favorite" | "unfavorite" | "list_favorites")
             });
         }
+        if !self.store.supports_board_order() {
+            manifest
+                .features
+                .retain(|name| name != feature::BOARD_ORDER);
+            manifest
+                .methods
+                .retain(|name| !matches!(name.as_str(), "get_board_order" | "set_board_order"));
+            manifest
+                .conflict_reasons
+                .retain(|name| name != "board_order_changed");
+        }
         if !self.store.supports_milestones() {
             manifest
                 .features
@@ -1621,7 +1632,17 @@ impl Board {
         let _invalidate = MutateGuard(&self.unread_cache, true);
         let expired = self.store.expire_agents(&ctx, limit).await;
         drop(guards);
-        let expired = expired.map_err(map_store_error)?.value;
+        let report = |error| {
+            tracing::error!("agent.expiry_sweep.failed");
+            error
+        };
+        let expired = expired
+            .map_err(|error| {
+                let stopped = is_stopped_write(self.store.as_ref(), &error);
+                let error = map_store_error(error);
+                if stopped { error } else { report(error) }
+            })?
+            .value;
         for agent_id in &expired {
             if !raised.contains(agent_id) {
                 self.disables.raise(*agent_id);
@@ -1632,9 +1653,10 @@ impl Board {
                 .store
                 .get_agent(&AgentLookup::Id(*agent_id))
                 .await
-                .map_err(map_store_error)?;
+                .map_err(map_store_error)
+                .map_err(report)?;
             self.presence.update_agent(&agent, Timestamp::now());
-            self.revoke_stale(*agent_id).await?;
+            self.revoke_stale(*agent_id).await.map_err(report)?;
         }
         Ok(expired)
     }
@@ -1650,7 +1672,6 @@ impl Board {
                         Ok(expired) if !expired.is_empty() => {}
                         Ok(_) => break,
                         Err(_) => {
-                            tracing::error!("agent.expiry_sweep.failed");
                             failed = true;
                             break;
                         }
@@ -2634,9 +2655,20 @@ impl Board {
     async fn authorize(&self, body: &RequestBody, actor: &ActorRef) -> Result<(), ApiError> {
         if matches!(
             body,
+            RequestBody::GetBoardOrder(_) | RequestBody::SetBoardOrder(_)
+        ) {
+            board_store::personal_owner(actor).map_err(map_store_error)?;
+            return self
+                .store
+                .supports_board_order()
+                .then_some(())
+                .ok_or_else(|| ApiError::store_unsupported("personal board order"));
+        }
+        if matches!(
+            body,
             RequestBody::Favorite(_) | RequestBody::Unfavorite(_) | RequestBody::ListFavorites(_)
         ) {
-            board_store::favorite_owner(actor).map_err(map_store_error)?;
+            board_store::personal_owner(actor).map_err(map_store_error)?;
             return self.require_favorites();
         }
         if MILESTONE_METHODS.contains(&body.name()) {
@@ -4248,6 +4280,23 @@ impl Board {
                 value(&rpc::ResolveItemsResult {
                     items: snapshot.value,
                     cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::GetBoardOrder(_) => value_capped(
+                &self
+                    .store
+                    .get_board_order(&ctx.actor)
+                    .await
+                    .map_err(map_store_error)?,
+            ),
+            RequestBody::SetBoardOrder(params) => {
+                let saved = self
+                    .store
+                    .set_board_order(ctx, params.ids, params.if_revision)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::BoardOrderSaved {
+                    revision: saved.value,
                 })
             }
             RequestBody::Favorite(params) => favorite_ack(
@@ -6602,6 +6651,8 @@ pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Targ
         | RequestBody::LeaveBoard(_)
         | RequestBody::ListBoards(_)
         | RequestBody::GetBoard(_)
+        | RequestBody::GetBoardOrder(_)
+        | RequestBody::SetBoardOrder(_)
         | RequestBody::GetItem(_)
         | RequestBody::ResolveItems(_)
         | RequestBody::ListFavorites(_)
@@ -6764,6 +6815,14 @@ pub fn map_store_error(error: StoreError) -> ApiError {
             ApiError::internal("internal store error")
         }
     }
+}
+
+/// A write error that needs no second log after a permanent writer stop.
+pub(crate) fn is_stopped_write(store: &dyn Store, error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Unavailable(_) | StoreError::WriteOutcomeUnknown
+    ) && store.writer_stop().is_some_and(|stop| *stop.borrow())
 }
 
 /// Reports a stopped store. An answer about a committed delete and a
@@ -7604,6 +7663,9 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
         "reorder_project_milestones" => milestones_written(restored(stored)?),
         "delete_project_milestone" => milestone_deleted(&restored(stored)?),
         "favorite" | "unfavorite" => favorite_ack(&restored(stored)?),
+        "set_board_order" => value(&rpc::BoardOrderSaved {
+            revision: restored(stored)?.value,
+        }),
         "delete_label" | "leave_board" => {
             let written = restored::<()>(stored)?;
             value(&serde_json::json!({"cursor":written.cursor,"replayed":true}))
@@ -7937,6 +7999,54 @@ mod tests {
     use board_store_sqlite::SqliteStore;
 
     use super::*;
+
+    #[tokio::test]
+    async fn writer_stop_suppresses_only_stop_errors() {
+        use board_store_sqlite::test_support::{CommitFault, set_commit_fault};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("board.db")).unwrap();
+        let cases = [
+            (StoreError::Unauthorized, false),
+            (StoreError::NotFound { what: "agent" }, false),
+            (
+                StoreError::Conflict(board_core::ConflictReason::ItemDone),
+                false,
+            ),
+            (
+                StoreError::Forbidden(board_store::ForbiddenReason::WaitTargetOnly),
+                false,
+            ),
+            (StoreError::LocalAdminRequired, false),
+            (StoreError::Invalid(String::new()), false),
+            (StoreError::TokenInText { field: "title" }, false),
+            (StoreError::SnapshotRequired, false),
+            (StoreError::Unavailable(String::new()), true),
+            (StoreError::WriteOutcomeUnknown, true),
+            (StoreError::SchemaMismatch(String::new()), false),
+            (StoreError::Unsupported("operation"), false),
+            (StoreError::QueryBudget(String::new()), false),
+            (StoreError::QueryBusy(String::new()), false),
+            (StoreError::Internal(String::new()), false),
+        ];
+        for stopped in [false, true] {
+            if stopped {
+                set_commit_fault(&store, CommitFault::OpenTransaction);
+                assert_eq!(
+                    store.maintain_deliveries(Timestamp::now()).await,
+                    Err(StoreError::WriteOutcomeUnknown)
+                );
+            }
+            assert_eq!(*store.writer_stop().unwrap().borrow(), stopped);
+            for (error, is_stop_error) in &cases {
+                assert_eq!(
+                    is_stopped_write(&store, error),
+                    stopped && *is_stop_error,
+                    "{error:?}, stopped={stopped}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn schema_mismatch_maps_to_non_retryable_unavailable() {

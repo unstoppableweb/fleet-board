@@ -13,6 +13,15 @@ use crate::status::{Color, Status};
 use crate::text::{multi_line, single_line, validated_string};
 use crate::time::Timestamp;
 
+/// A viewer's saved order of readable boards.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardOrder {
+    /// Stable board IDs in display order.
+    pub ids: Vec<BoardId>,
+    /// Zero until the viewer saves an order.
+    pub revision: i64,
+}
+
 /// A member's authority on a board.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

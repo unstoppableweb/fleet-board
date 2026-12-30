@@ -16,7 +16,8 @@ lock row, and in about 14 seconds at most when two checks fail (an
 estimate: see "The workspace lock"). A store that is paired with the
 lock also checks `pg_catalog.pg_locks` on its own transaction
 connection in each write, right before COMMIT (matching the lock
-session's backend PID, current database OID, and advisory lock key).
+session's backend PID and start time, current database OID, and advisory
+lock key).
 Boardd stops without a drain of queued writes. At commit:
 
 - A missing lock row, or a failed check, trips the shared `WriteFence`,
@@ -70,6 +71,19 @@ GRANT USAGE ON SCHEMA SCHEMA TO RUNTIME;
 ALTER DEFAULT PRIVILEGES FOR ROLE OWNER IN SCHEMA SCHEMA
     GRANT USAGE, SELECT ON SEQUENCES TO RUNTIME;
 ```
+
+Set `debug_print_plan = off` to disable debug plan output. This output can
+include bind values from custom plans. If PostgreSQL loads `auto_explain`,
+run these commands as a superuser to disable its plan output for both roles.
+
+```sql
+ALTER ROLE OWNER SET auto_explain.log_min_duration = -1;
+ALTER ROLE RUNTIME SET auto_explain.log_min_duration = -1;
+```
+
+The `auto_explain.log_parameter_max_length = 0` setting disables the
+separate parameter list. Custom plans can include bind values with this
+setting.
 
 Set each password in `psql` with `\password OWNER` and
 `\password RUNTIME`. Never write a password in SQL text: the server can
@@ -133,10 +147,9 @@ on these tables.
 ## Run `boardd migrate`
 
 Stop `boardd` and automatic restarts. Drain and close all workspace pools.
-The wait upgrade requires an offline workspace. Apply the owner logging
-settings above to existing roles. If `auto_explain` is loaded, pin
-`auto_explain.log_min_duration = -1` for both roles. Keep clients offline
-through the runtime check below.
+The wait upgrade requires an offline workspace. Apply the logging settings
+in [Two roles](#two-roles) to existing roles. Keep clients offline through
+the runtime check below.
 
 **Version 11 prerequisite (`pg_trgm`).** Migration `0011` creates a
 GIN trigram index on `lower(title)`. The `pg_trgm` extension must be
@@ -173,6 +186,16 @@ three indexes, and the `guard_milestone()` trigger function. The
 for the reserved `icon` and `color` keys and advances the SQLite format
 marker to 52. It preserves item rows and needs no additional grant.
 
+**Version 16 (owner assignment).** Migration `0016` adds a nullable
+`items.owner_assigned_at` column and advances the SQLite format marker to 53.
+It preserves item rows and needs no additional grant. For rollback, see the
+[downgrade step](#downgrade-from-version-16-to-version-15).
+
+**Version 17 (personal board order).** Migration `0017` adds
+`agent_board_order` and advances the SQLite format marker to 54.
+Apply the runtime grants again to let the daemon use the new table.
+See the [downgrade step](#downgrade-from-version-17-to-version-16).
+
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
 creates or upgrades the schema. A run on a current schema changes
@@ -188,7 +211,7 @@ The command prints these lines on stdout:
 ```text
 schema: SCHEMA
 store_id: dbs_...
-version: 0 -> 15 (created)       # or "14 -> 15 (upgraded)", or "15 -> 15 (already current)"
+version: 0 -> 16 (created)       # or "15 -> 16 (upgraded)", or "16 -> 16 (already current)"
 ```
 
 The `store_id` stays the same on every next run.
@@ -238,8 +261,73 @@ if the check returns the same store ID.
 | 3 | Another session holds the workspace lock. |
 | 4 | The workspace refuses migration: the schema is missing, not empty, corrupt, not usable as the current schema, newer than this build, or has an unreadable version. |
 
+If the lock connection fails, `boardd migrate` can print
+`PostgreSQL server is unreachable` or `PostgreSQL authentication failed`.
+Check the owner URL and the owner role.
+
 After a TLS failure, a second line names the class: the certificate is not
 trusted, not valid for the host, or expired.
+
+### Downgrade from version 17 to version 16
+
+Stop the workspace and drain its connections. Keep the schema 16 backup.
+Replace `__workspace__` with the validated workspace name. Run the SQL as
+the migrator with `psql -X -v ON_ERROR_STOP=1 -f FILE`. This step removes
+personal board orders.
+
+```sql
+BEGIN;
+SET LOCAL search_path TO pg_catalog, pg_temp;
+SELECT "__workspace__".acquire_workspace_write_lock();
+DO $$
+BEGIN
+    IF (SELECT value FROM "__workspace__".meta WHERE key = 'postgres_schema') IS DISTINCT FROM '17'
+       OR (SELECT value FROM "__workspace__".meta WHERE key = 'sqlite_schema') IS DISTINCT FROM '54' THEN
+        RAISE EXCEPTION 'this step needs postgres_schema 17 and sqlite_schema 54';
+    END IF;
+END $$;
+DROP TABLE "__workspace__".agent_board_order;
+UPDATE "__workspace__".meta SET value = '16' WHERE key = 'postgres_schema';
+UPDATE "__workspace__".meta SET value = '53' WHERE key = 'sqlite_schema';
+COMMIT;
+```
+
+### Downgrade from version 16 to version 15
+
+Stop the workspace and drain its connections. Keep the pre-upgrade backup
+and back up the version 16 workspace. Replace `__workspace__` with the
+validated workspace name and run the script as the migrator with
+`psql -X -v ON_ERROR_STOP=1 -f FILE`. The step requires
+PostgreSQL schema 16 and SQLite format 53. It folds the indexed liveness
+clock into both current item JSON projections and drops the assignment
+column. This loses the split between assignment and actual activity on
+current items, so the older UI can show activity on assignment again. Event
+history and saved results retain their original values. Version 15 accepts
+absent activity and ignores the optional assignment field on those copies.
+
+```sql
+BEGIN;
+SET LOCAL search_path TO pg_catalog, pg_temp;
+SELECT "__workspace__".acquire_workspace_write_lock();
+LOCK TABLE "__workspace__".meta, "__workspace__".items IN SHARE ROW EXCLUSIVE MODE;
+DO $$
+BEGIN
+    IF (SELECT value FROM "__workspace__".meta WHERE key = 'postgres_schema') IS DISTINCT FROM '16'
+       OR (SELECT value FROM "__workspace__".meta WHERE key = 'sqlite_schema') IS DISTINCT FROM '53' THEN
+        RAISE EXCEPTION 'this step needs postgres_schema 16 and sqlite_schema 53';
+    END IF;
+END $$;
+UPDATE "__workspace__".items SET
+    card = ((card::jsonb - 'owner_assigned_at' - 'owner_active_at') ||
+            jsonb_strip_nulls(jsonb_build_object('owner_active_at', owner_active_at)))::text,
+    data = ((data::jsonb - 'owner_assigned_at' - 'owner_active_at') ||
+            jsonb_strip_nulls(jsonb_build_object('owner_active_at', owner_active_at)))::text
+WHERE owner_assigned_at IS NOT NULL;
+ALTER TABLE "__workspace__".items DROP COLUMN owner_assigned_at;
+UPDATE "__workspace__".meta SET value = '15' WHERE key = 'postgres_schema';
+UPDATE "__workspace__".meta SET value = '52' WHERE key = 'sqlite_schema';
+COMMIT;
+```
 
 ### Downgrade from version 15 to version 14
 
@@ -454,12 +542,12 @@ direct SQL.
   watchdog directly on a dedicated OS thread, with no wait on Tokio.
 - **Pre-commit lock check:** the store writer uses a separate session
   paired with `WorkspaceLock`'s shared `WriteFence` (which carries the
-  lock session's backend PID and advisory key). Every write path checks
-  `WriteFence` at submission (biased `select!` when waiting for queue
+  lock session's backend PID, start time, and advisory key). Every write
+  path checks `WriteFence` at submission (biased `select!` when waiting for queue
   capacity), before each attempt, across reconnect failures, and before
   `db::commit`. Right before sending COMMIT, `db::commit` queries
   `pg_catalog.pg_locks` on the write connection for the lock session's
-  exact PID, current database OID, and advisory key. A missing row
+  PID and start time, current database OID, and advisory key. A missing row
   (even if a successor boardd took the same key on another PID), a
   query error and an unreadable result each trip `WriteFence`, arm the
   exit watchdog, and roll back the transaction. The write returns the
@@ -469,6 +557,8 @@ direct SQL.
   write of a successor by `settings.postgres_write_lock`. A COMMIT
   with a disrupted reply leaves the caller without a result. The
   check applies to stores that are paired with a `WorkspaceLock`.
+  If the writer trips the fence first, boardd logs
+  `daemon.workspace_lock_check_failed` and starts shutdown.
   `boardd migrate` keeps its lock watched, checks the lock before it
   connects and right before its COMMIT, and cancels the running
   statement when the lock ends (exiting with code 1 and printing
@@ -572,19 +662,35 @@ versions, WAL, or backups.
 
 For connection failures, boardd prints fixed text with no connection values.
 A second line can identify a TLS problem. Use the text to select the checks.
+During connection startup, an incomplete server message can also produce
+`PostgreSQL server is unreachable`.
+
+If a host name resolves to several addresses, boardd can try another address
+after a login refusal. The attempt succeeds if the server accepts the login,
+the session is read-write, and the workspace checks pass. If a workspace
+check finds a terminal error, such as a schema or permission error, boardd
+reports that error. If the attempt ends without either result, boardd can
+report an authentication failure, an unreachable server, or a database
+error.
 
 | Refusal text | Operator action |
 |---|---|
 | `PostgreSQL server is unreachable` | Check that PostgreSQL is running. Check the host and port in the runtime URL. Check network access. If a TLS line appears, check the TLS problem it describes. |
 | `PostgreSQL authentication failed` | Check the runtime role name and password. Check that PostgreSQL permits the role to log in from the daemon's address. |
 | `could not open the database: connection, authentication or server error; check the runtime URL, the role and the network` | Check the database name and password in the runtime URL. Check that PostgreSQL accepts writes and supports the selected TLS mode. If a TLS line appears, check the problem it describes. Check the PostgreSQL server log. |
+| `the server can log bind values` | Use `ALTER ROLE` to set the logging values for the runtime role as shown in [Two roles](#two-roles). Check `debug_print_plan`. If PostgreSQL loads `auto_explain`, check `auto_explain.log_min_duration`. |
 
 To upgrade, stop boardd and run `boardd migrate` as the owner. Apply the
 [runtime table grants](#runtime-table-grants) as the owner, then start the
 new boardd. Boardd exits with code 4 if the schema is at a different version.
-Never migrate down. On Linux, boardd sets the process non-dumpable before it
-reads the URL. macOS has no such switch: use the URL file and never the
-plist (see [`macos-launchd.md`](macos-launchd.md)).
+Never migrate down. On Linux, a PostgreSQL start and `boardd migrate` make the
+process non-dumpable as their first step: it writes no core dump, and another
+process of the same user gets no debugger access to it. `exec` resets this flag.
+Boardd sets it again at entry to `main`. It does the same for a start of any
+store with `BOARD_DATABASE_URL` or `BOARD_DATABASE_OWNER_URL` set. macOS has no
+such switch.
+Use the URL file on both systems. On macOS, keep the URL out of the plist
+(see [`macos-launchd.md`](macos-launchd.md)).
 
 ## The database URL
 
@@ -619,9 +725,9 @@ from an argument. An argument is shown by `ps`, shell history and usage errors.
     and then run `chmod`.
 - **Named pipes:** a named pipe (or a link to one) is refused with no
   wait, as a URL file or a CA file.
-- **`ps` and `/proc`:** a URL in `BOARD_DATABASE_OWNER_URL` is in the process
-  environment. The same user (and root) can read it with `ps eww` on macOS or
-  `/proc/<pid>/environ` on Linux. Use the `_FILE` variable.
+- **`ps` and `/proc`:** the same user can read a URL in the environment with
+  `ps eww` on macOS or through `/proc/<pid>/environ` on Linux before the
+  flag is set. Root can read the environment. Use the `_FILE` variable.
 - `boardd` does not pass `BOARD_DATABASE_*` variables to a delivery process.
   An exec channel that names one is refused.
 - `boardd` logs no part of the URL. The driver and TLS log targets are

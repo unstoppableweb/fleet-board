@@ -441,7 +441,7 @@ pub(crate) fn backend(
 /// can not read its `/proc` files. Other systems have no such
 /// switch.
 #[cfg(target_os = "linux")]
-fn set_not_dumpable() -> Result<(), Refused> {
+pub(crate) fn set_not_dumpable() -> Result<(), Refused> {
     nix::sys::prctl::set_dumpable(false)
         .map_err(|_| Refused::new(1, "could not make the process non-dumpable"))
 }
@@ -569,6 +569,7 @@ fn refusal(error: &RuntimeOpenError, failure: Option<TlsFailure>) -> Refused {
         ),
         RuntimeOpenError::UnsupportedServerVersion
         | RuntimeOpenError::UnsupportedEncoding
+        | RuntimeOpenError::WorkspaceLockMismatch
         | RuntimeOpenError::AuthenticationFailed => (1, error.to_string()),
         RuntimeOpenError::Database | RuntimeOpenError::Unreachable => {
             return database_fault(error, failure);
@@ -673,9 +674,8 @@ pub(crate) async fn run_migrate(args: MigrateArgs) -> ExitCode {
                 "a boardd is serving this workspace; stop it first",
             )),
             Err(error @ LockError::InvalidSchemaName) => Err(Refused::new(2, error.to_string())),
-            Err(LockError::Connect(_) | LockError::Database) => {
-                Err(Refused::new(1, "database error"))
-            }
+            Err(LockError::Connect(error)) => Err(Refused::new(1, error.to_string())),
+            Err(LockError::Database) => Err(Refused::new(1, "database error")),
         };
         (result, endpoint.last_failure())
     })

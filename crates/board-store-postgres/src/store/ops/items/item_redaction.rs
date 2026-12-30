@@ -83,6 +83,7 @@ fn is_slug(text: &str) -> bool {
 }
 
 const BATCH: i64 = if cfg!(feature = "pg-tests") { 4 } else { 128 };
+const UPDATE_BATCH: usize = if cfg!(feature = "pg-tests") { 4 } else { 128 };
 
 /// Each query returns at most `BATCH` rows in unique key order. The key
 /// must not change during redaction. Its default precedes the first row.
@@ -650,6 +651,7 @@ impl Removal {
             |row| col::<i64>(row, 0),
         );
         let mut rewritten = HashSet::new();
+        let mut updates = EventUpdates::default();
         while let Some(row) = next(c)? {
             let seq = col(&row, 0)?;
             let item = col::<Option<&str>>(&row, 1)?;
@@ -678,17 +680,13 @@ impl Removal {
                 self.learn_position(seq, &value);
             }
             if self.scrub(&mut value, own) {
+                updates.push(c, start, seq, &value)?;
                 if seq > start {
-                    c.exec(
-                        "UPDATE @.events SET data=$1 WHERE seq=$2",
-                        &[&encode(&value)?, &seq],
-                    )?;
                     rewritten.insert(seq);
-                } else {
-                    redact_history(c, seq, &value)?;
                 }
             }
         }
+        updates.flush(c, start)?;
 
         if self.linked.is_empty() {
             return Ok(rewritten);
@@ -711,23 +709,44 @@ impl Removal {
             }
             let mut value: Value = decode(data)?;
             if self.scrub(&mut value, false) {
-                redact_history(c, col(&row, 0)?, &value)?;
+                updates.push(c, start, col(&row, 0)?, &value)?;
             }
         }
+        updates.flush(c, start)?;
         Ok(rewritten)
     }
 
     fn redact_keyed_results(&self, c: &mut Conn<'_, '_>, deletion: &Deletion) -> Result<()> {
+        // SQL matches the 26 characters after the ID separator. The checks
+        // below use the full ID. A member notice can quote a task by number.
+        let suffixes = self
+            .items
+            .iter()
+            .chain(&self.comments)
+            .chain(&self.boards)
+            .chain(&self.linked)
+            .filter_map(|id| id.split_once('_').map(|(_, suffix)| suffix))
+            .collect::<Vec<_>>();
+        let has_items = !self.items.is_empty();
         let mut next = batched(
             |conn, (agent, key)| {
                 conn.rows(
                     "SELECT agent,key,result FROM @.idempotency WHERE (agent,key)>($1,$2) \
-                     ORDER BY agent,key LIMIT $3",
-                    &[agent, key, &BATCH],
+                     AND (($3 AND strpos(result,'member_removed')>0) OR \
+                         CASE WHEN cardinality($4::text[])<=8 THEN EXISTS (\
+                             SELECT 1 FROM unnest($4) AS suffix WHERE strpos(result,suffix)>0\
+                         ) ELSE EXISTS (\
+                             SELECT 1 FROM regexp_matches(result COLLATE \"C\", '_([a-z0-9]{26})', 'g') AS token \
+                             WHERE token[1]=ANY($4)\
+                         ) END) ORDER BY agent,key LIMIT $5",
+                    &[agent, key, &has_items, &suffixes, &BATCH],
                 )
             },
             text_pair,
         );
+        let mut agents = Vec::new();
+        let mut keys = Vec::new();
+        let mut results = Vec::new();
         while let Some(row) = next(c)? {
             let result: &str = col(&row, 2)?;
             if !self.names_removed(result) && !self.may_quote(result) {
@@ -738,11 +757,19 @@ impl Removal {
                 Ok(self.mark_tombstones(payload, deletion) | scrubbed)
             })?;
             if let Some(encoded) = updated {
-                c.exec(
-                    "UPDATE @.idempotency SET result=$1 WHERE agent=$2 AND key=$3",
-                    &[&encoded, &col::<&str>(&row, 0)?, &col::<&str>(&row, 1)?],
-                )?;
+                agents.push(col::<String>(&row, 0)?);
+                keys.push(col::<String>(&row, 1)?);
+                results.push(encoded);
+                if results.len() == UPDATE_BATCH {
+                    update_keyed_results(c, &agents, &keys, &results)?;
+                    agents.clear();
+                    keys.clear();
+                    results.clear();
+                }
             }
+        }
+        if !results.is_empty() {
+            update_keyed_results(c, &agents, &keys, &results)?;
         }
         Ok(())
     }
@@ -990,10 +1017,49 @@ fn text_pair(row: &Row) -> Result<(String, String)> {
     Ok((col(row, 0)?, col(row, 1)?))
 }
 
-fn redact_history(c: &mut Conn<'_, '_>, seq: i64, value: &Value) -> Result<()> {
+#[derive(Default)]
+struct EventUpdates {
+    seqs: Vec<i64>,
+    data: Vec<String>,
+}
+
+impl EventUpdates {
+    fn push(&mut self, c: &mut Conn<'_, '_>, start: i64, seq: i64, value: &Value) -> Result<()> {
+        self.data.push(encode(value)?);
+        self.seqs.push(seq);
+        if self.seqs.len() == UPDATE_BATCH {
+            self.flush(c, start)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, c: &mut Conn<'_, '_>, start: i64) -> Result<()> {
+        if self.seqs.is_empty() {
+            return Ok(());
+        }
+        c.exec(
+            "UPDATE @.events e SET data=u.data, \
+             redacted=CASE WHEN e.seq<=$3 THEN 1 ELSE e.redacted END \
+             FROM unnest($1::bigint[],$2::text[]) AS u(seq,data) WHERE e.seq=u.seq",
+            &[&self.seqs, &self.data, &start],
+        )?;
+        self.seqs.clear();
+        self.data.clear();
+        Ok(())
+    }
+}
+
+fn update_keyed_results(
+    c: &mut Conn<'_, '_>,
+    agents: &[String],
+    keys: &[String],
+    results: &[String],
+) -> Result<()> {
     c.exec(
-        "UPDATE @.events SET data=$1,redacted=1 WHERE seq=$2",
-        &[&encode(value)?, &seq],
+        "UPDATE @.idempotency i SET result=u.result \
+         FROM unnest($1::text[],$2::text[],$3::text[]) AS u(agent,key,result) \
+         WHERE i.agent=u.agent AND i.key=u.key",
+        &[&agents, &keys, &results],
     )?;
     Ok(())
 }

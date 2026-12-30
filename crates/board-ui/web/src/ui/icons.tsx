@@ -10,6 +10,7 @@ export const svg = (path: JSX.Element): JSX.Element => (
 );
 
 export const ChevronDownIcon = (): JSX.Element => svg(<path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />);
+export const NavTriangle = () => <svg class="nav-disclosure" viewBox="0 0 8 8" aria-hidden="true"><path d="M0 2h8L4 7Z" fill="currentColor" /></svg>;
 export const CloseIcon = (): JSX.Element => svg(<path d="M4.5 4.5l7 7m0-7l-7 7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />);
 /** The notice glyphs: one per intent, the ink carries the meaning (docs/design/feedback.md). */
 export const InfoIcon = (): JSX.Element => svg(<><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M8 7.25v4M8 4.75v.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></>);

@@ -3,6 +3,7 @@ import type { Agent, AgentRef } from "../../api/types";
 import { redactText } from "../../safeLinks";
 import { agentLabel } from "../../store/agents";
 import { Menu, type MenuItem, type MenuProps } from "../../ui/Menu";
+import { isTypingTarget } from "../../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "../Presence";
 import { initials } from "../SignedIn";
 import { NONE } from "./model";
@@ -55,8 +56,12 @@ export function MemberPicker(p: Props): JSX.Element {
     autoFocus="checked" onSelect={(item) => p.onPick(item.id === NONE ? null : item.id)} />;
 }
 
-/** Read membership only while the caller's menu is open. */
-export function BoardMemberPicker(p: Omit<Props, "members"> & { scope: Parameters<typeof pickerMembers>[0] }): JSX.Element {
-  const members = pickerMembers(p.scope);
+/** Read membership only for menus that annotate choices by board. */
+export function BoardMemberPicker(p: Omit<Props, "members"> & { scope?: Parameters<typeof pickerMembers>[0] }): JSX.Element {
+  if (isTypingTarget(document.activeElement)) {
+    queueMicrotask(() => p.onOpenChange(false));
+    return null;
+  }
+  const members = p.scope ? pickerMembers(p.scope) : () => undefined;
   return <MemberPicker {...p} members={members} />;
 }

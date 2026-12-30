@@ -68,6 +68,8 @@ cases! {
     reconnect_failure_during_loss_returns_fenced,
     lock_loss_at_commit_trips_fence_and_rolls_back,
     lock_check_error_trips_fence_and_refuses_next_write,
+    lock_check_requires_the_backend_start,
+    lock_check_ignores_a_lock_in_another_database,
     fence_trip_after_lock_check_sends_no_commit,
     close_ends_after_a_panicking_reconnect, host_lists_follow_the_driver_rules,
     queued_delegate_write_checks_expiry, queued_demotion_checks_backup_admin_expiry, queued_removal_keeps_expired_sole_admin, queued_add_and_registration_check_expiry, refused_writes_release_the_write_lock, failed_writer_checks_close_the_session,
@@ -106,7 +108,8 @@ mod items {
         run: impl FnOnce(Arc<dyn Store>) -> Fut,
     ) -> TestResult {
         let workspace = workspace()?;
-        let store = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?;
+        let store = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?
+            .with_conformance_page_budget();
         let store = Arc::new(store);
         let runtime = runtime()?;
         runtime.block_on(run(store.clone()))?;
@@ -128,7 +131,7 @@ mod items {
     // The cases that these item methods carry end to end. The others need
     // methods that this backend does not have yet.
     contracts! {
-        board_delete_favorites_contract, board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
+        board_delete_favorites_contract, board_order_contract, board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
         default_categories_contract, due_write_contract, estimate_write_contract,
         expired_item_owner_release_contract, favorites_contract, heartbeat_idempotency_contract,
         heartbeat_steal_race_contract, hosted_existing_key_replay_contract,
@@ -165,7 +168,8 @@ mod items {
         hosted_dependent_capacity_contract, duplicate_repoint_large_closure_contract,
         cross_board_dependency_contract, dependency_counter_maintenance_contract,
         duplicate_dependency_repoint_contract, duplicate_replacement_and_deletion_contract,
-        owner_activity_list_contract, owner_preconditions_contract,
+        owner_activity_queries_contract, owner_activity_refresh_contract, owner_preconditions_contract,
+        disable_agent_releases_owned_items_contract,
         // Resolve refs, title search and filter catalog.
         resolve_items_contract, title_search_contract,
         filter_catalog_contract,
@@ -2288,7 +2292,12 @@ mod comments {
     fn member_mention_reads_have_the_page_budget() -> TestResult {
         use std::time::{Duration, Instant};
         let workspace = workspace()?;
-        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let store: Arc<dyn board_store::Store> = Arc::new(board_store_postgres::PgStore::open(
+            &workspace.runtime_config(),
+            postgres::NoTls,
+            &workspace.schema,
+            None,
+        )?);
         let runtime = runtime()?;
         let reader = runtime.block_on(async {
             let (owner, reader) = (agent(&store, "budget-owner", 105).await?, agent(&store, "budget-reader", 106).await?);
@@ -2631,6 +2640,14 @@ mod graph {
                 [7, 4, 3, 3],
                 "scan counts for events, inbox events, deliveries, and keyed results"
             );
+            let updates = |table| {
+                statements
+                    .iter()
+                    .filter(|sql| sql.starts_with("UPDATE ") && sql.contains(table))
+                    .count()
+            };
+            assert_eq!(updates(".events e SET"), 3);
+            assert_eq!(updates(".idempotency i SET"), 3);
             let events = store
                 .events_after(&before, &board_store::EventFilter::default(), 32)
                 .await?;
@@ -2663,6 +2680,156 @@ mod graph {
             None,
         )?;
         Ok((workspace, Arc::new(postgres)))
+    }
+
+    #[test]
+    fn item_and_board_delete_redact_exact_stored_rows() -> TestResult {
+        for delete_board in [false, true] {
+            let (workspace, postgres) = recovery_store()?;
+            let store: Arc<dyn Store> = postgres;
+            let rt = runtime()?;
+            let (owner, source, item, number, created) = rt.block_on(async {
+                let owner = agent(&store, "row-owner", 41).await?;
+                let source = board(&store, &owner, "source").await?;
+                let other = board(&store, &owner, "other").await?;
+                let kept = task(&store, &owner, other, "same title").await?;
+                let linked = task(&store, &owner, other, "linked").await?;
+                let ctx = keyed(&owner, "create-task", "create_item", 1)?;
+                let new = input(json!({
+                    "board": source, "kind": "task", "title": "same title", "creator_level": "none",
+                }))?;
+                let created = store.create_item(&ctx, new, None).await?;
+                let item = created.value.item.id;
+                store.relate_items(&owner, item, kept).await?;
+                store.unrelate_items(&owner, item, kept).await?;
+                store.relate_items(&owner, item, linked).await?;
+                Ok::<_, Box<dyn Error>>((
+                    owner,
+                    source,
+                    item,
+                    created.value.item.number,
+                    created.events[0].seq,
+                ))
+            })?;
+            let mut admin = workspace.admin()?;
+            let schema = &workspace.schema;
+            let old_body = format!("Claims\n- old-source#{number} same title");
+            let notice = json!({
+                "kind": "notification", "topic": "member_removed", "subject": "Board access",
+                "body": old_body, "ref": { "board": source, "seq": created },
+            });
+            let inbox = json!({ "data": { "message": notice } });
+            admin.execute(
+                &format!(
+                    "INSERT INTO {schema}.inbox_events (recipient,seq,tag,at,kind,data)
+                          VALUES ($1,1,1,0,'message_received',$2)"
+                ),
+                &[&id(&owner)?.to_string(), &inbox.to_string()],
+            )?;
+            admin.execute(
+                &format!("INSERT INTO {schema}.idempotency (agent,key,method,fingerprint,result,cursor,created_at)
+                          SELECT agent,'read-notice','read_messages',fingerprint,$1,cursor,created_at
+                          FROM {schema}.idempotency WHERE key='create-task'"),
+                &[&format!("hosted:{}", json!({ "hosted_scope": {}, "payload": [notice] }))],
+            )?;
+            let mut rows = |table, order| -> Res<Vec<serde_json::Value>> {
+                admin
+                    .query(
+                        &format!(
+                            "SELECT to_jsonb(t)::text FROM {schema}.{table} t ORDER BY {order}"
+                        ),
+                        &[],
+                    )?
+                    .iter()
+                    .map(|r| Ok(serde_json::from_str(r.try_get(0)?)?))
+                    .collect()
+            };
+            let mut events = rows("events", "seq")?;
+            let mut keyed_rows = rows("idempotency", "agent,key")?;
+            let mut inbox_rows = rows("inbox_events", "recipient,seq")?;
+            let item_id = json!(item);
+            let board_id = json!(source);
+            let mut copies = 0;
+            for row in &mut events {
+                let mut data: serde_json::Value =
+                    serde_json::from_str(row["data"].as_str().ok_or("event data")?)?;
+                let title_pointer = ["/item", "/added/0/item", "/removed/0/item"]
+                    .into_iter()
+                    .find(|path| data.pointer(path).is_some_and(|card| card["id"] == item_id));
+                if let Some(path) = title_pointer {
+                    let card = data.pointer_mut(path).ok_or("event item")?;
+                    card["title"] = json!("(deleted item)");
+                    copies += 1;
+                } else if delete_board && data["board"]["id"] == board_id {
+                    data["board"]["name"] = json!("(deleted board)");
+                } else {
+                    continue;
+                }
+                row["data"] = json!(data.to_string());
+                row["redacted"] = json!(1);
+            }
+            assert_eq!(copies, 4);
+            let count = events.len();
+            let result = keyed_rows[0]["result"].as_str().ok_or("create result")?;
+            let mut result: serde_json::Value = serde_json::from_str(result)?;
+            result["item"]["title"] = json!("(deleted item)");
+            result["item"]["deleted"] = json!(true);
+            keyed_rows[0]["result"] = json!(result.to_string());
+            let mut notice = notice;
+            if delete_board {
+                notice["subject"] = json!("(deleted board)");
+                notice["body"] = json!("(deleted board)");
+            } else {
+                notice["body"] = json!(format!("Claims\n- old-source#{number} (deleted item)"));
+            }
+            keyed_rows[1]["result"] = json!(format!(
+                "hosted:{}",
+                json!({ "hosted_scope": {}, "payload": [notice] })
+            ));
+            inbox_rows[0]["data"] = json!(
+                json!({
+                    "data": { "message": notice }, "redacted": true,
+                })
+                .to_string()
+            );
+
+            let written = if delete_board {
+                rt.block_on(store.delete_board(&owner, source))?
+            } else {
+                rt.block_on(store.delete_item(&owner, item, false, false, Precondition::default()))?
+            };
+            let actual = rows("events", "seq")?;
+            assert_eq!(actual.len(), count + 2);
+            assert_eq!(&actual[..count], &events);
+            assert_eq!(written.events.len(), 2);
+            assert_eq!(actual[count]["kind"], "relations_changed");
+            assert_eq!(actual[count]["redacted"], 0);
+            let data: serde_json::Value =
+                serde_json::from_str(actual[count]["data"].as_str().ok_or("delete event data")?)?;
+            assert_eq!(data["removed"][0]["item"]["title"], "(deleted item)");
+            assert_eq!(actual[count]["seq"], json!(written.events[0].seq));
+            assert_eq!(
+                actual[count + 1]["kind"],
+                if delete_board {
+                    "board_deleted"
+                } else {
+                    "item_deleted"
+                }
+            );
+            assert_eq!(actual[count + 1]["redacted"], 0);
+            assert_eq!(actual[count + 1]["seq"], json!(written.events[1].seq));
+            assert_eq!(
+                rows("idempotency", "agent,key")?,
+                keyed_rows,
+                "keyed results"
+            );
+            assert_eq!(
+                rows("inbox_events", "recipient,seq")?,
+                inbox_rows,
+                "inbox events"
+            );
+        }
+        Ok(())
     }
 
     #[test]

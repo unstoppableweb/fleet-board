@@ -886,7 +886,8 @@ export class ItemStore {
     } else if (held !== null) {
       card = { ...card, dep_count: held.dep_count, open_deps: held.open_deps };
     }
-    const sameOwner = held !== null && card.owner !== undefined && held.owner?.id === card.owner.id;
+    const sameOwner = held !== null && card.owner !== undefined &&
+      held.owner?.id === card.owner.id && held.owner_assigned_at === card.owner_assigned_at;
     if (held === null || card.version > held.version) {
       // Counters are not part of the version: keep the freshest count.
       let next = this.milestones.reconcile(card, seq).card;

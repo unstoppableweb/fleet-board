@@ -221,12 +221,33 @@ enum Command {
 const SCRUBBED_ENV_MARKER: &str = "BOARDD_SCRUBBED_ENV";
 
 fn main() -> ExitCode {
+    // Before the restart below reads the environment, which can hold a
+    // database URL. `backend` and `migrate` set the flag again.
+    #[cfg(target_os = "linux")]
+    if names_postgres()
+        && let Err(error) = database::set_not_dumpable()
+    {
+        report(&format!("boardd: {error}"));
+        return ExitCode::from(error.code);
+    }
     // Before the runtime (or any other thread) starts: boardd must never hold
     // a fleet session credential, whoever starts it.
     if let Some(code) = restart_without_session_env() {
         return code;
     }
     serve()
+}
+
+/// Whether the arguments or `BOARD_STORE` name PostgreSQL, the command is
+/// `migrate`, or a database URL variable is set. A wrong yes only makes this
+/// process non-dumpable.
+#[cfg(target_os = "linux")]
+fn names_postgres() -> bool {
+    std::env::args_os()
+        .any(|arg| arg == "postgres" || arg == "--store=postgres" || arg == "migrate")
+        || std::env::var_os("BOARD_STORE").is_some_and(|value| value == "postgres")
+        || std::env::var_os("BOARD_DATABASE_URL").is_some()
+        || std::env::var_os("BOARD_DATABASE_OWNER_URL").is_some()
 }
 
 /// Starts the runtime without client credentials. Only fleet and Claude
@@ -556,18 +577,21 @@ impl KeptLock {
         let (stopped, stop) = tokio::sync::watch::channel(false);
         let mut watch = lock.lost();
         let monitor_fence = fence.clone();
-        let monitor_guard = Arc::clone(&discovery_guard);
         let monitor = tokio::spawn(async move {
             // Also covers a lock-thread panic (sender closed).
-            let _ = watch.wait_for(|ended| *ended).await;
-            {
-                let _g = monitor_guard
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if watch.wait_for(|ended| *ended).await.is_err() {
                 monitor_fence.trip();
             }
             arm_exit_failsafe();
-            tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
+            if monitor_fence.write_check_failed() {
+                tracing::error!(
+                    "daemon.workspace_lock_check_failed: the writer failed to verify the workspace lock"
+                );
+            } else {
+                tracing::error!(
+                    "daemon.workspace_lock_lost: the workspace lock was lost; stopping"
+                );
+            }
             let _ = stopped.send(true);
         });
         Self {

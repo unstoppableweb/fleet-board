@@ -113,6 +113,13 @@ the `rust` job (no server) skips it. Run it with the same variable:
 `BOARD_TEST_POSTGRES_URL=<connection> cargo test --locked -p boardd --test lifecycle -- --ignored boardd_migrate`
 (build `boardd` first). The `postgres` CI job runs it.
 
+The `postgres` CI job also runs the ignored
+`start_reports_an_untrusted_postgres_certificate` case in
+`crates/boardd/tests/lifecycle.rs`. The case checks that boardd reports an
+untrusted server certificate. It uses `BOARD_TEST_POSTGRES_TLS_URL` for
+the server URL and `BOARD_TEST_POSTGRES_WRONG_CA_FILE` for a CA file that
+did not sign the server certificate.
+
 No crate has a doc example, so every library sets `doctest = false`; a crate
 that gains one removes that line.
 

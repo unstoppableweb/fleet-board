@@ -828,7 +828,7 @@ expression: listed
           ]
         },
         "stale_for_secs": {
-          "description": "Only owned items whose activity is older than this many seconds.",
+          "description": "Only owned items whose later assignment or activity time is older than this many seconds.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -1052,7 +1052,7 @@ expression: listed
           ]
         },
         "stale_for_secs": {
-          "description": "Only owned items whose activity is older than this many seconds.",
+          "description": "Only owned items whose later assignment or activity time is older than this many seconds.",
           "format": "uint64",
           "minimum": 0,
           "type": [

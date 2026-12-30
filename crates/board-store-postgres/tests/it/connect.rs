@@ -376,12 +376,19 @@ fn connect_with(raw: &str, ca: Option<&PathBuf>) -> Result<(), Failed> {
     }
     let result = endpoint
         .migrate(&schema)
-        .map_err(|_| Failed::Connect(endpoint.last_failure()))
+        .map_err(|error| {
+            // The error text is fixed: it holds no part of the URL.
+            eprintln!("migrate failed: {error}");
+            Failed::Connect(endpoint.last_failure())
+        })
         .and_then(|_| {
             endpoint
                 .open_runtime(&schema, None)
                 .map(drop)
-                .map_err(|_| Failed::Open)
+                .map_err(|error| {
+                    eprintln!("open failed: {error}");
+                    Failed::Open
+                })
         });
     if let Some(plain) = plain.as_mut() {
         let _ = plain.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"));

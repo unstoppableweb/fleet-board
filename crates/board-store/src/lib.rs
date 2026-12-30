@@ -305,12 +305,32 @@ pub struct Snapshot<T> {
     pub cursor: Cursor,
 }
 
-/// Returns the authenticated agent that owns a favorite request.
-pub fn favorite_owner(actor: &ActorRef) -> Result<AgentId, StoreError> {
+/// Returns the authenticated agent for a self-only request.
+pub fn personal_owner(actor: &ActorRef) -> Result<AgentId, StoreError> {
     match actor {
         ActorRef::Agent { agent, .. } => Ok(agent.id),
         _ => Err(StoreError::Unauthorized),
     }
+}
+
+/// Bounds a whole-list write to the web tree's inventory limit.
+pub fn validate_board_order(ids: &[BoardId]) -> Result<(), StoreError> {
+    if ids.len() > 10_000 || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+        return Err(StoreError::Invalid(
+            "expected at most 10000 distinct board IDs".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the revision before changing the order, even for identical input.
+pub fn board_order_revision(current: i64, expected: i64, same: bool) -> Result<i64, StoreError> {
+    if current != expected {
+        return Err(ConflictReason::BoardOrderChanged.into());
+    }
+    current
+        .checked_add(i64::from(!same))
+        .ok_or_else(|| StoreError::Internal("board order revision exhausted".into()))
 }
 
 /// The caller's visible favorites in item ID order.
@@ -1272,6 +1292,29 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Whether the store supports private favorites.
     fn supports_favorites(&self) -> bool {
         false
+    }
+
+    /// Whether the store saves a private board order.
+    fn supports_board_order(&self) -> bool {
+        false
+    }
+
+    /// Read the authenticated viewer's order with unreadable boards removed.
+    async fn get_board_order(
+        &self,
+        _actor: &ActorRef,
+    ) -> Result<board_core::board::BoardOrder, StoreError> {
+        Err(StoreError::Unsupported("personal board order"))
+    }
+
+    /// Replace the caller's order at the expected revision. Return the saved revision.
+    async fn set_board_order(
+        &self,
+        _ctx: &WriteCtx,
+        _ids: Vec<BoardId>,
+        _if_revision: i64,
+    ) -> Result<Written<i64>, StoreError> {
+        Err(StoreError::Unsupported("personal board order"))
     }
 
     /// Add a readable task or project to the caller's favorites.

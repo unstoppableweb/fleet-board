@@ -10,6 +10,7 @@
 import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX, type Setter } from "solid-js";
 import { reloadOnAccessEnd } from "../accessEnd";
 import { Button } from "../ui/Button";
+import { SelectTrigger } from "../ui/Select";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
 import { errorCode, errorReason, newIdempotencyKey, type ApiClient } from "../api/client";
 import { allowsBoardSelfJoin, boardMembershipGuidance, hasDeleteBoard } from "../features";
@@ -195,6 +196,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   const [anchor, setAnchor] = createSignal<HTMLElement>();
   const [hexError, setHexError] = createSignal(false);
   let appearanceTrigger: HTMLButtonElement;
+  let saveButton: HTMLButtonElement;
   const offered = canSetAppearance(props.client.manifest?.features);
   const { store } = ctx;
   const readyToSave = () => {
@@ -241,7 +243,8 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     // The picker is portaled outside the settings form's edit listeners.
     noteEdit();
     setSaved(false);
-    setDraft(sameAppearance(current, { ...current, ...next }) ? undefined : { base: edit?.base ?? current, patch: next });
+    const preview = setDraft(sameAppearance(current, { ...current, ...next }) ? undefined : { base: edit?.base ?? current, patch: next });
+    return () => { if (draft() === preview && !ctx.lost()) setDraft(edit); };
   };
   const held = (): "any" | "owner" => (props.board().move_policy === "owner" ? "owner" : "any");
   const heldScale = (): Scale => scaleOf(props.board().estimate_scale) as Scale;
@@ -408,6 +411,12 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
                 {(opener) => {
                   const events = new AbortController();
                   const { signal } = events;
+                  document.addEventListener("pointerdown", (event) => {
+                    if (saveButton?.disabled && event.target instanceof Node && saveButton.contains(event.target)) {
+                      event.preventDefault();
+                      event.stopImmediatePropagation();
+                    }
+                  }, { capture: true, signal });
                   document.addEventListener("focusin", ({ target }) => {
                     if (target instanceof Element && target !== opener && !target.closest(".appearance-picker,.lazy-error")) closePicker();
                   }, { signal });
@@ -440,16 +449,21 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
             <span class="spacer" />
             <Show when={!conflict()} fallback={<>
               <Button size="sm" disabled={busy()} onClick={discardAppearance}>Use current</Button>
-              <Button variant="primary" size="sm" disabled={!canOpen()} onClick={() => save(true)}>Save mine</Button>
+              <Button ref={(el) => { saveButton = el; }} variant="primary" size="sm" disabled={hexError() || !canOpen()} onClick={() => save(true)}>Save mine</Button>
             </>}>
               <Show when={draft()}>
                 <Button size="sm" disabled={busy()} onClick={() => { discardAppearance(); appearanceTrigger?.focus(); }}>Cancel</Button>
               </Show>
-              <Button variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || hexError() || !readyToSave() || !dirty()}>
+              <Button ref={(el) => { saveButton = el; }} variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || hexError() || !readyToSave() || !dirty()}>
                 {busy() ? "Saving…" : "Save"}
               </Button>
             </Show>
           </div>
+        </Show>
+        <Show when={error() !== null && !confirming()}>
+          <p class="notice error" role="alert" data-testid="general-error">
+            {redactText(error() ?? "")}
+          </p>
         </Show>
       </form>
       <div class="settings-group" data-testid="general-slug">
@@ -471,11 +485,6 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
           </Show>
         </div>
       </div>
-      <Show when={error() !== null && !confirming()}>
-        <p class="notice error" role="alert" data-testid="general-error">
-          {redactText(error() ?? "")}
-        </p>
-      </Show>
       <Show when={confirming()}>
         <Confirm
           title={`Rename the slug to “${newSlug()}”?`}
@@ -574,6 +583,8 @@ function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; control
   );
 }
 
+const AddMemberPicker = lazyPanel(() => import("./properties/MemberPicker").then((m) => m.BoardMemberPicker), "the member picker");
+
 function Members(props: {
   ctx: SettingsCtx;
   rpc: ApiClient["rpc"];
@@ -599,14 +610,22 @@ function Members(props: {
   // The picker's agents: read once, when an admin opens the section.
   const [agents] = createResource(() => (props.admin !== null && props.ctx.editable() ? props.admin : false), (admin) => admin.agents().catch(() => []));
   /** Active agents that are not members (as loaded). */
-  const candidates = (): Agent[] => {
+  const candidates = createMemo(() => {
     props.tick();
-    return (agents() ?? []).filter((agent) => agent.state === "active" && !props.list.rows.some((row) => row.agent.id === agent.id));
-  };
+    const members = new Set(props.list.rows.map((row) => row.agent.id));
+    return (agents() ?? []).filter((agent) => agent.state === "active" && !members.has(agent.id));
+  });
+  const chosen = createMemo(() => candidates().find((agent) => agent.id === adding()));
+  const label = createMemo(() => {
+    const agent = chosen();
+    return agent && agentLabel(agent);
+  });
+  createEffect(() => { if (adding() && !chosen()) setAdding(""); });
   const add = async (): Promise<void> => {
-    const agent = adding();
+    const agent = chosen()?.id;
+    const role = addRole();
     const admin = props.admin;
-    if (agent === "" || busy() !== null || admin === null) return;
+    if (agent === undefined || busy() !== null || admin === null) return;
     setBusy(agent);
     setError(null);
     try {
@@ -618,7 +637,7 @@ function Members(props: {
         return;
       }
       // A member is added without a role: the daemon's default never demotes.
-      const result = await props.ctx.write(`add:${agent}`, "add_member", { board: props.ctx.board(), agent, ...(addRole() === "admin" ? { role: "admin" as const } : {}) }, setError);
+      const result = await props.ctx.write(`add:${agent}`, "add_member", { board: props.ctx.board(), agent, ...(role === "admin" ? { role } : {}) }, setError);
       if (result === undefined) return;
       if (props.ctx.accept(result)) props.list.applyMember(result.member, result.cursor);
       // Only the choice that was sent is cleared.
@@ -741,15 +760,35 @@ function Members(props: {
               void add();
             }}
           >
-            <select class="settings-add-agent" data-testid="member-add-agent" aria-label="Agent to add" value={adding()} onChange={(e) => setAdding(e.currentTarget.value)}>
-              <option value="">{agents.loading ? "Loading agents…" : "Choose an agent"}</option>
-              <For each={candidates()}>{(agent) => <option value={agent.id}>{agentLabel(agent)}</option>}</For>
-            </select>
+            <div class="settings-add-agent">
+              <SelectTrigger label="Agent to add" hideLabel testid="member-add-agent"
+                value={label()} placeholder={agents.loading ? "Loading agents…" : "Choose an agent"}
+                menu={(state) => {
+                  createEffect(() => {
+                    if (!state.open) return;
+                    // Until the menu loads, focus is still on the trigger.
+                    const anchor = state.returnFocus?.();
+                    const escape = (event: KeyboardEvent): void => {
+                      if (event.key !== "Escape" || event.defaultPrevented || isComposing(event)) return;
+                      event.preventDefault();
+                      state.onOpenChange(false);
+                    };
+                    anchor?.addEventListener("keydown", escape);
+                    onCleanup(() => anchor?.removeEventListener("keydown", escape));
+                  });
+                  return <Show when={state.open}>
+                    <AddMemberPicker {...state} agents={candidates()} ready={agents() !== undefined} self={null}
+                      emptyText={agents.loading ? "Loading agents…" : undefined}
+                      presence={props.presence} selected={adding() ? [adding()] : []} optionTestid="member-add-option"
+                      onPick={(id) => { if (id !== null) setAdding(id); }} />
+                  </Show>;
+                }} />
+            </div>
             <select class="settings-role" data-testid="member-add-role" aria-label="Role" value={addRole()} onChange={(e) => setAddRole(e.currentTarget.value === "admin" ? "admin" : "member")}>
               <option value="member">member</option>
               <option value="admin">admin</option>
             </select>
-            <Button variant="primary" size="sm" type="submit" testid="member-add" disabled={adding() === "" || busy() !== null}>
+            <Button variant="primary" size="sm" type="submit" testid="member-add" disabled={!chosen() || busy() !== null}>
               Add member
             </Button>
           </form>

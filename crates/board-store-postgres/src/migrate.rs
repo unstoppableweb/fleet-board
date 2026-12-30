@@ -73,12 +73,15 @@ const PROJECT_MILESTONES_SQL: &str = include_str!("../migrations/0014_project_mi
 const PROJECT_MILESTONES_VERSION: i64 = 14;
 const PROJECT_APPEARANCE_SQL: &str = include_str!("../migrations/0015_project_appearance.sql");
 const PROJECT_APPEARANCE_VERSION: i64 = 15;
+const OWNER_ASSIGNMENT_SQL: &str = include_str!("../migrations/0016_owner_assignment.sql");
+const OWNER_ASSIGNMENT_VERSION: i64 = 16;
+const BOARD_ORDER_SQL: &str = include_str!("../migrations/0017_board_order.sql");
 
 /// Events that one scope backfill step reads.
 const EVENT_SCOPE_BATCH: usize = 1000;
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = PROJECT_APPEARANCE_VERSION;
+pub const CURRENT_VERSION: i64 = 17;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -1615,6 +1618,18 @@ trigger|project_milestones|project_milestones_project_insert|7||O|guard_mileston
 trigger|project_milestones|project_milestones_project_update|19|2|O|guard_milestone|true|true
 ";
 
+const BOARD_ORDER_FACTS: &str = "\
+column|agent_board_order|1|agent_id|text|true||||pg_catalog.C
+column|agent_board_order|2|revision|bigint|true||||
+column|agent_board_order|3|ids|text|true||||pg_catalog.C
+constraint|agent_board_order|agent_board_order_agent_id_fkey|f|{1}|true|false|false||agents|true|{1}|a|c|s
+constraint|agent_board_order|agent_board_order_pkey|p|{1}|true|false|false|||||||
+fk_triggers|agent_board_order|agent_board_order_agent_id_fkey|4|true
+index|agent_board_order|agent_board_order_pkey|btree|true|true|true|1|0||
+index key|agent_board_order|agent_board_order_pkey|1|pg_catalog.C|pg_catalog|text_ops
+table|agent_board_order|r|p|false|false
+";
+
 pub(crate) const SCHEMA_FACTS: &[&str] = &[
     V1_FACTS,
     V2_FACTS,
@@ -1627,6 +1642,7 @@ pub(crate) const SCHEMA_FACTS: &[&str] = &[
     ITEM_WAITS_FACTS,
     EVENT_SCOPE_FACTS,
     PROJECT_MILESTONES_FACTS,
+    BOARD_ORDER_FACTS,
 ];
 
 /// Verifies that `items_title_trgm` is a live GIN index backed by
@@ -2120,6 +2136,12 @@ fn migrate_on(
         if version < PROJECT_APPEARANCE_VERSION {
             transaction.batch_execute(&workspace_sql(PROJECT_APPEARANCE_SQL, schema))?;
         }
+        if version < OWNER_ASSIGNMENT_VERSION {
+            transaction.batch_execute(&workspace_sql(OWNER_ASSIGNMENT_SQL, schema))?;
+        }
+        if version < 17 {
+            transaction.batch_execute(&workspace_sql(BOARD_ORDER_SQL, schema))?;
+        }
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
         if version >= 1 {
             transaction.batch_execute("SET LOCAL log_parameter_max_length_on_error = 0")?;
@@ -2529,7 +2551,8 @@ pub(crate) fn verify_schema(
     version: &str,
     meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
-    let milestones = matches!(version, "14" | "15");
+    let assignments = matches!(version, "16" | "17");
+    let milestones = matches!(version, "14" | "15") || assignments;
     let title_fold = milestones || matches!(version, "12" | "13");
     let trgm = title_fold || version == TRGM_VERSION.to_string();
     let scope = trgm || version == EVENT_SCOPE_VERSION.to_string();
@@ -2545,11 +2568,15 @@ pub(crate) fn verify_schema(
         "7" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..7]),
         "8" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..8]),
         "9" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..9]),
-        _ if milestones => (V4_CATALOG_FACTS, SCHEMA_FACTS),
+        "17" => (V4_CATALOG_FACTS, SCHEMA_FACTS),
+        _ if milestones => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..11]),
         _ if scope => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..10]),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let mut rows = transaction.query(query, &[&schema])?;
+    if version == "17" {
+        rows.extend(transaction.query(catalog_facts!("'agent_board_order'"), &[&schema])?);
+    }
     if milestones {
         rows.extend(transaction.query(catalog_facts!("'project_milestones'"), &[&schema])?);
         let body = PROJECT_MILESTONES_SQL
@@ -2655,11 +2682,22 @@ pub(crate) fn verify_schema(
     } else {
         String::new()
     };
+    if assignments
+        && let Some(row) = actual.iter_mut().find(|r| {
+            r.get(..4).is_some_and(|p| {
+                p[0] == "column"
+                    && p[1] == "items"
+                    && p[3] == "owner_assigned_at"
+                    && p[2].parse::<i16>().is_ok_and(|n| n >= 42)
+            })
+        })
+    {
+        row[2] = "42".into();
+    }
     let mut expected: Vec<Vec<&str>> = facts
         .iter()
-        .enumerate()
-        .flat_map(|(i, f)| {
-            if milestones && i + 1 == facts.len() {
+        .flat_map(|f| {
+            if *f == PROJECT_MILESTONES_FACTS {
                 m_facts.as_str()
             } else {
                 *f
@@ -2667,6 +2705,7 @@ pub(crate) fn verify_schema(
             .trim()
             .lines()
         })
+        .chain(assignments.then_some("column|items|42|owner_assigned_at|bigint|false||||"))
         .map(|line| line.split('|').collect())
         .collect();
     actual.sort_unstable();
@@ -2688,6 +2727,8 @@ pub(crate) fn verify_schema(
         &[&VERSION_KEY, &meta_oid],
     )?;
     let sqlite_schema = match version {
+        "17" => "54",
+        "16" => "53",
         "15" => "52",
         "14" => "51",
         "13" => "50",

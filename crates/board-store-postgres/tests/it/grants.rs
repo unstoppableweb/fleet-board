@@ -16,6 +16,7 @@ schema USAGE
 default-sequence SELECT USAGE
 sequence:deliveries_seq_seq SELECT USAGE
 sequence:messages_seq_seq SELECT USAGE
+table:agent_board_order SELECT INSERT UPDATE
 table:agents SELECT INSERT UPDATE
 table:attachments SELECT INSERT UPDATE DELETE
 table:blob_erasure_sources SELECT INSERT

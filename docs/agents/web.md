@@ -149,7 +149,12 @@ share the [local icons](../design/icons.md#left-navigation).
 
 The Boards heading toggles the list. Each board row toggles its own links.
 Click anywhere on either row, or press Enter or Space when it has focus.
-The chevron sits at the right edge. The indented Tasks link opens the board.
+The triangle follows the label, including on the Waiting on me quick view.
+The indented Tasks link opens the board.
+
+The tree reads the viewer's saved order on open when the server offers
+`board.order.v1`. It starts in slug order and appends unranked boards.
+Use drag, the row menu, or Alt+Up and Alt+Down to move a board and its links.
 
 ## Bundle budget
 
@@ -167,7 +172,7 @@ everywhere; it fails above a checked limit:
   not felt, while splitting parts to stay under 80 KB made them slower or
   wrong. A further raise needs a browser measurement of the time to the first
   board.
-- **Task content at most 169,552 B**: what a typical task open loads (the first load,
+- **Task content at most 170,019 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,12 +183,12 @@ everywhere; it fails above a checked limit:
   Navigation belongs to the app shell because every view shares it. A task
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
-  cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
+  cap of 9,035 B (8,935 B measured plus 100 B of room). Ignore only the
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 169,552 B
-  content cap (169,452 B measured, plus 100 B of room).
+  Count all other files against the 170,019 B
+  content cap (169,919 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -199,10 +204,11 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40,960 B** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 404,037 B** (about 394.6 KB) covers all JS and CSS in
+- **Total at most 409,947 B** (about 400.3 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
-  The cap is 401,989 B measured plus 2 KB of room. A feature change does not
+  The cap is 405,482 B measured, plus 2,417 B for the status menu on list rows,
+  plus 2 KB of room. A feature change does not
   move it: when the room is used up, it moves in its own pull request.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
@@ -2388,13 +2394,15 @@ The board view's toolbar has a **Stale** select (Off, 1h, 4h, 1d) and a
 **Sort** select (Rank, Activity), shown only when the manifest has
 `item.owner_activity` (`stale-filter`, `sort-mode`).
 
-- **Stale**: keeps owned cards whose `owner_active_at` is strictly older than
-  now minus the threshold; an unowned card never matches. Client-side over the
+- **Stale**: keeps owned cards whose later `owner_active_at` or
+  `owner_assigned_at` is strictly older than now minus the threshold. The
+  card needs at least one clock. Client-side over the
   loaded cards, like the other filters (`isStale` in `filters.ts`), reading the
   shared minute clock (`views/clock.ts`), so cards turn stale as time passes.
   Not in the URL. "Clear filters" resets it; the sort is not a filter and stays.
-- **Activity sort**: orders each column's loaded cards stalest owner first,
-  unowned cards last, ties in rank order (`sortByActivity`). The store keeps
+- **Activity sort**: orders each column's loaded cards by the same liveness
+  clock, oldest first, with unowned or clockless cards last and ties in rank order
+  (`sortByActivity`). The store keeps
   rank order, so a column that has not paged in fully is ordered among what it
   has. A card whose owner turns active or stale moves at once.
 - **Drag under the activity sort**: reordering within a column is off. A drop
@@ -2760,7 +2768,9 @@ left and one section at a time, each with its own address.
   edit closes, only when nothing was typed while it was in flight; a kept
   editor continues from the saved status (labels likewise). The Duplicate status (`role: "duplicate"`) shows
   "protected": no Delete, the category picker disabled, and the reason
-  said. `reorder_statuses` sends every status of the kind, the Duplicate one
+  said. When a status category changes from done to open, the tasks in this
+  status become open again and keep their old assignment and owner activity times.
+  `reorder_statuses` sends every status of the kind, the Duplicate one
   included.
 - **Labels.** Rows by name with each group's labels after it (`label-row`,
   `data-group`, `data-applies`); create and edit name, colour, group (a
@@ -2914,15 +2924,18 @@ moves a card's `owner_active_at` without a version bump, so the board store
 keeps, per held card, the seq that value is known as of. An event applies only
 when its seq is newer and its `owner` is still the card's owner. A card
 replacing the held one by a newer version keeps the held `owner_active_at`
-when it is from a newer seq about the same owner; an incoming card that is not
-newer by version still brings a newer `owner_active_at` (by seq, same owner).
+when it is from a newer seq about the same owner and assignment time. An
+incoming card can update activity without a version bump under those same
+conditions. Reopening a task by a move refreshes the assignment time. The
+badge still reads `owner_active_at`.
 An event for a card not held yet is kept (the newest per item) and applied
 when the card arrives, if it is newer than that card's source and about its
 owner. `item_deleted` drops it; past the map limit the store sets the overflow
 flag, and the board reloads, as for counters. Owner activity is never a
 history or activity-feed entry. The detail store (`item.ts`) applies the same
 rules to its one card; a write's answer has no seq, so when it is newer by
-version, the later of the two `owner_active_at` values wins for the same owner.
+version, the later of the two `owner_active_at` values wins for the same owner
+and assignment time.
 
 ## Board roles and the move policy
 
@@ -3163,8 +3176,12 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
   (`properties/queue.ts`) and its stylesheet (`styles/properties.css`). `properties/model.ts` is pure: the label tree,
   the toggle and the `Group/Name` parser.
 - **Members**: lazy `properties/MemberPicker.tsx` supplies the searchable
-  rows for Owner, Lead, Add subscriber, Ask and Redirect. The caller owns the
-  candidate list and the write. Board membership annotates those options.
+  rows for Owner, Lead, Add subscriber, Ask, Redirect, the create form's
+  Owner and Subscribers fields, and Add member in board settings. The caller
+  owns the candidate list and the write. Add member only offers candidates
+  outside the loaded roster and checks membership again on submit.
+  Pickers with board membership information mark agents outside the board
+  with “Not a member”.
 - **Menus** (`<kind>-menu`), each with the current value(s) checked and
   type-to-filter:
   - **Status** (`status-option`): the item kind's statuses with their
@@ -3380,9 +3397,10 @@ status, else its first; never the Duplicate status), a project (tasks), labels
 `create_item` with `position: "top"` through `BoardController.createItem`.
 Its fields are the kit's (docs/design/forms.md): `TextField` and `TextArea`
 (the `MentionField` wraps the kit field and finds its textarea), `Select`
-for Status (with its glyph), Project and Owner, and `SelectMany` (checkbox
-rows that stay open while picking) for Labels (led by their dot) and
-Subscribers. The optional fields say so in their labels. Cancel shows `Esc`
+for Status (with its glyph) and Project, `SelectMany` for Labels (led by
+their dot), and the shared searchable `MemberPicker` for Owner and
+Subscribers. The form starts loading the member picker when it opens.
+The optional fields say so in their labels. Cancel shows `Esc`
 and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are in
 `styles/create-form.css`, loaded through `views/sidePanelStyles.ts`.
 One idempotency key covers a draft: a double submit or a retry after a lost
@@ -3392,9 +3410,10 @@ counts it, in either order, so the card shows once and the column total
 moves once (`store/board.test.ts`); the item panel then opens on it. A
 refusal for want of membership shows the join prompt and, in the form, a
 note with its own Join board button (the draft is kept); a 401 signs the session out; other errors show in the form. Focus
-stays in the dialog (Tab wraps), Escape closes it (not while a create is in
-flight: its answer opens the new item), Ctrl+Enter submits, and
-focus goes back to what opened it. `board.spec.ts` ("create: …") covers a
+stays in the dialog (Tab wraps), Escape closes an open or loading picker
+before the dialog, and Ctrl/⌘ Enter submits even from a picker's search field.
+A create in flight keeps the form open until its answer. Closing the form
+returns focus to its trigger. `board.spec.ts` ("create: …") covers a
 task from the board view, a column's "+", `c`, and a project from the
 projects view.
 

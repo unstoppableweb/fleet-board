@@ -43,7 +43,7 @@ at the call site, or an inline style.
 The rail and phone drawer share the local SVG components in `src/ui/icons.tsx`.
 The three board destination drawings load with `src/views/LeftNav.tsx`.
 The drawings use the repository's MIT license. Destination icons use a
-16 × 16 view box, a 1.4 stroke and `--fg-secondary`.
+16 × 16 view box, a 1.4 stroke and the row's text color.
 
 Inbox uses a tray, My tasks a person with a check, Waiting on me a clock,
 and All tasks stacked lists. Favorites uses a star and Find PR uses a
@@ -51,8 +51,9 @@ magnifier. Within a board, Tasks uses a checklist, Projects a box, and
 Settings a gear. Preferences uses sliders, My Activity a pulse on the
 identity button, and sign-in help an arrow into a door.
 
-The Boards heading and board rows put their chevron at the right edge.
-Use the full row to toggle each disclosure. Only the chevron rotates.
+The Boards heading and board rows use a small filled triangle after the
+label. The Waiting on me quick view uses the same triangle. It points
+right when closed and down when open.
 Tasks, Projects and Settings have a 12 px inset under their board row.
 
 ## Board identity

@@ -521,6 +521,7 @@ fn item_card() -> ItemCard {
         status_changed_at: Timestamp(1_800_000_000_000),
         claimed_at: Some(Timestamp(1_799_999_950_000)),
         owner_active_at: Some(Timestamp(1_799_999_950_000)),
+        owner_assigned_at: None,
         completed_at: None,
         deleted: false,
     }
@@ -996,6 +997,11 @@ fn requests() -> Vec<Request> {
             item: None,
             limit: Some(1),
             after: Some(PageToken(project_id().to_string())),
+        })),
+        request(RequestBody::GetBoardOrder(GetBoardOrderParams {})),
+        request(RequestBody::SetBoardOrder(SetBoardOrderParams {
+            ids: vec![board_id()],
+            if_revision: 2,
         })),
         request(RequestBody::ResolveItems(ResolveItemsParams {
             refs: vec![
@@ -1552,6 +1558,7 @@ fn event_envelopes() -> Vec<EventEnvelope> {
         owner: None,
         claimed_at: None,
         owner_active_at: None,
+        owner_assigned_at: None,
         ..card.clone()
     };
     let label_snapshot = LabelSnapshot {
@@ -1865,7 +1872,10 @@ fn event_envelopes() -> Vec<EventEnvelope> {
             dependency_recount_boards: Vec::new(),
         },
         EventBody::ItemMoved {
-            item: card.clone(),
+            item: ItemCard {
+                owner_assigned_at: card.claimed_at,
+                ..card.clone()
+            },
             from_status: queued_status_id(),
             reason: MoveReason::Move,
             message: Some("PR opened".parse().unwrap()),
@@ -2613,6 +2623,14 @@ fn results() -> Vec<(String, Value)> {
                 inbox_cursor: private_cursor,
             }),
         ),
+        (
+            "get_board_order",
+            round_trip(&board_core::board::BoardOrder {
+                ids: vec![board_id()],
+                revision: 2,
+            }),
+        ),
+        ("set_board_order", round_trip(&BoardOrderSaved { revision: 3 })),
         (
             "resolve_items",
             serde_json::to_value(ResolveItemsResult {
@@ -3607,6 +3625,7 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
             "board_appearance_mismatch",
             ConflictReason::BoardAppearanceMismatch,
         ),
+        ("board_order_changed", ConflictReason::BoardOrderChanged),
         (
             "status_mismatch",
             ConflictReason::StatusMismatch {
@@ -4305,14 +4324,19 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         .as_object_mut()
         .unwrap()
         .remove("duplicate_of");
+    historical["data"]["item"]
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_assigned_at");
     let historical: EventEnvelope = serde_json::from_value(historical).unwrap();
     assert!(matches!(
         historical.body().unwrap(),
         Some(EventBody::ItemMoved {
+            item,
             reason: MoveReason::Move,
             cleared_relation: None,
             ..
-        })
+        }) if item.owner_assigned_at.is_none()
     ));
 
     let mut error_values = [
@@ -4759,6 +4783,7 @@ fn request_mutation_classification_is_consistent() {
         "create_item",
         "favorite",
         "unfavorite",
+        "set_board_order",
         "update_item",
         "move_item",
         "move_item_board",

@@ -5206,6 +5206,10 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
     for (name, key, bytes) in [
         ("a.txt", None, b"alpha".as_slice()),
         ("b.txt", Some("upload-key"), b"beta".as_slice()),
+        ("empty-keyed.txt", Some("empty-upload-key"), b"".as_slice()),
+        ("empty.txt", None, b"".as_slice()),
+        // The proxy sends the reply head and a cut body for this name.
+        ("cut-empty.txt", None, b"".as_slice()),
     ] {
         let source = files.path().join(name);
         fs::write(&source, bytes)?;
@@ -5216,13 +5220,16 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
         }
         let proxy = TestProxy::start(board.home.path(), ProxyMode::UploadWithoutReply)?;
         let out = board.cli().run(&args)?;
-        assert_eq!(out.status.code(), Some(9));
         assert_eq!(proxy.uploaded_bytes(), bytes.len());
         drop(proxy);
         let result = serde_json::from_slice::<Value>(&out.stdout)?;
         let error = &result["failed"][0]["error"];
+        assert_eq!(
+            (out.status.code(), &error["retryable"]),
+            (Some(9), &json!(key.is_some())),
+            "{name}: {error}"
+        );
         assert_eq!(error["code"], "timeout");
-        assert_eq!(error["retryable"], key.is_some());
         assert_eq!(error["details"]["outcome"], "unknown");
 
         let listed = board.json(&["-b", "web", "attach", "list", item_id])?;
@@ -9116,7 +9123,8 @@ impl TestProxy {
         } else {
             None
         };
-        let uploaded = Arc::new(AtomicUsize::new(0));
+        // Zero bytes also indicate a completed upload.
+        let uploaded = Arc::new(AtomicUsize::new(usize::MAX));
         let stop = Arc::new(AtomicBool::new(false));
         let accept = thread::spawn({
             let stop = Arc::clone(&stop);
@@ -9246,6 +9254,9 @@ fn upload_without_reply(
         return Err(Error::other("expected an upload success reply"));
     }
     uploaded.store(length, Ordering::SeqCst);
+    if String::from_utf8_lossy(&head).contains("cut-empty") {
+        client.write_all(b"HTTP/1.1 201 Created\r\ncontent-length: 64\r\n\r\n{")?;
+    }
     Ok(())
 }
 
@@ -10529,6 +10540,27 @@ fn task_query_json_golden_list_parity_and_exit_codes() -> Result<()> {
             "{plain}"
         );
         let future_filter = format!("label:bug{FUTURE_TERM}");
+        for args in [
+            &["-b", "web", "filter", "parse", &future_filter][..],
+            &["-b", "web", "task", "query", &future_filter, "--explain"],
+        ] {
+            let parsed = board.json(args)?;
+            assert_eq!(parsed["canonical"], future_filter);
+            assert_eq!(
+                parsed["filter"]["all"][1],
+                json!({"field": "future", "op": "is", "values": ["x"]})
+            );
+            assert!(parsed["resolved"].is_object(), "{parsed}");
+            let text = human(args)?;
+            assert!(
+                text.contains(&format!("filter: {future_filter}\n")),
+                "{text}"
+            );
+            assert!(
+                text.contains("scope: names resolved on the given boards"),
+                "{text}"
+            );
+        }
         let future = board.json(&["-b", "web", "task", "query", &future_filter])?;
         assert_eq!(ids(&future), ids(&bug), "{future}");
         assert_eq!(future["filter"]["canonical"], future_filter, "{future}");
@@ -10609,6 +10641,8 @@ fn task_query_json_golden_list_parity_and_exit_codes() -> Result<()> {
         let future_filter = format!("label:bug{FUTURE_TERM}");
         for args in [
             vec!["-b", "web", "task", "query", future_filter.as_str()],
+            vec!["-b", "web", "filter", "parse", &future_filter],
+            vec!["-b", "web", "task", "query", &future_filter, "--explain"],
             vec![
                 "-b",
                 "web",

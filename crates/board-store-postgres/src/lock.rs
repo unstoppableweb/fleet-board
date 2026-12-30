@@ -30,12 +30,12 @@
 use std::{
     fmt,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use sha2::{Digest, Sha256};
@@ -51,11 +51,12 @@ use crate::{
     },
 };
 
-/// The PID and advisory key of the workspace lock session.
+/// The PID, backend start time, and advisory key of the workspace lock session.
 /// Carried by the write fence when a workspace lock is paired
 /// with the store; absent for direct-open stores.
 pub(crate) struct LockIdentity {
     pub(crate) pid: i32,
+    pub(crate) backend_start: SystemTime,
     pub(crate) key: i64,
 }
 
@@ -223,6 +224,7 @@ impl fmt::Debug for WriteFence {
 
 struct ArmState {
     tripped: bool,
+    write_check_failed: bool,
     arm: Option<mpsc::Sender<()>>,
 }
 
@@ -231,6 +233,9 @@ struct WriteFenceInner {
     notify: tokio::sync::watch::Sender<bool>,
     arm_state: Mutex<ArmState>,
     identity: Option<LockIdentity>,
+    discovery_guard: Arc<Mutex<()>>,
+    // The lock thread owns the sender. Its exit closes the watch.
+    lock_signal: Weak<watch::Sender<bool>>,
     #[cfg(feature = "pg-tests")]
     barrier: Mutex<Option<BarrierSlot>>,
     /// Pauses a write after its lock check and before the last local
@@ -246,19 +251,25 @@ impl WriteFence {
     /// Creates an untripped write fence.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_identity(None)
+        Self::with_identity(None, Weak::new())
     }
 
-    pub(crate) fn with_identity(identity: Option<LockIdentity>) -> Self {
+    pub(crate) fn with_identity(
+        identity: Option<LockIdentity>,
+        lock_signal: Weak<watch::Sender<bool>>,
+    ) -> Self {
         let (notify, _) = tokio::sync::watch::channel(false);
         Self(Arc::new(WriteFenceInner {
             tripped: AtomicBool::new(false),
             notify,
             arm_state: Mutex::new(ArmState {
                 tripped: false,
+                write_check_failed: false,
                 arm: None,
             }),
             identity,
+            discovery_guard: Arc::default(),
+            lock_signal,
             #[cfg(feature = "pg-tests")]
             barrier: Mutex::new(None),
             #[cfg(feature = "pg-tests")]
@@ -294,7 +305,29 @@ impl WriteFence {
     /// the first call does this: a second call changes nothing and
     /// sends nothing.
     pub fn trip(&self) {
+        self.trip_inner(false);
+    }
+
+    pub(crate) fn trip_from_writer(&self) {
+        self.trip_inner(true);
+    }
+
+    /// Returns true if the writer's lock check tripped the fence.
+    pub fn write_check_failed(&self) -> bool {
+        self.0
+            .arm_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_check_failed
+    }
+
+    fn trip_inner(&self, write_check_failed: bool) {
         let arm = {
+            let _guard = self
+                .0
+                .discovery_guard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let mut state = self
                 .0
                 .arm_state
@@ -304,12 +337,16 @@ impl WriteFence {
                 return;
             }
             state.tripped = true;
+            state.write_check_failed = write_check_failed;
             self.0.tripped.store(true, Ordering::SeqCst);
             self.0.notify.send_replace(true);
             state.arm.clone()
         };
         if let Some(tx) = arm {
             let _ = tx.send(());
+        }
+        if let Some(signal) = self.0.lock_signal.upgrade() {
+            signal.send_replace(true);
         }
     }
 
@@ -395,8 +432,6 @@ pub struct WorkspaceLock {
     gone: watch::Receiver<bool>,
     /// The fence shared with the store opened on this lock.
     fence: WriteFence,
-    /// Serializes lock-loss fence trip against discovery commit.
-    discovery_guard: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for WorkspaceLock {
@@ -414,7 +449,7 @@ impl WorkspaceLock {
     /// Serializes lock-loss fence trip against discovery commit.
     #[must_use]
     pub fn discovery_guard(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.discovery_guard)
+        Arc::clone(&self.fence.0.discovery_guard)
     }
 
     /// Arms `arm` to fire on lock loss; fires immediately if already gone.
@@ -448,7 +483,7 @@ impl WorkspaceLock {
         let key = lock_key(schema);
         // The connect checks that the server is writable (a lock on a
         // standby does not exclude a boardd on the primary).
-        let (client, (taken, pid)) = PgClient::connect(
+        let (client, (taken, identity)) = PgClient::connect(
             &configs,
             connector,
             per_address,
@@ -464,7 +499,8 @@ impl WorkspaceLock {
                 let rows = client
                     .query(
                         "SELECT pg_catalog.pg_try_advisory_lock($1), \
-                         pg_catalog.pg_backend_pid()",
+                         pg_catalog.pg_backend_pid(), backend_start \
+                         FROM pg_catalog.pg_stat_get_activity(pg_catalog.pg_backend_pid())",
                         &[&key],
                     )
                     .map_err(SetupError::initialize)?;
@@ -473,7 +509,15 @@ impl WorkspaceLock {
                     .ok_or(SetupError::Terminal(RuntimeOpenError::Database))?;
                 let taken = row.try_get::<_, bool>(0).map_err(SetupError::initialize)?;
                 let pid = row.try_get::<_, i32>(1).map_err(SetupError::initialize)?;
-                Ok((taken, pid))
+                let backend_start = row.try_get(2).map_err(SetupError::initialize)?;
+                Ok((
+                    taken,
+                    LockIdentity {
+                        pid,
+                        backend_start,
+                        key,
+                    },
+                ))
             },
         )
         .map_err(|error| match error {
@@ -486,27 +530,20 @@ impl WorkspaceLock {
             client.abort();
             return Err(LockError::Held);
         }
-        let fence = WriteFence::with_identity(Some(LockIdentity { pid, key }));
-        let discovery_guard: Arc<Mutex<()>> = Arc::default();
         let (stop, wait) = mpsc::channel();
         let (done, closed) = oneshot::channel();
         let (sender, gone) = watch::channel(false);
+        let sender = Arc::new(sender);
+        let fence = WriteFence::with_identity(Some(identity), Arc::downgrade(&sender));
         let sql = lock_probe_sql(key);
         let probe = probe.unwrap_or_else(|| Arc::new(move |_| sql.clone()));
         let fence_th = fence.clone();
-        let guard_th = Arc::clone(&discovery_guard);
         thread::Builder::new()
             .name("board-postgres-lock".into())
             .spawn(move || {
-                let _ = done.send(watch_session(
-                    client,
-                    &wait,
-                    (key, &probe),
-                    tick,
-                    &sender,
-                    &fence_th,
-                    &guard_th,
-                ));
+                let ended = watch_session(client, &wait, (key, &probe), tick, &fence_th);
+                drop(sender);
+                let _ = done.send(ended);
             })
             .map_err(|_| LockError::Database)?;
         Ok(Self {
@@ -514,11 +551,11 @@ impl WorkspaceLock {
             closed,
             gone,
             fence,
-            discovery_guard,
         })
     }
 
-    /// A watch of the lock. Its value turns true when the check finds
+    /// A watch of the lock. Its value turns true when the writer trips
+    /// the fence, when the session check finds
     /// that the session has no lock row, or that the session is closed,
     /// or after [`FAILURES`] failed checks in a row. If the session
     /// thread ends with no stop message (a panic), the sender drops
@@ -569,8 +606,8 @@ fn verdict(rows: Option<i64>, closed: bool, failures: u32) -> Option<u32> {
 
 /// Checks the lock row at each tick, up to a stop message (or a dropped
 /// lock) or the end of the lock. A stop frees the lock and closes the
-/// session. Lock end trips `fence` under `guard`, sets `gone`, and
-/// closes the socket; each call has deadline [`CALL`] on the client.
+/// session. Lock end trips `fence` and closes the socket. Each call
+/// has deadline [`CALL`] on the client.
 /// Returns true when the lock ended, or when the unlock fails or says
 /// that the session did not have the lock.
 fn watch_session(
@@ -578,9 +615,7 @@ fn watch_session(
     wait: &mpsc::Receiver<()>,
     (key, probe): (i64, &Probe),
     tick: Duration,
-    gone: &watch::Sender<bool>,
     fence: &WriteFence,
-    guard: &Mutex<()>,
 ) -> bool {
     let mut failures = 0;
     let mut checks = 0;
@@ -598,10 +633,7 @@ fn watch_session(
             .and_then(|text| text.parse::<i64>().ok());
         client.ready();
         let Some(count) = verdict(rows, client.is_closed(), failures) else {
-            let g = guard.lock().unwrap_or_else(PoisonError::into_inner);
             fence.trip();
-            drop(g);
-            gone.send_replace(true);
             client.abort();
             return true;
         };

@@ -2467,8 +2467,11 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
     await page.locator(`[data-testid="settings-nav"][data-section="${section}"]`).click();
     await expect(page.getByTestId("board-settings")).toHaveAttribute("data-section", section);
     await expect(sectionRows[section]!.first()).toBeVisible();
-    // The picker's agents load after the section opens: its option for the candidate is the sign that it is drawn.
-    if (section === "members") await expect(page.getByTestId("member-add-agent").locator(`option[value="${candidate.agent.id}"]`)).toHaveCount(1);
+    // Open the member picker so its candidate is drawn when the page is checked.
+    if (section === "members") {
+      await page.getByTestId("member-add-agent").click();
+      await expect(page.getByTestId("member-add-option").and(page.locator(`[data-agent="${candidate.agent.id}"]`))).toBeVisible();
+    }
     await frames(page);
     await check(`settings ${section}`);
   }

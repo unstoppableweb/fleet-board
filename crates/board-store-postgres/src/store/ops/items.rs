@@ -239,7 +239,7 @@ fn write_row(c: &mut Conn<'_, '_>, t: &ItemDetail) -> Result<()> {
     #[rustfmt::skip]
     let params: crate::store::db::Params<'_> = &[
         &k.id.to_string(), &integer(k.version)?, &integer(k.comment_count)?, &k.updated_at.0,
-        &k.owner_active_at.map(|at| at.0), &card, &data,
+        &k.owner_liveness_at().map(|at| at.0), &card, &data,
     ];
     c.exec(
         "UPDATE @.items SET version=$2,comment_count=$3,updated_at=$4,owner_active_at=$5,\
@@ -303,17 +303,17 @@ fn save(
         &integer(k.comment_count)?, &integer(k.attachment_count)?, &opt(k.child_count)?, &opt(k.open_child_count)?,
         &integer(k.open_deps.unwrap_or(0))?, &integer(k.dep_count.unwrap_or(0))?, &opt(k.task_count)?,
         &opt(k.open_task_count)?, &k.created_by.id.to_string(), &k.created_by.name.as_str(), &k.created_at.0,
-        &k.updated_at.0, &k.status_changed_at.0, &k.claimed_at.map(|v| v.0), &k.owner_active_at.map(|v| v.0),
-        &k.completed_at.map(|v| v.0), &card, &data, &title_fold,
+        &k.updated_at.0, &k.status_changed_at.0, &k.claimed_at.map(|v| v.0), &k.owner_liveness_at().map(|v| v.0),
+        &k.completed_at.map(|v| v.0), &card, &data, &title_fold, &k.owner_assigned_at.map(|v| v.0),
     ];
     c.exec(
         "INSERT INTO @.items(id,board_id,kind,status_id,number,key,key_fingerprint,title,description,owner,\
          waiting_on,waiting_by,waiting_question,waiting_since,priority,estimate,due,rank,project_id,parent_id,\
          version,comment_count,attachment_count,child_count,open_child_count,open_deps,dep_count,task_count,\
          open_task_count,created_by,created_by_name,created_at,updated_at,status_changed_at,claimed_at,\
-         owner_active_at,completed_at,card,data,title_fold) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,\
+         owner_active_at,completed_at,card,data,title_fold,owner_assigned_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,\
          $13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,\
-         $37,$38,$39,$40) \
+         $37,$38,$39,$40,$41) \
          ON CONFLICT(id) DO UPDATE SET status_id=excluded.status_id,title=excluded.title,\
          description=excluded.description,owner=excluded.owner,waiting_on=excluded.waiting_on,\
          waiting_by=excluded.waiting_by,waiting_question=excluded.waiting_question,\
@@ -325,7 +325,7 @@ fn save(
          task_count=excluded.task_count,open_task_count=excluded.open_task_count,updated_at=excluded.updated_at,\
          status_changed_at=excluded.status_changed_at,claimed_at=excluded.claimed_at,\
          owner_active_at=excluded.owner_active_at,completed_at=excluded.completed_at,card=excluded.card,\
-         data=excluded.data,title_fold=excluded.title_fold",
+         data=excluded.data,title_fold=excluded.title_fold,owner_assigned_at=excluded.owner_assigned_at",
         params,
     )?;
     let texts = |values: &mut dyn Iterator<Item = String>| values.collect::<Vec<_>>();
@@ -957,6 +957,9 @@ fn relocate(
         let open = i64::from(status.category != StatusCategory::Done)
             - i64::from(is_open(&mut m.c, t.card.status_id)?);
         counters(m, &t.card, 0, open)?;
+        if open == 1 && t.card.kind == board_core::ItemKind::Task {
+            t.card.owner_assigned_at = t.card.owner.as_ref().map(|_| m.ctx.now);
+        }
         t.card.status_id = status.id;
         t.card.status_changed_at = m.ctx.now;
         t.card.completed_at = (status.category == StatusCategory::Done).then_some(m.ctx.now);
@@ -1113,6 +1116,7 @@ pub(super) fn write_rows(c: &mut Conn<'_, '_>, items: &[ItemDetail]) -> Result<(
         (vec![], vec![], vec![], vec![], vec![]);
     let (mut versions, mut updated, mut changed, mut completed) = (vec![], vec![], vec![], vec![]);
     let (mut open, mut count, mut counters) = (vec![], vec![], vec![]);
+    let (mut assigned, mut liveness) = (vec![], vec![]);
     for t in items {
         let (card, data) = stored(t)?;
         let k = &t.card;
@@ -1125,6 +1129,8 @@ pub(super) fn write_rows(c: &mut Conn<'_, '_>, items: &[ItemDetail]) -> Result<(
         updated.push(k.updated_at.0);
         changed.push(k.status_changed_at.0);
         completed.push(k.completed_at.map(|at| at.0));
+        assigned.push(k.owner_assigned_at.map(|at| at.0));
+        liveness.push(k.owner_liveness_at().map(|at| at.0));
         open.push(integer(k.open_deps.unwrap_or(0))?);
         count.push(integer(k.dep_count.unwrap_or(0))?);
         let opt = |v: Option<u64>| v.map(integer).transpose();
@@ -1142,15 +1148,16 @@ pub(super) fn write_rows(c: &mut Conn<'_, '_>, items: &[ItemDetail]) -> Result<(
     #[rustfmt::skip]
     let params: crate::store::db::Params<'_> = &[
         &ids, &statuses, &ranks, &cards, &datas, &versions, &updated, &changed, &completed, &open, &count,
-        &children, &open_children, &tasks, &open_tasks,
+        &children, &open_children, &tasks, &open_tasks, &assigned, &liveness,
     ];
     c.exec(
         "UPDATE @.items i SET status_id=u.s,rank=u.r,card=u.c,data=u.d,version=u.v,updated_at=u.u,\
          status_changed_at=u.t,completed_at=u.f,open_deps=u.o,dep_count=u.n,child_count=u.cc,\
-         open_child_count=u.oc,task_count=u.tc,open_task_count=u.ot FROM unnest($1::text[],$2::text[],\
+         open_child_count=u.oc,task_count=u.tc,open_task_count=u.ot,owner_assigned_at=u.a,\
+         owner_active_at=u.l FROM unnest($1::text[],$2::text[],\
          $3::text[],$4::text[],$5::text[],$6::int8[],$7::int8[],$8::int8[],$9::int8[],$10::int8[],\
-         $11::int8[],$12::int8[],$13::int8[],$14::int8[],$15::int8[]) \
-         AS u(id,s,r,c,d,v,u,t,f,o,n,cc,oc,tc,ot) WHERE i.id=u.id",
+         $11::int8[],$12::int8[],$13::int8[],$14::int8[],$15::int8[],$16::int8[],$17::int8[]) \
+         AS u(id,s,r,c,d,v,u,t,f,o,n,cc,oc,tc,ot,a,l) WHERE i.id=u.id",
         params,
     )?;
     Ok(())
@@ -1319,6 +1326,10 @@ pub(in crate::store) fn evacuate(
             None
         };
         if flips && t.card.kind == board_core::ItemKind::Task {
+            if reopens {
+                t.card.owner_assigned_at = t.card.owner.as_ref().map(|_| now);
+                refresh_activity(m, &mut t.card);
+            }
             sources.push((t.card.id, cleared.clone()));
         }
         bump(m, &mut t);
@@ -1364,10 +1375,10 @@ pub(in crate::store) fn release_owned_items(
         "WITH old AS (SELECT i.id,i.card::jsonb->'owner' AS owner FROM @.items i WHERE i.owner=$1 \
          AND ($2::text IS NULL OR (i.board_id=$2 AND EXISTS(SELECT 1 FROM @.statuses s \
          WHERE s.id=i.status_id AND s.category<>'done'))) FOR UPDATE) \
-         UPDATE @.items i SET owner=NULL,claimed_at=NULL,owner_active_at=NULL,version=i.version+1,updated_at=$3,\
-         card=(i.card::jsonb-'owner'-'claimed_at'-'owner_active_at'\
+         UPDATE @.items i SET owner=NULL,claimed_at=NULL,owner_active_at=NULL,owner_assigned_at=NULL,version=i.version+1,updated_at=$3,\
+         card=(i.card::jsonb-'owner'-'claimed_at'-'owner_active_at'-'owner_assigned_at'\
          ||jsonb_build_object('version',i.version+1,'updated_at',$3::int8))::text,\
-         data=(i.data::jsonb-'owner'-'claimed_at'-'owner_active_at'\
+         data=(i.data::jsonb-'owner'-'claimed_at'-'owner_active_at'-'owner_assigned_at'\
          ||jsonb_build_object('version',i.version+1,'updated_at',$3::int8))::text FROM old WHERE i.id=old.id \
          RETURNING {card},old.owner::text,(SELECT category FROM @.statuses s WHERE s.id=i.status_id)"
     );

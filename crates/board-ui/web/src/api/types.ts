@@ -367,6 +367,7 @@ export interface ItemCard {
    * bump through `owner_activity` events, reconciled by seq.
    */
   owner_active_at?: Timestamp;
+  owner_assigned_at?: Timestamp;
 }
 
 /**
@@ -1508,6 +1509,8 @@ export interface Methods {
   /** `member: true`: only the caller's boards (with the move dialog's `MEMBER_BOARDS_FEATURE`). */
   list_boards: { params: { limit?: number; after?: PageToken; member?: boolean }; result: Paged<BoardSummary> };
   get_board: { params: { board: string }; result: BoardInfo };
+  get_board_order: { params: Record<string, never>; result: { ids: BoardId[]; revision: number } };
+  set_board_order: { params: { ids: BoardId[]; if_revision: number }; result: { revision: number } };
   get_board_view: { params: { board: string; kind: ItemKind; per_status?: number }; result: BoardView };
   join_board: { params: { board: string }; result: BoardInfo & { replayed: boolean } };
   list_members: { params: { board: string; limit?: number; after?: PageToken }; result: Paged<Member> };

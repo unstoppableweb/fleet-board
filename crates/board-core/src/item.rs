@@ -1046,6 +1046,9 @@ pub struct ItemCard {
     /// When the current owner last acted on this item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_active_at: Option<Timestamp>,
+    /// The last assignment, claim or reopen time for this owner, absent on legacy rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_assigned_at: Option<Timestamp>,
     /// When the item entered a done status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<Timestamp>,
@@ -1053,6 +1056,21 @@ pub struct ItemCard {
     /// item or board delete removed. Its text is gone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
+}
+
+impl ItemCard {
+    /// The clock used for staleness and ordering.
+    pub fn owner_liveness_at(&self) -> Option<Timestamp> {
+        self.owner_active_at.max(self.owner_assigned_at)
+    }
+
+    /// Start a new owner tenure, or clear both clocks on release.
+    pub fn reset_owner_activity(&mut self, previous: Option<&AgentRef>, now: Timestamp) {
+        if self.owner.as_ref().map(|o| o.id) != previous.map(|o| o.id) {
+            self.owner_assigned_at = self.owner.as_ref().map(|_| now);
+            self.owner_active_at = None;
+        }
+    }
 }
 
 /// Full item projection: card plus markdown description and links.

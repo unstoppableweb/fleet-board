@@ -300,7 +300,7 @@ export function BoardView(props: {
   };
 
   const picker = propertyPicker((text) => notify(text), () => props.onUnauthorized(), (status) => ctx.ids(status), unavailable);
-  onCleanup(propertyShortcuts(picker, (id) => (!unavailable() && store.card(id) ? ctx : undefined)));
+  onCleanup(propertyShortcuts(picker, (id) => (!unavailable() && !settingsOpen() && store.card(id) ? ctx : undefined)));
 
   const fail = (e: unknown): void => {
     if (isApiError(e) && e.code === "unauthorized") return props.onUnauthorized();
@@ -1261,7 +1261,7 @@ export function BoardView(props: {
             projects={kind === "task" ? projectOptions() : []}
             agents={agents}
             directory={createDirectory}
-            controller={controller}
+            ctx={ctx}
             selfJoinAllowed={selfJoinAllowed()}
             join={joinBoard}
             onCreated={(item) => {

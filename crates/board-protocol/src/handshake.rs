@@ -25,6 +25,7 @@ pub const CONFLICT_REASONS: &[&str] = &[
     "version_mismatch",
     "instructions_version_mismatch",
     "board_appearance_mismatch",
+    "board_order_changed",
     "status_mismatch",
     "already_owned",
     "owner_mismatch",
@@ -242,6 +243,8 @@ pub mod feature {
     pub const ITEM_RESOLVE_REFS: &str = "item.resolve_refs";
     /// Private task and project favorites, invalidations and `favorite:me`.
     pub const FAVORITES: &str = "favorites.v1";
+    /// Private, revision-checked board order.
+    pub const BOARD_ORDER: &str = "board.order.v1";
     /// Ordered project milestones and per-task milestone assignment.
     pub const PROJECT_MILESTONES: &str = "project.milestones";
     /// Structured questions and one-submit answers for item waits.
@@ -516,6 +519,7 @@ impl Manifest {
                 feature::WAIT_TARGET_EXPIRED,
                 feature::ITEM_RESOLVE_REFS,
                 feature::FAVORITES,
+                feature::BOARD_ORDER,
                 feature::PROJECT_MILESTONES,
             ]
             .into_iter()

@@ -1635,6 +1635,18 @@ pub async fn item_delete_former_canonical_contract(store: Arc<dyn Store>) -> Cas
             .items,
     );
     assert!(before.contains(&about_b), "{before:?}");
+    // A keyed read of the notice about `a`. It names only the duplicate by
+    // id and quotes the title of `a`.
+    let about_a = store
+        .list_inbox(member_id, InboxFilter::default(), PageRequest::first())
+        .await?
+        .items
+        .into_iter()
+        .find(|message| message.body.as_str().contains("of canon-x#1 "))
+        .ok_or(StoreError::NotFound { what: "notice" })?;
+    let keyed_read = keyed(at(member.clone(), 105), "about-a", "read_messages", 7)?;
+    let read = store.read_messages(&keyed_read, vec![about_a.id]).await?;
+    assert!(text_of(&read.value)?.contains(SAME));
     store
         .delete_item(
             &at(admin.clone(), 106),
@@ -1659,6 +1671,13 @@ pub async fn item_delete_former_canonical_contract(store: Arc<dyn Store>) -> Cas
             .iter()
             .any(|body| body.ends_with("of canon-x#1 (deleted item).")),
         "the notice about the deleted canonical keeps its title: {after:?}"
+    );
+    let replay = store.read_messages(&keyed_read, vec![about_a.id]).await?;
+    assert!(replay.replayed);
+    let replayed = text_of(&replay.value)?;
+    assert!(
+        replayed.contains("of canon-x#1 (deleted item).") && !replayed.contains(SAME),
+        "the replay keeps the title of the deleted canonical: {replayed}"
     );
     Ok(())
 }

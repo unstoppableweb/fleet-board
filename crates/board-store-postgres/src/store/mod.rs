@@ -38,6 +38,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
 use self::client::PgClient;
+use crate::migrate::check_server_settings;
 #[cfg(feature = "pg-tests")]
 use crate::open::logs_no_bind_values;
 use crate::open::{LOG_SETTINGS, RuntimeOpenError, SetupError, Sql, logging_is_safe, validate};
@@ -203,6 +204,8 @@ pub struct PgStore {
     readers: Arc<Pool>,
     permits: Arc<Semaphore>,
     query_permits: Arc<Semaphore>,
+    #[cfg(feature = "pg-tests")]
+    test_page_budget: Option<Duration>,
     /// Hosted mode (`Store::set_admin_grants_only`), read by each write job.
     admin_grants_only: Arc<AtomicBool>,
     /// Set on lock loss: the writer runs no more jobs.
@@ -282,6 +285,15 @@ impl PgStore {
         T::Stream: Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
+        if !crate::migrate::valid_schema_name(schema) {
+            return Err(RuntimeOpenError::InvalidSchemaName);
+        }
+        if fence
+            .identity()
+            .is_none_or(|id| id.key != crate::lock::lock_key(schema))
+        {
+            return Err(RuntimeOpenError::WorkspaceLockMismatch);
+        }
         Self::open_core(config, tls, schema, expected, fence, 1024)
     }
 
@@ -380,16 +392,17 @@ impl PgStore {
                                 "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0{limit}"
                             ))
                             .map_err(SetupError::initialize)?;
-                        let safe = client
+                        let mut check = client
+                            .transaction(IsolationLevel::ReadCommitted, true)
+                            .map_err(SetupError::initialize)?;
+                        check_server_settings(&mut check)?;
+                        let safe = check
                             .query(LOG_SETTINGS, &[])
                             .and_then(|rows| logging_is_safe(&rows))
                             .map_err(SetupError::initialize)?;
                         if !safe {
                             return Err(RuntimeOpenError::ParameterLogging.into());
                         }
-                        let check = client
-                            .transaction(IsolationLevel::ReadCommitted, true)
-                            .map_err(SetupError::initialize)?;
                         let store_id = validate(check, &workspace, expected)?;
                         if timeout.is_some() {
                             client
@@ -513,6 +526,8 @@ impl PgStore {
             })),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
+            #[cfg(feature = "pg-tests")]
+            test_page_budget: None,
             admin_grants_only: Arc::new(AtomicBool::new(false)),
             fence,
             test_clock: Arc::new(AtomicI64::new(i64::MIN)),
@@ -522,6 +537,21 @@ impl PgStore {
             read_watches,
             redaction,
         })
+    }
+
+    #[cfg_attr(
+        not(feature = "pg-tests"),
+        expect(
+            clippy::unused_self,
+            reason = "Only the test build reads a per-store budget."
+        )
+    )]
+    fn page_budget(&self) -> Duration {
+        #[cfg(feature = "pg-tests")]
+        if let Some(budget) = self.test_page_budget {
+            return budget;
+        }
+        Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS)
     }
 
     /// Runs `f` in one read-only `REPEATABLE READ` transaction on a pooled
@@ -1007,6 +1037,13 @@ impl PgStore {
 
 #[cfg(feature = "pg-tests")]
 impl PgStore {
+    /// Uses the same page budget as the SQLite conformance fixture.
+    #[must_use]
+    pub fn with_conformance_page_budget(mut self) -> Self {
+        self.test_page_budget = Some(Duration::from_secs(60));
+        self
+    }
+
     /// Empties every reader slot, so the next read opens a session (tests
     /// only; call it off the runtime: a client blocks when it closes).
     pub(crate) fn forget_readers(&self) -> Result<()> {

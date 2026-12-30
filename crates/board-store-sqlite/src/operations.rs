@@ -4,6 +4,7 @@ use crate::{
     milestones, queries,
 };
 use async_trait::async_trait;
+use board_core::board::BoardOrder;
 use board_core::{
     AgentId, AgentRef, AnswerWait, AttachmentId, Board, BoardChange, BoardId, BoardRef, BoardRole,
     BoardWatch, BoardWatchLevel, ClaimNextOwner, ClearedItemAssociations, ClearedRelation, Comment,
@@ -737,6 +738,9 @@ fn relocate(
         }
         if let Some(parent) = t.card.parent_id {
             m.counter(parent, 0, delta)?;
+        }
+        if delta == 1 && t.card.kind == ItemKind::Task {
+            t.card.owner_assigned_at = t.card.owner.as_ref().map(|_| m.ctx.now);
         }
         t.card.status_id = status.id;
         t.card.status_changed_at = m.ctx.now;
@@ -2038,6 +2042,7 @@ fn mark_duplicate(
     duplicate.card.owner = None;
     duplicate.card.claimed_at = None;
     duplicate.card.owner_active_at = None;
+    duplicate.card.owner_assigned_at = None;
     for wait in &old_waits {
         crate::waits::mark_ended(
             m.conn,
@@ -3264,6 +3269,7 @@ fn move_item_board(
     };
     // A task that leaves the done category loses its duplicate relation.
     let unlinked = if !old_open && new_open {
+        detail.card.owner_assigned_at = detail.card.owner.as_ref().map(|_| m.ctx.now);
         clear_duplicate_relation(m, &mut detail, RelationChangeReason::Reopened)?
     } else {
         None
@@ -3664,6 +3670,59 @@ impl Store for SqliteStore {
 
     fn supports_favorites(&self) -> bool {
         true
+    }
+
+    fn supports_board_order(&self) -> bool {
+        true
+    }
+
+    async fn get_board_order(&self, actor: &board_core::ActorRef) -> Result<BoardOrder> {
+        let agent = board_store::personal_owner(actor)?.to_string();
+        let actor = actor.clone();
+        let scoped = self.admin_grants_only();
+        let clock = self.writer_clock.clone();
+        self.read_budgeted(move |conn, _, _| {
+            db::authorize_actor(conn, &actor, clock.now())?;
+            let row: Option<(i64, String)> = conn.query_row(
+                "SELECT revision, (SELECT json_group_array(b.id ORDER BY r.key)
+                 FROM json_each(o.ids) r JOIN boards b ON b.id=r.value
+                 WHERE NOT ?2 OR EXISTS (SELECT 1 FROM board_members WHERE board_id=b.id AND agent_id=?1))
+                 FROM agent_board_order o WHERE agent_id=?1",
+                params![agent, scoped], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().map_err(db::error)?;
+            let (revision, ids) = row.unwrap_or_else(|| (0, "[]".to_owned()));
+            Ok(BoardOrder { revision, ids: db::decode(&ids)? })
+        }).await
+    }
+
+    async fn set_board_order(
+        &self,
+        ctx: &WriteCtx,
+        ids: Vec<BoardId>,
+        if_revision: i64,
+    ) -> Result<Written<i64>> {
+        let agent = board_store::personal_owner(&ctx.actor)?.to_string();
+        board_store::validate_board_order(&ids)?;
+        let ids = db::encode(&ids)?;
+        self.write(ctx, move |m| {
+            let readable: bool = m.conn.query_row(
+                "SELECT count(*)=json_array_length(?2) FROM json_each(?2) r JOIN boards b ON b.id=r.value
+                 WHERE NOT ?3 OR EXISTS (SELECT 1 FROM board_members WHERE board_id=b.id AND agent_id=?1)",
+                params![agent, ids, m.admin_grants_only], |r| r.get(0),
+            ).map_err(db::error)?;
+            if !readable { return Err(StoreError::NotFound { what: "board" }); }
+            let (current, same) = m.conn.query_row(
+                "SELECT revision, ids=?2 FROM agent_board_order WHERE agent_id=?1",
+                params![agent, ids], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().map_err(db::error)?.unwrap_or_default();
+            let revision = board_store::board_order_revision(current, if_revision, same)?;
+            if revision != current {
+                m.conn.execute("INSERT INTO agent_board_order(agent_id,revision,ids) VALUES(?1,?2,?3)
+                    ON CONFLICT(agent_id) DO UPDATE SET revision=excluded.revision, ids=excluded.ids",
+                    params![agent, revision, ids]).map_err(db::error)?;
+            }
+            Ok(revision)
+        }).await
     }
 
     async fn favorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
@@ -5893,7 +5952,8 @@ impl Store for SqliteStore {
             let old_item = item.clone();
             let previous_owner = std::mem::replace(&mut item.card.owner, owner);
             item.card.claimed_at = None;
-            item.card.owner_active_at = item.card.owner.as_ref().map(|_| m.ctx.now);
+            item.card
+                .reset_owner_activity(previous_owner.as_ref(), m.ctx.now);
             let removed = if let Some(owner) = &item.card.owner {
                 if item.card.subscriber_ids.contains(&owner.id) {
                     item.card.subscriber_ids.retain(|id| *id != owner.id);
@@ -6343,6 +6403,9 @@ impl Store for SqliteStore {
                     let cleared = if s.category == StatusCategory::Done
                         && dest.category != StatusCategory::Done
                     {
+                        if t.card.kind == ItemKind::Task {
+                            refresh_owner_activity_for_actor(m, &mut t.card);
+                        }
                         clear_duplicate_relation(m, &mut t, RelationChangeReason::Reopened)?
                     } else {
                         None
@@ -7226,6 +7289,7 @@ impl Store for SqliteStore {
             t.card.owner = None;
             t.card.claimed_at = None;
             t.card.owner_active_at = None;
+            t.card.owner_assigned_at = None;
             if old.owner.is_some() || t.card.status_id != old.status_id {
                 changed(m, &mut t)?;
                 let mut changes =
@@ -8657,7 +8721,8 @@ fn claim_one(
     t.card.subscriber_count = u64::try_from(t.card.subscriber_ids.len()).map_err(db::invalid)?;
     t.card.owner = Some(owner);
     t.card.claimed_at = Some(m.ctx.now);
-    t.card.owner_active_at = Some(m.ctx.now);
+    t.card.reset_owner_activity(old.owner.as_ref(), m.ctx.now);
+    t.card.owner_assigned_at = Some(m.ctx.now);
     changed(m, &mut t)?;
     let reason = if was_done {
         HandOffReason::Reopened
@@ -9034,6 +9099,7 @@ fn release_owned_items(
         item.card.owner = None;
         item.card.claimed_at = None;
         item.card.owner_active_at = None;
+        item.card.owner_assigned_at = None;
         changed_without_activity(m, &mut item)?;
         m.emit(
             item.card.board_id,
@@ -10369,7 +10435,9 @@ fn create_item(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let owner_active_at = owner.as_ref().map(|_| m.ctx.now);
+    let owner_assigned_at = owner.as_ref().map(|_| m.ctx.now);
+    let owner_active_at =
+        owner_assigned_at.filter(|_| owner.as_ref().map(|o| o.id) == m.ctx.actor.id());
     let labels = apply_labels(
         m,
         new.board,
@@ -10472,6 +10540,7 @@ fn create_item(
         status_changed_at: m.ctx.now,
         claimed_at: None,
         owner_active_at,
+        owner_assigned_at,
         completed_at: (status.category == StatusCategory::Done).then_some(m.ctx.now),
         deleted: false,
     };

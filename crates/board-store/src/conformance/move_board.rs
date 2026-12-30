@@ -6,10 +6,11 @@ use super::{
 };
 use crate::{InboxFilter, NewAttachment, Written};
 use board_core::{
-    ActivityQuery, ActivityScope, AgentKind, AgentName, AttachmentId, BoardId, BoardWatchLevel,
-    ContentType, Fingerprint, ItemChange, ItemId, ItemKind, ItemRef, LabelAppliesTo, LabelName,
-    LabelRef, NewAgent, PageRequest, ProjectId, StatusCategory, StatusId, StatusRef, StatusRole,
-    SubscriptionLevel, TokenDigest, Topic, WaitQuestion, WaitingQuestion,
+    ActivityQuery, ActivityScope, ActorRef, AgentKind, AgentName, AttachmentId, BoardId,
+    BoardWatchLevel, ContentType, Fingerprint, ItemChange, ItemId, ItemKind, ItemRef,
+    LabelAppliesTo, LabelName, LabelRef, NewAgent, PageRequest, ProjectId, StatusCategory,
+    StatusId, StatusRef, StatusRole, SubscriptionLevel, TokenDigest, Topic, WaitQuestion,
+    WaitingQuestion,
     input::{ItemPatch, MarkDuplicate, NewLabel, Position, Precondition, SetOwner, SetWaiting},
 };
 
@@ -1123,6 +1124,7 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
         None,
     )?;
     moving_input.dependencies.push(task_id(prerequisite.id)?);
+    moving_input.owner = Some(actor_id(&actor)?);
     let moving = store
         .create_item(&actor, moving_input, None)
         .await?
@@ -1137,6 +1139,7 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
         None,
     )?;
     dependent_input.dependencies.push(task_id(moving.id)?);
+    dependent_input.owner = Some(actor_id(&actor)?);
     let dependent = store
         .create_item(&actor, dependent_input, None)
         .await?
@@ -1195,9 +1198,14 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
         Some(1)
     );
 
+    let non_owner = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(34),
+        ..actor.clone()
+    };
     let moved = move_task(
         store.as_ref(),
-        &actor,
+        &non_owner,
         moving.id,
         target.board.id,
         Some(StatusRef::Id(done_status.id)),
@@ -1207,6 +1215,8 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
     )
     .await?;
     assert_eq!(moved.value.item.status_id, done_status.id);
+    assert_eq!(moved.value.item.owner_assigned_at, moving.owner_assigned_at);
+    assert_eq!(moved.value.item.owner_active_at, moving.owner_active_at);
     let moved_detail = store.get_item(moving.id).await?.value;
     assert_eq!(moved_detail.dependencies.len(), 1);
     assert_eq!(moved_detail.dependencies[0].id, task_id(prerequisite.id)?);
@@ -1261,9 +1271,9 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
         .iter()
         .find(|status| status.category != StatusCategory::Done)
         .ok_or_else(|| StoreError::Internal("open fixture status is missing".into()))?;
-    move_task(
+    let reopened = move_task(
         store.as_ref(),
-        &actor,
+        &context(store.as_ref(), 35).await?,
         moving.id,
         source.board.id,
         Some(StatusRef::Id(source_open.id)),
@@ -1272,10 +1282,13 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
         12,
     )
     .await?;
-    assert_eq!(
-        store.get_item(dependent.id).await?.value.card.open_deps,
-        Some(1)
-    );
+    assert_eq!(reopened.value.item.owner_assigned_at, Some(Timestamp(35)));
+    assert_eq!(reopened.value.item.owner_active_at, Some(Timestamp(35)));
+    let dependent_after = store.get_item(dependent.id).await?.value.card;
+    assert_eq!(dependent_after.open_deps, Some(1));
+    assert_eq!(dependent_after.status_id, dependent.status_id);
+    assert_eq!(dependent_after.owner_assigned_at, Some(actor.now));
+    assert_eq!(dependent_after.owner_active_at, Some(actor.now));
     Ok(())
 }
 

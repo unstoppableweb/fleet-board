@@ -5,11 +5,11 @@
 // With nothing chosen the trigger shows its placeholder in --fg-tertiary
 // (`data-empty`); the placeholder is never the field's accessible value.
 // `SelectMany` is the same trigger over checkbox rows (several choices, the
-// menu stays open while picking): the create form's labels and subscribers.
+// menu stays open while picking): for example, the create form's labels.
 import { createSignal, Show, type JSX } from "solid-js";
 import { ChevronDownIcon } from "./icons";
 import { uid } from "./ids";
-import { Menu, type MenuItem } from "./Menu";
+import { Menu, type MenuProps } from "./Menu";
 import "./field.css";
 import "./select.css";
 
@@ -18,6 +18,8 @@ export interface SelectOption {
   label: string;
   icon?: () => JSX.Element;
 }
+
+type SelectMenuProps = Pick<MenuProps, "open" | "onOpenChange" | "anchor" | "returnFocus" | "label">;
 
 interface TriggerProps {
   label: string;
@@ -29,11 +31,10 @@ interface TriggerProps {
   size?: "sm" | "md";
   disabled?: boolean;
   testid?: string;
-  items: MenuItem[];
-  onSelect: (item: MenuItem) => void | "keep";
+  menu: (props: SelectMenuProps) => JSX.Element;
 }
 
-function Trigger(props: TriggerProps): JSX.Element {
+export function SelectTrigger(props: TriggerProps): JSX.Element {
   const id = uid("select");
   const [open, setOpen] = createSignal(false);
   let trigger: HTMLButtonElement | undefined;
@@ -69,19 +70,15 @@ function Trigger(props: TriggerProps): JSX.Element {
         </span>
         <ChevronDownIcon />
       </button>
-      <Menu
-        open={open()}
-        onOpenChange={setOpen}
-        anchor={() => trigger}
-        returnFocus={() => trigger}
-        items={props.items}
-        label={props.label}
-        filter="type"
-        autoFocus="checked"
-        onSelect={props.onSelect}
-      />
+      {props.menu({ get open() { return open(); }, get label() { return props.label; },
+        onOpenChange: setOpen, anchor: () => trigger, returnFocus: () => trigger })}
     </div>
   );
+}
+
+function Trigger(props: Omit<TriggerProps, "menu"> & Pick<MenuProps, "items" | "onSelect">): JSX.Element {
+  return <SelectTrigger {...props} menu={(state) => <Menu {...state} items={props.items} filter="type"
+    autoFocus="checked" onSelect={props.onSelect} />} />;
 }
 
 export function Select(props: { label: string; hideLabel?: boolean; options: readonly SelectOption[]; value: string; onChange: (value: string) => void; placeholder?: string; size?: "sm" | "md"; disabled?: boolean; testid?: string }): JSX.Element {

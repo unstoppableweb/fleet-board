@@ -528,6 +528,8 @@ fn check_workspace_lock(tx: &mut super::client::Tx<'_>, fence: &WriteFence) -> R
              AND granted \
              AND objsubid OPERATOR(pg_catalog.=) 1 \
              AND pid OPERATOR(pg_catalog.=) $1 \
+             AND EXISTS (SELECT 1 FROM pg_catalog.pg_stat_get_activity($1) a \
+                         WHERE a.backend_start OPERATOR(pg_catalog.=) $3) \
              AND database OPERATOR(pg_catalog.=) \
                  (SELECT oid FROM pg_catalog.pg_database \
                   WHERE datname OPERATOR(pg_catalog.=) \
@@ -536,12 +538,12 @@ fn check_workspace_lock(tx: &mut super::client::Tx<'_>, fence: &WriteFence) -> R
                        OPERATOR(pg_catalog.<<) 32) \
                   OPERATOR(pg_catalog.|) objid::pg_catalog.int8) \
                  OPERATOR(pg_catalog.=) $2)",
-            &[&id.pid, &id.key],
+            &[&id.pid, &id.key, &id.backend_start],
         )
     };
     let held = result.ok().and_then(|row| row.try_get::<_, bool>(0).ok());
     if held != Some(true) {
-        fence.trip();
+        fence.trip_from_writer();
         return Err(StoreError::Unavailable(super::FENCED.into()));
     }
     Ok(())

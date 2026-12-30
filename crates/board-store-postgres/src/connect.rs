@@ -307,7 +307,10 @@ pub(crate) fn is_transport(error: &(dyn std::error::Error + 'static)) -> bool {
             use io::ErrorKind as K;
             let kind = error.kind();
             matches!(kind, K::TimedOut | K::BrokenPipe | K::ConnectionRefused)
-                || matches!(kind, K::ConnectionReset | K::ConnectionAborted)
+                || matches!(
+                    kind,
+                    K::ConnectionReset | K::ConnectionAborted | K::UnexpectedEof
+                )
                 || matches!(kind, K::NetworkDown | K::NetworkUnreachable)
                 || matches!(kind, K::NotConnected | K::HostUnreachable | K::NotFound)
         })
@@ -744,8 +747,7 @@ where
                 Err(error) => {
                     self.failure
                         .store(TlsFailure::classify(&error).code(), Ordering::Relaxed);
-                    let eof = error.kind() == io::ErrorKind::UnexpectedEof;
-                    Err(if eof || is_transport(&error) {
+                    Err(if is_transport(&error) {
                         ConnectorError::HandshakeTransport
                     } else {
                         ConnectorError::Handshake

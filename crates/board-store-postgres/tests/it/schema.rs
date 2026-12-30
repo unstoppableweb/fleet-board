@@ -13,7 +13,8 @@ use board_core::{
     Timestamp, WikiPath,
 };
 use board_store_postgres::{
-    CURRENT_VERSION, MigrateError, RuntimeOpenError, conformance_store, migrate, open_runtime,
+    CURRENT_VERSION, MigrateError, PgStore, RuntimeOpenError, conformance_store, migrate,
+    open_runtime,
 };
 use board_store_sqlite::SCHEMA_VERSION;
 use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, error::SqlState};
@@ -24,7 +25,8 @@ use crate::{
 };
 
 /// The SQLite tables this workspace ports, plus the hosted blob state.
-const PORTED: [&str; 49] = [
+const PORTED: [&str; 50] = [
+    "agent_board_order",
     "agents",
     "attachments",
     "blob_erasure_sources",
@@ -649,6 +651,34 @@ fn an_invalid_schema_name_is_refused_before_connecting() {
 }
 
 #[test]
+fn the_same_schema_name_has_a_lock_in_each_database() -> TestResult {
+    use crate::connect::url_of;
+    use board_store_postgres::{Endpoint, TlsMode};
+
+    let workspace = Workspace::new()?;
+    let mut admin = workspace.admin()?;
+    let name = format!("{}_db", workspace.schema);
+    admin
+        .batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+        .map_err(safe("create the second test database"))?;
+    let mut database = TemporaryDatabase { admin, name };
+    let config = workspace.runtime_config();
+    let mut other_config = config.clone();
+    other_config.dbname(&database.name);
+    let first = Endpoint::new(&url_of(&config)?, TlsMode::Disable, None)?
+        .lock_workspace(&workspace.schema)?;
+    let second = Endpoint::new(&url_of(&other_config)?, TlsMode::Disable, None)?
+        .lock_workspace(&workspace.schema)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let ended = rt.block_on(async { (first.release().await, second.release().await) });
+    assert_eq!(ended, (false, false));
+    database.remove()?;
+    Ok(())
+}
+
+#[test]
 fn a_non_utf8_database_is_refused_before_creating_tables() -> TestResult {
     let mut config = server_config()?;
     let mut admin = connect(&config, "connect to create a LATIN1 database")?;
@@ -673,6 +703,12 @@ fn a_non_utf8_database_is_refused_before_creating_tables() -> TestResult {
     assert_eq!(
         open_runtime(&mut client, "workspace", None),
         Err(RuntimeOpenError::UnsupportedEncoding)
+    );
+    config.options("-c log_parameter_max_length=-1");
+    assert_eq!(
+        PgStore::open(&config, NoTls, "workspace", None).unwrap_err(),
+        RuntimeOpenError::UnsupportedEncoding,
+        "store open must refuse the encoding before parameter logging"
     );
     assert!(
         tables(&mut client, "workspace")?.is_empty(),
@@ -1434,6 +1470,11 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
 }
 
 #[test]
+fn board_order_upgrade_keeps_workspace_and_private_head() -> TestResult {
+    check_private_head(16)
+}
+
+#[test]
 fn wait_upgrade_keeps_workspace_and_private_head() -> TestResult {
     check_private_head(8)
 }
@@ -1542,11 +1583,9 @@ fn a_version_eleven_workspace_upgrades_and_title_fold_exists() -> TestResult {
     Ok(())
 }
 
-/// Builds a real version-13 PostgreSQL workspace by running migrations 0001
-/// through 0013 (and the 0012 `title_fold` trgm index) from scratch, never
-/// stepping a newer workspace down.
-fn version_thirteen_workspace() -> Result<Workspace, Box<dyn Error>> {
-    let workspace = predecessor_workspace(13)?;
+/// Builds a predecessor with the GIN index that the migrator adds after title backfill.
+fn title_fold_workspace(version: i64) -> Result<Workspace, Box<dyn Error>> {
+    let workspace = predecessor_workspace(version)?;
     let schema = &workspace.schema;
     workspace
         .migrator()?
@@ -1563,7 +1602,7 @@ fn version_thirteen_workspace() -> Result<Workspace, Box<dyn Error>> {
 
 #[test]
 fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
-    let workspace = version_thirteen_workspace()?;
+    let workspace = title_fold_workspace(13)?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     seed_slug_owner(&mut migrator, schema)?;
@@ -1670,6 +1709,84 @@ fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
     Ok(())
 }
 
+fn downgrade_body(schema: &str, heading: &str) -> Result<String, Box<dyn Error>> {
+    Ok(include_str!("../../../../docs/postgres.md")
+        .split_once(heading)
+        .and_then(|(_, after)| after.split_once("```sql\nBEGIN;"))
+        .and_then(|(_, after)| after.split_once("COMMIT;"))
+        .ok_or("documented downgrade SQL")?
+        .0
+        .replace("__workspace__", schema))
+}
+
+fn version_fifteen_fixture_sql(schema: &str) -> Result<String, Box<dyn Error>> {
+    let board_order = downgrade_body(schema, "### Downgrade from version 17 to version 16")?;
+    let owner_assignment = downgrade_body(schema, "### Downgrade from version 16 to version 15")?;
+    Ok(board_order + &owner_assignment)
+}
+
+#[test]
+fn owner_assignment_upgrade_preserves_legacy_activity() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    workspace.grant_store_access()?;
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (ctx, item) = rt.block_on(board_store::conformance::fixture_project_appearance(
+        store.as_ref(),
+    ))?;
+    let owner = ctx.actor.id().ok_or("fixture actor")?;
+    rt.block_on(store.set_owner(
+        &ctx,
+        item,
+        board_core::SetOwner {
+            owner: Some(owner),
+            ..board_core::SetOwner::default()
+        },
+        board_core::Precondition::default(),
+    ))?;
+    drop(store);
+    let mut migrator = workspace.migrator()?;
+    let before = meta(&mut migrator, schema)?;
+    let board_order = downgrade_body(schema, "### Downgrade from version 17 to version 16")?;
+    migrator
+        .batch_execute(&format!("BEGIN; {board_order} COMMIT;"))
+        .map_err(safe("downgrade to version 16"))?;
+    let predecessor = meta(&mut migrator, schema)?;
+    let body = downgrade_body(schema, "### Downgrade from version 16 to version 15")?;
+    let set_marker = format!("UPDATE {schema}.meta SET value=$1 WHERE key=$2");
+    for (key, version) in [("postgres_schema", "17"), ("sqlite_schema", "54")] {
+        let mut tx = migrator.transaction().map_err(safe("begin marker check"))?;
+        tx.execute(&set_marker, &[&version, &key])
+            .map_err(safe("set newer marker"))?;
+        let error = tx
+            .batch_execute(&body)
+            .err()
+            .ok_or("downgrade accepted a newer marker")?;
+        assert_eq!(
+            error.as_db_error().map(postgres::error::DbError::message),
+            Some("this step needs postgres_schema 16 and sqlite_schema 53")
+        );
+        tx.rollback().map_err(safe("roll back refused downgrade"))?;
+    }
+    assert_eq!(meta(&mut migrator, schema)?, predecessor);
+    migrator
+        .batch_execute(&format!("BEGIN; {body} COMMIT;"))
+        .map_err(safe("downgrade to version 15"))?;
+    let upgraded = migrate(&workspace.migrator_config(), NoTls, schema)?;
+    assert_eq!(upgraded.from_version, 15);
+    assert_eq!(meta(&mut migrator, schema)?, before);
+    workspace.grant_store_access()?;
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let card = rt.block_on(store.get_item(item))?.value.card;
+    assert_eq!(card.owner_assigned_at, None);
+    assert_eq!(card.owner_active_at, Some(ctx.now));
+    assert_eq!(card.owner_liveness_at(), Some(ctx.now));
+    Ok(())
+}
+
 #[test]
 fn project_appearance_downgrade_guards() -> TestResult {
     use board_store::conformance::{clear_fixture_project_appearance, fixture_project_appearance};
@@ -1696,9 +1813,10 @@ fn project_appearance_downgrade_guards() -> TestResult {
     let checks = step.trim_start().strip_prefix("BEGIN;").ok_or("BEGIN")?;
     let mut migrator = workspace.migrator()?;
     let before = meta(&mut migrator, schema)?;
+    let v15 = version_fifteen_fixture_sql(schema)?;
     let mut refuse = |name: &str, seed: &str| -> TestResult {
         migrator
-            .batch_execute(&format!("BEGIN; {seed}"))
+            .batch_execute(&format!("BEGIN; {v15}; {seed}"))
             .map_err(safe("seed appearance"))?;
         let error = migrator
             .batch_execute(checks)
@@ -1771,6 +1889,9 @@ fn project_appearance_downgrade_guards() -> TestResult {
     for (name, sql) in cases {
         refuse(name, &sql)?;
     }
+    migrator
+        .batch_execute(&v15)
+        .map_err(safe("make v15 fixture"))?;
     migrator
         .batch_execute(&step)
         .map_err(safe("downgrade after deletion"))?;
@@ -1972,6 +2093,7 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
             status_changed_at: board_core::Timestamp(1),
             claimed_at: None,
             owner_active_at: None,
+            owner_assigned_at: None,
             completed_at: None,
             deleted: false,
         })?;
@@ -2479,7 +2601,11 @@ fn title_fold_query_items_unicode_title_search() -> TestResult {
 }
 
 fn check_private_head(version: i64) -> TestResult {
-    let workspace = predecessor_workspace(version)?;
+    let workspace = if version >= 12 {
+        title_fold_workspace(version)?
+    } else {
+        predecessor_workspace(version)?
+    };
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     seed_slug_owner(&mut migrator, schema)?;
@@ -6075,9 +6201,14 @@ fn snapshot_pg_table(
     table: &str,
     drop_key: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    let extra = if table == "items" {
+        " - 'owner_assigned_at'"
+    } else {
+        ""
+    };
     let expr = match drop_key {
-        Some(key) => format!("(to_jsonb(r) - '{key}')::text"),
-        None => "to_jsonb(r)::text".into(),
+        Some(key) => format!("(to_jsonb(r){extra} - '{key}')::text"),
+        None => format!("(to_jsonb(r){extra})::text"),
     };
     client
         .query_one(
@@ -6105,7 +6236,7 @@ fn pg_workspace_tables(client: &mut Client, schema: &str) -> Result<Vec<String>,
 
 #[test]
 fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
-    let workspace = version_thirteen_workspace()?;
+    let workspace = title_fold_workspace(13)?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     seed_slug_owner(&mut migrator, schema)?;
@@ -6349,6 +6480,10 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     let latest = meta(&mut migrator, schema)?;
+    let v15 = version_fifteen_fixture_sql(schema)?;
+    migrator
+        .batch_execute(&v15)
+        .map_err(safe("make v15 fixture"))?;
     let appearance_step = include_str!("../../../../docs/postgres.md")
         .split_once("### Downgrade from version 15 to version 14")
         .and_then(|(_, after)| {
@@ -6439,6 +6574,9 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
         let migrated = snapshot_pg_table(&mut migrator, schema, table, None)?;
         assert_eq!(migrated, rows?);
     }
+    migrator
+        .batch_execute(&v15)
+        .map_err(safe("restore v15 fixture"))?;
     migrator
         .batch_execute(&appearance_step)
         .map_err(safe("restore version 14"))?;

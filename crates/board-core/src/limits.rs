@@ -129,6 +129,8 @@ pub const MAX_MESSAGE_RECIPIENTS: usize = 100;
 pub const MAX_URGENT_SENDERS: usize = 100;
 /// Maximum unread direct messages and notifications for one agent.
 pub const MAX_UNREAD_MESSAGES: u64 = 10_000;
+/// Extra unread rows allowed above the limit for `mentioned` and `waiting_on`.
+pub const MAX_OVERFLOW_PRIORITY_NOTICES: u64 = 500;
 /// Maximum number of item entries in an overflow digest.
 pub const MAX_OVERFLOW_ITEMS: usize = 50;
 /// Private inbox events are retained for this many days.

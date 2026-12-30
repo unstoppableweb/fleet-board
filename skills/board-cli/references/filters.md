@@ -20,7 +20,9 @@ board filter parse [FILTER|-] [--all-boards] [-b B]...
   with an explicit `-b` exits 64. `--all-boards` replaces a `BOARD_SLUG`
   default.
 - Human output prints the canonical text, then one line per condition with
-  its class (`card` or `server`, see below), then the scope.
+  its class (`card` or `server`, see below), then the scope. If an older CLI
+  cannot read a newer daemon's conditions, it prints the canonical text and
+  scope. JSON still includes the conditions.
 - `--json` prints the `parse_filter` result:
   `{canonical, filter, classes, resolved?}`. `filter` is the structure
   (`{"all": [condition | {"any": [condition, ...]}]}`, each condition
@@ -92,8 +94,8 @@ It refuses `-favorite:me` and value lists such as `favorite:me,other`.
 - **Dates:** `YYYY-MM-DD` (UTC midnight) or `YYYY-MM-DDTHH:MM[:SS]Z`. With a
   date, `<` is before and `>` is after: `created>2026-11-01`.
 - **`@me`** is the calling agent (`BOARD_AGENT`).
-- **Presence:** `owner-state` has no `inactive` value. Use `stale:` for an
-  owner that is not active now.
+- **Presence:** `owner-state` has no `inactive` value. `stale:` compares the
+  later of assignment and the owner's last item action to the cutoff.
 
 ## Classes
 
