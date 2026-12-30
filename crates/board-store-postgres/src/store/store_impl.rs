@@ -17,6 +17,7 @@ use board_core::{
     MilestoneName, NewAgent, Page, PageRequest, ProjectId, ProjectMilestone, RelationRecord,
     Status, StatusId, StatusMessage, StatusRef, StoreId, TaskId, Timestamp, TokenDigest,
     WikiLimits, WikiPath,
+    board::BoardOrder,
     id::WikiPageId,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
@@ -146,15 +147,78 @@ impl Store for PgStore {
     fn supports_favorites(&self) -> bool {
         true
     }
+    fn supports_board_order(&self) -> bool {
+        true
+    }
+    async fn get_board_order(&self, actor: &board_core::ActorRef) -> Result<BoardOrder> {
+        let agent = board_store::personal_owner(actor)?.to_string();
+        let actor = actor.clone();
+        let scoped = self.grants_only();
+        self.read(move |c, _| {
+            db::authorize_reader(c, &actor)?;
+            let row = c.opt(
+                "SELECT revision, (SELECT coalesce(jsonb_agg(b.id ORDER BY r.rank), '[]')::text
+                 FROM jsonb_array_elements_text(o.ids::jsonb) WITH ORDINALITY r(id,rank)
+                 JOIN @.boards b ON b.id=r.id WHERE NOT $2 OR EXISTS
+                 (SELECT 1 FROM @.board_members WHERE board_id=b.id AND agent_id=$1))
+                 FROM @.agent_board_order o WHERE o.agent_id=$1",
+                &[&agent, &scoped],
+            )?;
+            let Some(row) = row else {
+                return Ok(BoardOrder::default());
+            };
+            Ok(BoardOrder {
+                revision: db::col(&row, 0)?,
+                ids: db::decode(db::col(&row, 1)?)?,
+            })
+        })
+        .await
+    }
+    async fn set_board_order(
+        &self,
+        ctx: &WriteCtx,
+        ids: Vec<BoardId>,
+        if_revision: i64,
+    ) -> Result<Written<i64>> {
+        let agent = board_store::personal_owner(&ctx.actor)?.to_string();
+        board_store::validate_board_order(&ids)?;
+        let ids = db::encode(&ids)?;
+        self.write(ctx, (agent, ids), move |m, (agent, ids)| {
+            if !m.c.flag(
+                "SELECT count(*)=jsonb_array_length($2::text::jsonb)
+                 FROM jsonb_array_elements_text($2::text::jsonb) r(id)
+                 JOIN @.boards b ON b.id=r.id WHERE NOT $3 OR EXISTS
+                 (SELECT 1 FROM @.board_members WHERE board_id=b.id AND agent_id=$1)",
+                &[&agent, &ids, &m.admin_grants_only],
+            )? {
+                return Err(StoreError::NotFound { what: "board" });
+            }
+            let row = m.c.opt(
+                "SELECT revision, ids=$2 FROM @.agent_board_order WHERE agent_id=$1",
+                &[&agent, &ids],
+            )?;
+            let (current, same) = match row {
+                Some(row) => (db::col(&row, 0)?, db::col(&row, 1)?),
+                None => (0, false),
+            };
+            let revision = board_store::board_order_revision(current, if_revision, same)?;
+            if revision != current {
+                m.c.exec("INSERT INTO @.agent_board_order(agent_id,revision,ids) VALUES($1,$2,$3)
+                    ON CONFLICT(agent_id) DO UPDATE SET revision=excluded.revision, ids=excluded.ids",
+                    &[&agent, &revision, &ids])?;
+            }
+            Ok(revision)
+        }).await
+    }
     fn supports_milestones(&self) -> bool {
         true
     }
     async fn favorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
-        let agent = board_store::favorite_owner(&ctx.actor)?;
+        let agent = board_store::personal_owner(&ctx.actor)?;
         self.write(ctx, (agent, item, true), favorites::set).await
     }
     async fn unfavorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
-        let agent = board_store::favorite_owner(&ctx.actor)?;
+        let agent = board_store::personal_owner(&ctx.actor)?;
         self.write(ctx, (agent, item, false), favorites::set).await
     }
     async fn list_favorites(

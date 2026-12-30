@@ -152,6 +152,10 @@ Click anywhere on either row, or press Enter or Space when it has focus.
 The triangle follows the label, including on the Waiting on me quick view.
 The indented Tasks link opens the board.
 
+The tree reads the viewer's saved order on open when the server offers
+`board.order.v1`. It starts in slug order and appends unranked boards.
+Use drag, the row menu, or Alt+Up and Alt+Down to move a board and its links.
+
 ## Bundle budget
 
 `scripts/check-ui-budget.sh` (run by `build-ui.sh` and CI) measures every
@@ -175,7 +179,7 @@ everywhere; it fails above a checked limit:
   Navigation belongs to the app shell because every view shares it. A task
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
-  cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
+  cap of 9,035 B (8,935 B measured plus 100 B of room). Ignore only the
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.

@@ -19,8 +19,8 @@ export function writeClipboard(text: string): Promise<void> {
   return clipboard === undefined ? Promise.reject(new Error("no clipboard")) : clipboard.writeText(egressText(text));
 }
 
-/** Sets a copy event's plain text, redacted. */
-export function setClipboardData(data: DataTransfer, text: string): void {
+/** Sets plain text on a browser transfer, redacted. */
+export function setTransferText(data: DataTransfer, text: string): void {
   data.setData("text/plain", egressText(text));
 }
 

@@ -28,7 +28,7 @@ import { noteEdit } from "../navGuard";
 import { minuteNow } from "./clock";
 import type { MentionDirectory } from "./MentionField";
 import { redactText } from "../safeLinks";
-import { setClipboardData } from "../egress";
+import { setTransferText } from "../egress";
 
 export interface RichInputProps {
   /** The stored text; setting another value (a clear after posting) rebuilds the editor. */
@@ -725,7 +725,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
     const range = selectionRange(root);
     if (range === null || range.from === range.to || e.clipboardData === null) return;
     const segments = model();
-    setClipboardData(e.clipboardData, redactText(serialize(sliceSegments(segments, range.from, range.to))));
+    setTransferText(e.clipboardData, redactText(serialize(sliceSegments(segments, range.from, range.to))));
     e.preventDefault();
     if (cut && !props.readOnly) apply(replaceRange(segments, range.from, range.to, []));
   };

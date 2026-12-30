@@ -16613,7 +16613,47 @@ fn runbook_51_to_50() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 51 → 50: remove the project milestones table, column, indexes and triggers.")
 }
 
+fn board_order_predecessor(path: &std::path::Path) -> TestResult {
+    let conn = Connection::open(path)?;
+    let version = conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+    if version == 53 {
+        drop(conn);
+        run_in_sqlite3_shell(
+            path,
+            &runbook_step("  -- 53 → 52: remove personal board order.")?,
+        )?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn board_order_upgrade_and_downgrade_keep_workspace() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board-order.db");
+    let before = SqliteStore::open(&path)?;
+    let actor = test_actor(&before).await?;
+    let head = before.head().await?;
+    before.close().await?;
+    board_order_predecessor(&path)?;
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.head().await?, head);
+    assert_eq!(upgraded.get_board_order(&actor).await?, Default::default());
+    assert!(dir.path().join("board-order.db.pre-53.bak").exists());
+    upgraded.close().await?;
+    Connection::open(&path)?.pragma_update(None, "user_version", 54)?;
+    let step = runbook_step("  -- 53 → 52: remove personal board order.")?;
+    refused_44_to_43(&path, &step, "this step needs user_version 53", 54)?;
+    let conn = Connection::open(&path)?;
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM agent_board_order", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
 fn step_down_52_to_51(path: &std::path::Path) -> TestResult {
+    board_order_predecessor(path)?;
     run_in_sqlite3_shell(
         path,
         &runbook_step("  -- 52 → 51: remove the project appearance format marker.")?,
@@ -16979,7 +17019,7 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
     let direct = SqliteStore::open(&path)?;
     assert_eq!(direct.head().await?, head);
     direct.close().await?;
-    assert_eq!(version(&path)?, 52);
+    assert_eq!(version(&path)?, SCHEMA_VERSION);
     let backup = dir.path().join("milestones-upgrade.db.pre-52.bak");
     assert_eq!(version(&backup)?, 51);
     step_down_52_to_51(&path)?;
@@ -17223,16 +17263,31 @@ async fn project_appearance_downgrade_guards() -> TestResult {
     let store = SqliteStore::open(&path)?;
     let (ctx, styled) = fixture_project_appearance(&store).await?;
     let step = runbook_step("  -- 52 → 51: remove the project appearance format marker.")?;
+    let mut copy = 0;
+    let mut refuse_live = || -> TestResult {
+        copy += 1;
+        let snapshot = dir.path().join(format!("appearance-{copy}.db"));
+        Connection::open(&path)?
+            .execute("VACUUM INTO ?", [snapshot.to_str().ok_or("fixture path")?])?;
+        board_order_predecessor(&snapshot)?;
+        refused_44_to_43(
+            &snapshot,
+            &step,
+            "project appearance data must be absent",
+            52,
+        )
+    };
     let refuse = |p: &std::path::Path| {
         refused_44_to_43(p, &step, "project appearance data must be absent", 52)
     };
-    refuse(&path)?;
+    refuse_live()?;
     clear_fixture_project_appearance(&store, &ctx, styled).await?;
-    refuse(&path)?;
+    refuse_live()?;
     store
         .delete_item(&ctx, styled, false, false, Precondition::default())
         .await?;
     store.close().await?;
+    board_order_predecessor(&path)?;
 
     let card = r#"{"id":"prj_fixture","kind":"project","icon":"folder"}"#;
     let event = |data: &str| {

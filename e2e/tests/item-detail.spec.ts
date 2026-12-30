@@ -3085,7 +3085,7 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
     "BoardPicker.css",
     "Divider.js",
   ]);
-  const shellCap = 7831;
+  const shellCap = 9035;
   const drawingCap = 3393;
   let content = 0;
   let shell = 0;

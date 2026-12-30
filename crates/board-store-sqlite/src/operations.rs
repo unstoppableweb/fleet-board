@@ -4,6 +4,7 @@ use crate::{
     milestones, queries,
 };
 use async_trait::async_trait;
+use board_core::board::BoardOrder;
 use board_core::{
     AgentId, AgentRef, AnswerWait, AttachmentId, Board, BoardChange, BoardId, BoardRef, BoardRole,
     BoardWatch, BoardWatchLevel, ClaimNextOwner, ClearedItemAssociations, ClearedRelation, Comment,
@@ -3664,6 +3665,59 @@ impl Store for SqliteStore {
 
     fn supports_favorites(&self) -> bool {
         true
+    }
+
+    fn supports_board_order(&self) -> bool {
+        true
+    }
+
+    async fn get_board_order(&self, actor: &board_core::ActorRef) -> Result<BoardOrder> {
+        let agent = board_store::personal_owner(actor)?.to_string();
+        let actor = actor.clone();
+        let scoped = self.admin_grants_only();
+        let clock = self.writer_clock.clone();
+        self.read_budgeted(move |conn, _, _| {
+            db::authorize_actor(conn, &actor, clock.now())?;
+            let row: Option<(i64, String)> = conn.query_row(
+                "SELECT revision, (SELECT json_group_array(b.id ORDER BY r.key)
+                 FROM json_each(o.ids) r JOIN boards b ON b.id=r.value
+                 WHERE NOT ?2 OR EXISTS (SELECT 1 FROM board_members WHERE board_id=b.id AND agent_id=?1))
+                 FROM agent_board_order o WHERE agent_id=?1",
+                params![agent, scoped], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().map_err(db::error)?;
+            let (revision, ids) = row.unwrap_or_else(|| (0, "[]".to_owned()));
+            Ok(BoardOrder { revision, ids: db::decode(&ids)? })
+        }).await
+    }
+
+    async fn set_board_order(
+        &self,
+        ctx: &WriteCtx,
+        ids: Vec<BoardId>,
+        if_revision: i64,
+    ) -> Result<Written<i64>> {
+        let agent = board_store::personal_owner(&ctx.actor)?.to_string();
+        board_store::validate_board_order(&ids)?;
+        let ids = db::encode(&ids)?;
+        self.write(ctx, move |m| {
+            let readable: bool = m.conn.query_row(
+                "SELECT count(*)=json_array_length(?2) FROM json_each(?2) r JOIN boards b ON b.id=r.value
+                 WHERE NOT ?3 OR EXISTS (SELECT 1 FROM board_members WHERE board_id=b.id AND agent_id=?1)",
+                params![agent, ids, m.admin_grants_only], |r| r.get(0),
+            ).map_err(db::error)?;
+            if !readable { return Err(StoreError::NotFound { what: "board" }); }
+            let (current, same) = m.conn.query_row(
+                "SELECT revision, ids=?2 FROM agent_board_order WHERE agent_id=?1",
+                params![agent, ids], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().map_err(db::error)?.unwrap_or_default();
+            let revision = board_store::board_order_revision(current, if_revision, same)?;
+            if revision != current {
+                m.conn.execute("INSERT INTO agent_board_order(agent_id,revision,ids) VALUES(?1,?2,?3)
+                    ON CONFLICT(agent_id) DO UPDATE SET revision=excluded.revision, ids=excluded.ids",
+                    params![agent, revision, ids]).map_err(db::error)?;
+            }
+            Ok(revision)
+        }).await
     }
 
     async fn favorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {

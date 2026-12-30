@@ -111,7 +111,7 @@ pub fn missing_scope() -> StoreError {
 impl Scope {
     pub fn replay_agent(&self, actor: &board_core::ActorRef) -> Result<AgentId, StoreError> {
         let member = match self.method {
-            "favorite" | "unfavorite" => crate::favorite_owner(actor)?,
+            "favorite" | "unfavorite" | "set_board_order" => crate::personal_owner(actor)?,
             _ => actor.id().ok_or(StoreError::Unauthorized)?,
         };
         self.check_agent(member)?;

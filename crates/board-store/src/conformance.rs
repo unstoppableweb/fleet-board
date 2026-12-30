@@ -3886,6 +3886,72 @@ where
     Ok(())
 }
 
+/// Checks personal order, lost access and a save from a second window.
+#[doc(hidden)]
+pub async fn board_order_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+
+    let first = make_board(&store, "order-first", 1).await?.board.id;
+    let second = make_board(&store, "order-second", 2).await?.board.id;
+    let owner = context(store.as_ref(), 3).await?;
+    let reader = context_as(store.as_ref(), "order-reader", 4).await?;
+    let agent = reader.actor.id().ok_or(StoreError::Unauthorized)?;
+    let save = |ids, revision| {
+        run(
+            agent,
+            "set_board_order",
+            Target::Global,
+            store.set_board_order(&reader, ids, revision),
+        )
+    };
+    let read = || store.get_board_order(&reader.actor);
+    let a = read().await?;
+    let b = read().await?;
+    assert_eq!(a, board_core::board::BoardOrder::default());
+    assert!(matches!(
+        save(vec![first, first], 0).await,
+        Err(StoreError::Invalid(_))
+    ));
+    let before = store.head().await?;
+    let private = store.inbox_head(agent).await?;
+    let saved = save(vec![second, first], a.revision).await?;
+    assert_eq!(saved.cursor, before);
+    assert_eq!(store.inbox_head(agent).await?, private);
+    assert_eq!(saved.value, 1);
+    assert_eq!(
+        save(vec![first, second], b.revision).await,
+        Err(StoreError::Conflict(ConflictReason::BoardOrderChanged))
+    );
+    let current = read().await?;
+    assert_eq!(current.ids, [second, first]);
+    assert_eq!(save(current.ids, current.revision).await?.value, 1);
+    assert!(store.get_board_order(&owner.actor).await?.ids.is_empty());
+    let admin = WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        ..reader.clone()
+    };
+    assert_eq!(
+        store.get_board_order(&admin.actor).await,
+        Err(StoreError::Unauthorized)
+    );
+    assert_eq!(
+        store.set_board_order(&admin, vec![], 0).await,
+        Err(StoreError::Unauthorized)
+    );
+    store
+        .add_member(&owner, first, board_core::AgentLookup::Id(agent), None)
+        .await?;
+    store.set_admin_grants_only(true);
+    assert_eq!(read().await?.ids, [first]);
+    assert!(matches!(
+        save(vec![first, second], 1).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    assert_eq!(save(vec![first], 1).await?.value, 2);
+    assert_eq!(read().await?.ids, [first]);
+    Ok(())
+}
+
 /// Expands backend-neutral contract cases into independent multi-thread Tokio tests.
 ///
 /// The factory must be a zero-argument async expression returning a fresh
@@ -3909,6 +3975,12 @@ macro_rules! conformance_tests {
 macro_rules! __conformance_tests {
     ($factory:expr, $pattern:pat, $store:ident) => {
         mod board_store_conformance {
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_order_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_order_contract($store).await
+            }
             #[tokio::test(flavor = "multi_thread")]
             async fn favorites_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;

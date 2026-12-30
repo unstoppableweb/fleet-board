@@ -74,7 +74,7 @@ pub trait Method {
 }
 
 /// RPC method names supported by this crate, in manifest order.
-pub const METHOD_NAMES: [&str; 111] = [
+pub const METHOD_NAMES: [&str; 113] = [
     "daemon_status",
     "shutdown",
     "register_agent",
@@ -99,6 +99,8 @@ pub const METHOD_NAMES: [&str; 111] = [
     "watch_board",
     "unwatch_board",
     "list_board_watches",
+    "get_board_order",
+    "set_board_order",
     "list_members",
     "set_member_role",
     "list_statuses",
@@ -244,6 +246,28 @@ pub struct RegisterAgentParams {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhoamiParams {}
+
+/// Parameters for the authenticated viewer's board order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetBoardOrderParams {}
+
+/// A replacement order from a known revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetBoardOrderParams {
+    /// Board IDs in display order.
+    pub ids: Vec<board_core::BoardId>,
+    /// Revision from the last read or successful save.
+    pub if_revision: i64,
+}
+
+/// The revision saved by the write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardOrderSaved {
+    /// The saved revision.
+    pub revision: i64,
+}
 
 /// Parameters for `get_agent`.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -3113,6 +3137,10 @@ method!(
     AgentRegistered
 );
 method!(WhoamiMethod, "whoami", false, WhoamiParams, AgentView);
+#[rustfmt::skip]
+method!(GetBoardOrderMethod, "get_board_order", false, GetBoardOrderParams, board_core::board::BoardOrder);
+#[rustfmt::skip]
+method!(SetBoardOrderMethod, "set_board_order", true, SetBoardOrderParams, BoardOrderSaved);
 method!(
     GetAgentMethod,
     "get_agent",
@@ -3902,6 +3930,10 @@ pub enum RequestBody {
     Unfavorite(FavoriteParams),
     /// List or check the authenticated agent's favorites.
     ListFavorites(ListFavoritesParams),
+    /// Read the caller's personal board order.
+    GetBoardOrder(GetBoardOrderParams),
+    /// Replace the caller's personal board order.
+    SetBoardOrder(SetBoardOrderParams),
     /// List item cards with server-side filters.
     ListItems(ListItemsParams),
     /// Find item cards by pull request or repository across every board.
@@ -4083,6 +4115,8 @@ impl RequestBody {
             Self::Favorite(_) => "favorite",
             Self::Unfavorite(_) => "unfavorite",
             Self::ListFavorites(_) => "list_favorites",
+            Self::GetBoardOrder(_) => "get_board_order",
+            Self::SetBoardOrder(_) => "set_board_order",
             Self::ListItems(_) => "list_items",
             Self::FindItems(_) => "find_items",
             Self::MentionsOf(_) => "mentions_of",
@@ -4184,6 +4218,7 @@ impl RequestBody {
                 | Self::SetTaskMilestone(_)
                 | Self::CreateItem(_)
                 | Self::Favorite(_)
+                | Self::SetBoardOrder(_)
                 | Self::Unfavorite(_)
                 | Self::UpdateItem(_)
                 | Self::MoveItem(_)

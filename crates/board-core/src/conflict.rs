@@ -27,6 +27,9 @@ pub enum ConflictReason {
     /// The icon or color changed since the caller read the board.
     #[error("the board icon or color changed")]
     BoardAppearanceMismatch,
+    /// The viewer's order changed since it was read.
+    #[error("the saved board order changed")]
+    BoardOrderChanged,
     /// An optimistic status check did not match.
     #[error("status mismatch: the item is in {current_status}")]
     StatusMismatch {

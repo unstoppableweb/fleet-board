@@ -1,5 +1,5 @@
 use board_core::{ActorRef, AgentId, InboxEventBody, ItemId, ItemRef, PageRequest};
-use board_store::{FavoritesPage, Store, WriteCtx, Written, favorite_owner};
+use board_store::{FavoritesPage, Store, WriteCtx, Written, personal_owner};
 use rusqlite::params;
 use std::collections::HashSet;
 
@@ -12,7 +12,7 @@ impl SqliteStore {
         reference: ItemRef,
         add: bool,
     ) -> Result<Written<()>> {
-        let agent = favorite_owner(&ctx.actor)?;
+        let agent = personal_owner(&ctx.actor)?;
         self.write(ctx, move |mutation| {
             let item = if mutation.admin_grants_only {
                 queries::hosted_item(mutation.conn, &reference, agent)?
@@ -43,7 +43,7 @@ impl SqliteStore {
         item: Option<ItemId>,
         page: Option<PageRequest>,
     ) -> Result<FavoritesPage> {
-        let agent = favorite_owner(actor)?;
+        let agent = personal_owner(actor)?;
         let actor = actor.clone();
         let clock = self.writer_clock.clone();
         let (limit, after) = FavoritesPage::bounds(item, page.as_ref())?;

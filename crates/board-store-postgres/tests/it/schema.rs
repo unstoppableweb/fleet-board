@@ -24,7 +24,8 @@ use crate::{
 };
 
 /// The SQLite tables this workspace ports, plus the hosted blob state.
-const PORTED: [&str; 49] = [
+const PORTED: [&str; 50] = [
+    "agent_board_order",
     "agents",
     "attachments",
     "blob_erasure_sources",
@@ -1462,6 +1463,20 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
 }
 
 #[test]
+fn board_order_upgrade_keeps_workspace_and_private_head() -> TestResult {
+    check_private_head(15)
+}
+
+fn board_order_predecessor_sql(schema: &str) -> String {
+    format!(
+        "SELECT {schema}.acquire_workspace_write_lock();
+         DROP TABLE {schema}.agent_board_order;
+         UPDATE {schema}.meta SET value='15' WHERE key='postgres_schema';
+         UPDATE {schema}.meta SET value='52' WHERE key='sqlite_schema';"
+    )
+}
+
+#[test]
 fn wait_upgrade_keeps_workspace_and_private_head() -> TestResult {
     check_private_head(8)
 }
@@ -1724,9 +1739,10 @@ fn project_appearance_downgrade_guards() -> TestResult {
     let checks = step.trim_start().strip_prefix("BEGIN;").ok_or("BEGIN")?;
     let mut migrator = workspace.migrator()?;
     let before = meta(&mut migrator, schema)?;
+    let predecessor = board_order_predecessor_sql(schema);
     let mut refuse = |name: &str, seed: &str| -> TestResult {
         migrator
-            .batch_execute(&format!("BEGIN; {seed}"))
+            .batch_execute(&format!("BEGIN; {predecessor} {seed}"))
             .map_err(safe("seed appearance"))?;
         let error = migrator
             .batch_execute(checks)
@@ -1800,7 +1816,7 @@ fn project_appearance_downgrade_guards() -> TestResult {
         refuse(name, &sql)?;
     }
     migrator
-        .batch_execute(&step)
+        .batch_execute(&format!("BEGIN; {predecessor} {checks}"))
         .map_err(safe("downgrade after deletion"))?;
     let after = meta(&mut migrator, schema)?;
     assert_eq!(after["postgres_schema"], "14");
@@ -6377,6 +6393,12 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     let latest = meta(&mut migrator, schema)?;
+    migrator
+        .batch_execute(&format!(
+            "BEGIN; {} COMMIT;",
+            board_order_predecessor_sql(schema)
+        ))
+        .map_err(safe("set up schema 15"))?;
     let appearance_step = include_str!("../../../../docs/postgres.md")
         .split_once("### Downgrade from version 15 to version 14")
         .and_then(|(_, after)| {

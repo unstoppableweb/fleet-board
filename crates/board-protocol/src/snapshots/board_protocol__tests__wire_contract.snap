@@ -1,6 +1,6 @@
 ---
 source: crates/board-protocol/src/tests.rs
-expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"delivery_channels\": channels,\n    \"delivery_private_events\": private_events, \"requests\": request_values,\n    \"responses\": responses, \"events\": event_values, \"historical_item_moved\":\n    round_trip(&historical), \"handoff_reasons\": handoff_reasons, \"errors\":\n    error_values, \"conflicts\": conflict_values, \"duplicate_status\":\n    round_trip(&duplicate_status()), \"welcome\": welcome, \"presence_sse\":\n    presence_sse, \"daemon_info\": daemon_info, \"structured_wait_message\":\n    round_trip(&structured_message), \"delivery_payload\":\n    round_trip(&delivery_payload()), \"agent_delivery_prefs\":\n    round_trip(&agent_with_delivery_prefs()),\n    \"structured_wait_message_summary\":\n    round_trip(&structured_message_summary), \"wiki_read\":\n    {\n        \"method\": \"POST\", \"path\": wiki::PATH_WIKI_READ, \"max_metadata_bytes\":\n        wiki::MAX_METADATA_BYTES, \"max_response_bytes\":\n        wiki::MAX_READ_RESPONSE_BYTES, \"headers\":\n        {\"board_id\": wiki::HEADER_BOARD, \"path\": wiki::HEADER_PATH},\n        \"response\": round_trip(&crate::Response::Ok(round_trip(&wiki_page))),\n    }, \"wiki_pages\":\n    {\n        \"method\": \"GET\", \"path\": wiki::PATH_WIKI_PAGES, \"query\":\n        round_trip(&wiki::WikiListQuery\n        { board: board_id(), limit: Some(1), after: None, }), \"response\":\n        round_trip(&crate::Response::Ok(wiki_listed)),\n    }, \"wiki_write\":\n    {\n        \"method\": \"POST\", \"path\": wiki::PATH_WIKI_WRITE, \"content_type\":\n        wiki::CONTENT_TYPE, \"max_metadata_bytes\": wiki::MAX_METADATA_BYTES,\n        \"operations\": [\"create\", \"replace\", \"append\"], \"headers\":\n        {\n            \"operation\": wiki::HEADER_OPERATION, \"board_id\":\n            wiki::HEADER_BOARD, \"path\": wiki::HEADER_PATH, \"page_id\":\n            wiki::HEADER_PAGE, \"expected_revision\":\n            wiki::HEADER_EXPECTED_REVISION, \"idempotency_key\":\n            crate::HEADER_X_BOARD_IDEMPOTENCY_KEY,\n        }, \"response\": round_trip(&crate::Response::Ok(wiki_written)),\n    },\n})"
+expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"delivery_channels\": channels,\n    \"delivery_private_events\": private_events, \"project_appearance_requests\":\n    appearance_requests, \"requests\": request_values, \"responses\": responses,\n    \"events\": event_values, \"historical_item_moved\": round_trip(&historical),\n    \"handoff_reasons\": handoff_reasons, \"errors\": error_values, \"conflicts\":\n    conflict_values, \"duplicate_status\": round_trip(&duplicate_status()),\n    \"welcome\": welcome, \"presence_sse\": presence_sse, \"daemon_info\":\n    daemon_info, \"structured_wait_message\": round_trip(&structured_message),\n    \"delivery_payload\": round_trip(&delivery_payload()),\n    \"agent_delivery_prefs\": round_trip(&agent_with_delivery_prefs()),\n    \"structured_wait_message_summary\":\n    round_trip(&structured_message_summary), \"wiki_read\":\n    {\n        \"method\": \"POST\", \"path\": wiki::PATH_WIKI_READ, \"max_metadata_bytes\":\n        wiki::MAX_METADATA_BYTES, \"max_response_bytes\":\n        wiki::MAX_READ_RESPONSE_BYTES, \"headers\":\n        {\"board_id\": wiki::HEADER_BOARD, \"path\": wiki::HEADER_PATH},\n        \"response\": round_trip(&crate::Response::Ok(round_trip(&wiki_page))),\n    }, \"wiki_pages\":\n    {\n        \"method\": \"GET\", \"path\": wiki::PATH_WIKI_PAGES, \"query\":\n        round_trip(&wiki::WikiListQuery\n        { board: board_id(), limit: Some(1), after: None, }), \"response\":\n        round_trip(&crate::Response::Ok(wiki_listed)),\n    }, \"wiki_write\":\n    {\n        \"method\": \"POST\", \"path\": wiki::PATH_WIKI_WRITE, \"content_type\":\n        wiki::CONTENT_TYPE, \"max_metadata_bytes\": wiki::MAX_METADATA_BYTES,\n        \"operations\": [\"create\", \"replace\", \"append\"], \"headers\":\n        {\n            \"operation\": wiki::HEADER_OPERATION, \"board_id\":\n            wiki::HEADER_BOARD, \"path\": wiki::HEADER_PATH, \"page_id\":\n            wiki::HEADER_PAGE, \"expected_revision\":\n            wiki::HEADER_EXPECTED_REVISION, \"idempotency_key\":\n            crate::HEADER_X_BOARD_IDEMPOTENCY_KEY,\n        }, \"response\": round_trip(&crate::Response::Ok(wiki_written)),\n    },\n})"
 ---
 {
   "agent_delivery_channels": [
@@ -112,6 +112,14 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "reason": "board_appearance_mismatch"
       },
       "message": "the board icon or color changed",
+      "retryable": false
+    },
+    "board_order_changed": {
+      "code": "conflict",
+      "details": {
+        "reason": "board_order_changed"
+      },
+      "message": "the saved board order changed",
       "retryable": false
     },
     "comment_deleted": {
@@ -3492,6 +3500,13 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "board": "web"
       }
     },
+    "get_board_order": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "get_board_order",
+      "params": {}
+    },
     "get_board_view": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -4246,6 +4261,18 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         ],
         "subject": "Hello",
         "urgent": true
+      }
+    },
+    "set_board_order": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "set_board_order",
+      "params": {
+        "ids": [
+          "brd_00000000000000000000000000"
+        ],
+        "if_revision": 2
       }
     },
     "set_member_role": {
@@ -5748,6 +5775,15 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "position": 2
           }
         ]
+      }
+    },
+    "get_board_order": {
+      "ok": true,
+      "result": {
+        "ids": [
+          "brd_00000000000000000000000000"
+        ],
+        "revision": 2
       }
     },
     "get_board_view": {
@@ -8252,6 +8288,12 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "thread": "msg_00000000000000000000000008"
       }
     },
+    "set_board_order": {
+      "ok": true,
+      "result": {
+        "revision": 3
+      }
+    },
     "set_member_role": {
       "ok": true,
       "result": {
@@ -8890,6 +8932,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "version_mismatch",
         "instructions_version_mismatch",
         "board_appearance_mismatch",
+        "board_order_changed",
         "status_mismatch",
         "already_owned",
         "owner_mismatch",
@@ -9066,6 +9109,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "wait.target_expired",
         "item.resolve_refs",
         "favorites.v1",
+        "board.order.v1",
         "project.milestones"
       ],
       "limits": {
@@ -9117,6 +9161,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "watch_board",
         "unwatch_board",
         "list_board_watches",
+        "get_board_order",
+        "set_board_order",
         "list_members",
         "set_member_role",
         "list_statuses",

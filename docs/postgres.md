@@ -174,6 +174,10 @@ three indexes, and the `guard_milestone()` trigger function. The
 for the reserved `icon` and `color` keys and advances the SQLite format
 marker to 52. It preserves item rows and needs no additional grant.
 
+**Version 16 (personal board order).** Migration `0016` adds
+`agent_board_order` and advances the SQLite format marker to 53.
+Apply the runtime grants again to let the daemon use the new table.
+
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
 creates or upgrades the schema. A run on a current schema changes

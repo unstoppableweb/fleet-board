@@ -621,6 +621,7 @@ impl<'a> HostedGate<'a> {
                 ConflictReason::VersionMismatch { .. }
                 | ConflictReason::InstructionsVersionMismatch { .. }
                 | ConflictReason::BoardAppearanceMismatch
+                | ConflictReason::BoardOrderChanged
                 | ConflictReason::StatusMismatch { .. }
                 | ConflictReason::AlreadyOwned { .. }
                 | ConflictReason::OwnerMismatch { .. }
@@ -709,6 +710,7 @@ impl<'a> HostedGate<'a> {
                 ConflictReason::VersionMismatch { .. }
                 | ConflictReason::InstructionsVersionMismatch { .. }
                 | ConflictReason::BoardAppearanceMismatch
+                | ConflictReason::BoardOrderChanged
                 | ConflictReason::StatusMismatch { .. }
                 | ConflictReason::AlreadyOwned { .. }
                 | ConflictReason::OwnerMismatch { .. }
