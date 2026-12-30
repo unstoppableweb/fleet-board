@@ -117,8 +117,10 @@ offered only when `board.unified_column` is present). Each card or row shows
 its board chip in place of the ref's slug, shows its own status name when it
 differs from the category title (kept visible and truncated on narrow list
 rows), and opens its normal item panel over this view without changing the
-layout or filters. List layout has no drag; closing a peek reveals or restores
-focus to the matching row or the layout control. Like a Linear view across
+layout or filters. List layout has no drag. Closing a peek keeps focus on
+another control in the view. When focus is lost or is on the opener's
+wrapper, the view reveals or restores focus to the matching row or the
+layout control. Like a Linear view across
 teams, each board keeps its own workflow; the departure is that the order
 within a category is fixed (priority, then board, then rank), since rank is
 per board. Wording and keys match the board view.

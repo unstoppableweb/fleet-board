@@ -16,7 +16,7 @@ export function attachOpenerKeys(o: OpenerOptions, s: OpenerState): void {
       queueMicrotask(() => {
         if (!back?.isConnected || o.drawer() === "mine") return;
         const active = document.activeElement;
-        if (!active?.isConnected || active.matches("html, body, #item-panel, #item-panel *")) back.focus({ preventScroll: true });
+        if (!active?.isConnected || active.contains(back) || active.closest("#item-panel")) back.focus({ preventScroll: true });
       });
     }),
   );
