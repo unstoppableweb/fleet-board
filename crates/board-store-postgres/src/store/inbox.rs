@@ -472,6 +472,8 @@ struct Inbox {
     regular: u64,
     digest: Option<MessageId>,
     seq: i64,
+    is_agent: bool,
+    has_warning: bool,
 }
 
 fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<AgentId, Inbox>> {
@@ -483,7 +485,8 @@ fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<Ag
         .first()
         .is_some_and(|message| message.kind == MessageKind::Direct);
     let rows = m.c.rows(
-        "SELECT requested.id, a.unread_count, a.inbox_seq, digest.id, CASE WHEN $2 THEN a.data END \
+        "SELECT requested.id, a.unread_count, a.inbox_seq, digest.id, CASE WHEN $2 THEN a.data END, \
+         a.kind='agent', EXISTS(SELECT 1 FROM @.messages w WHERE w.recipient=a.id AND w.topic='inbox_warning' AND w.read_at IS NULL) \
          FROM unnest($1::text[]) WITH ORDINALITY requested(id,ord) \
          LEFT JOIN @.agents a ON a.id=requested.id \
          LEFT JOIN @.messages digest ON digest.recipient=a.id AND digest.topic='overflow' AND digest.read_at IS NULL \
@@ -496,7 +499,9 @@ fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<Ag
         let missing = StoreError::NotFound { what: "agent" };
         let unread = unsigned(col::<Option<i64>>(row, 1)?.ok_or(missing)?)?;
         let digest = super::db::parsed(row, 3)?;
-        let regular = unread.saturating_sub(u64::from(digest.is_some()));
+        let is_agent: bool = col(row, 5)?;
+        let has_warning: bool = col(row, 6)?;
+        let regular = unread.saturating_sub(u64::from(digest.is_some()) + u64::from(has_warning));
         if direct {
             let agent: board_core::Agent = decode(col(row, 4)?)?;
             if agent.state != AgentState::Active
@@ -518,6 +523,8 @@ fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<Ag
                 regular,
                 digest,
                 seq: col(row, 2)?,
+                is_agent,
+                has_warning,
             },
         );
     }
@@ -530,6 +537,7 @@ pub(super) fn insert(m: &mut Mutation<'_, '_>, mut messages: &mut [Message]) -> 
         return Ok(());
     }
     let mut inboxes = inboxes(m, messages)?;
+    let mut admitted = std::collections::BTreeSet::new();
     while !messages.is_empty() {
         let mut overflow = BTreeMap::new();
         let mut end = messages.len();
@@ -546,6 +554,9 @@ pub(super) fn insert(m: &mut Mutation<'_, '_>, mut messages: &mut [Message]) -> 
                         < UNREAD_LIMIT + board_core::limits::MAX_OVERFLOW_PRIORITY_NOTICES)
             {
                 inbox.regular += 1;
+                if !matches!(message.topic, Some(Topic::Overflow | Topic::InboxWarning)) {
+                    admitted.insert(message.recipient);
+                }
             } else if let std::collections::btree_map::Entry::Vacant(entry) =
                 overflow.entry(message.recipient)
             {
@@ -577,6 +588,27 @@ pub(super) fn insert(m: &mut Mutation<'_, '_>, mut messages: &mut [Message]) -> 
         receive(m, batch, &mut inboxes)?;
         super::delivery::enqueue(m, batch, human)?;
         messages = rest;
+    }
+    let limit = board_core::limits::INBOX_WARNING_THRESHOLD;
+    let warn_for: Vec<_> = inboxes
+        .iter_mut()
+        .filter(|(id, i)| {
+            admitted.contains(id) && i.is_agent && !i.has_warning && i.regular >= limit
+        })
+        .map(|(&id, i)| {
+            i.has_warning = true;
+            id
+        })
+        .collect();
+    if !warn_for.is_empty() {
+        let owner = super::db::settings(&mut m.c)?.delivery.escalate_to;
+        let warnings: Vec<_> = warn_for
+            .into_iter()
+            .map(|id| board_core::inbox::inbox_warning_message(id, owner.as_ref(), m.ctx.now))
+            .collect();
+        insert_rows(&mut m.c, &warnings)?;
+        receive(m, &warnings, &mut inboxes)?;
+        super::delivery::enqueue(m, &warnings, false)?;
     }
     Ok(())
 }
