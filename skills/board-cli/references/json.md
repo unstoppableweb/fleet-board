@@ -537,7 +537,8 @@ A page with a time budget can stop at its deadline. `task list --all-boards`, `t
 
 `agent show`, `agent list` and `board board members` also read under this budget: they check board membership for the `delivery` summary.
 
-The CLI can retry the RPCs for `agent show`, `agent list` and `board board members` if they return retryable `unavailable`. The local administrator skips the delivery visibility check for `agent list`.
+The CLI can retry the RPCs for `agent show`, `agent list` and `board board members` if they return retryable `unavailable`.
+For `agent show` and `agent list`, the local administrator gets the delivery summary without a board-sharing check.
 For `query_busy`, it makes up to three retries with jittered waits based on 250 ms, 1 s and 2.5 s.
 For `query_budget`, it retries only if the first attempt reports that reason. The base wait is 1 s.
 Only when the last retry also stops do you get the error above, with exit 1.
@@ -580,7 +581,7 @@ If the connection closes after the transport accepts an RPC or upload, the error
 The error has `details.outcome: "unknown"` and `details.method`. This error maps to exit 9.
 For `timeout` and these disconnect errors of an RPC, `retryable` is true for reads and keyed requests only.
 These rules do not cover a download: its timeout is retryable with no key, and its disconnect is retryable and exits 1.
-A reply to `wiki read` or `wiki list` cut after its headers is retryable `unavailable` and exits 1.
+A cut reply body from `wiki read`, `wiki list` or the first read in `wiki append` gives retryable `unavailable` and exit 1.
 An upload with an unknown outcome requires a key for `retryable: true`. A batch shows the upload error in `failed[].error`.
 An all-channel probe shows the channel error in `errors[].error`. The first error sets the exit code.
 A probe takes no idempotency key. Check the recipient before you repeat a probe.

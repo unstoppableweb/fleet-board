@@ -91,11 +91,14 @@ pub(crate) async fn run(app: &App, command: Wiki) -> Result<u8> {
             let path = WikiPath::parse(&path)?;
             let markdown = read_markdown(&client, file).await?;
             let board = resolve_board(&client, board).await?;
-            let page = client.read_wiki(board, &path).await?.head.id;
+            let page = client
+                .read_wiki(board, &path)
+                .await
+                .map_err(|error| crate::read_reply_error("wiki", error))?;
             client
                 .write_wiki(
                     board,
-                    WikiWriteTarget::Append(page, expected_revision),
+                    WikiWriteTarget::Append(page.head.id, expected_revision),
                     markdown,
                 )
                 .await?

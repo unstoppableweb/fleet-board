@@ -2085,6 +2085,32 @@ async fn exit_five_prefers_json_unsupported_feature_over_stderr_text() -> TestRe
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exit_five_with_warning_and_unknown_json_retries_the_guarded_send() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let fleet = fake_fleet(dir.path()).await?;
+    let guarded = "--json session send ses_test - --steer --if-state idle,parked,running";
+    for object in [
+        r#"{"code":"unsupported_feature","details":{"feature":"other"}}"#,
+        r#"{"code":"unsupported_feature","details":{"feature":"other""#,
+    ] {
+        tokio::fs::write(
+            dir.path().join("refusal"),
+            format!("warning: send_turn.options\n  {object}\n"),
+        )
+        .await?;
+        let (result, args, sent) = fleet_attempt(&fleet, dir.path(), "idle", None).await?;
+        assert_eq!(args, [guarded]);
+        assert!(matches!(result, Attempt::Retry { .. }));
+        assert!(!sent);
+    }
+    let (result, args, sent) = fleet_attempt(&fleet, dir.path(), "idle", None).await?;
+    assert_eq!(args, [guarded]);
+    assert_eq!(result, Attempt::Delivered);
+    assert!(sent);
+    Ok(())
+}
+
 #[test]
 fn jitter_stays_within_exponential_cap() {
     for attempt in [1_u32, 2, 10, 100] {

@@ -684,11 +684,7 @@ enum FleetExit5Refusal {
 /// Under `--json`, fleet (PR #58 onwards) writes one JSON object to stderr:
 /// `{"code":"unsupported_feature","message":…,"details":{"feature":…}}`.
 /// Progress lines can precede the object.
-fn fleet_exit5_json(stderr: &[u8]) -> Option<FleetExit5Refusal> {
-    let last = stderr
-        .trim_ascii_end()
-        .rsplit(|&byte| byte == b'\n')
-        .next()?;
+fn fleet_exit5_json(stderr: &[u8], last: &[u8]) -> Option<FleetExit5Refusal> {
     let value = serde_json::from_slice::<serde_json::Value>(stderr)
         .or_else(|_| serde_json::from_slice(last))
         .ok()?;
@@ -758,9 +754,17 @@ fn fleet_failure(channel_id: &str, session: &str, output: &process::ProcessOutpu
 }
 
 fn classify_fleet_exit5(stderr: &[u8]) -> FleetExit5Refusal {
-    fleet_exit5_json(stderr).unwrap_or_else(|| {
-        let text = stderr.trim_ascii();
-        if text.is_empty() || text.starts_with(b"{") || !stderr.ends_with(b"\n") {
+    let text = stderr.trim_ascii();
+    let last = text
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    fleet_exit5_json(stderr, last).unwrap_or_else(|| {
+        if text.is_empty()
+            || text.starts_with(b"{")
+            || last.trim_ascii_start().starts_with(b"{")
+            || !stderr.ends_with(b"\n")
+        {
             return FleetExit5Refusal::Incomplete;
         }
         if stderr
