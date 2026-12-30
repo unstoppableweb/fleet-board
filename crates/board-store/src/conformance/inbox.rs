@@ -7981,9 +7981,9 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         .list_inbox(recipient, wf, PageRequest::first())
         .await?
         .items;
-    let w = warnings[0].body.as_str();
-    assert!(warnings.len() == 1 && w.contains("board inbox list") && !w.contains("--from"));
-    assert!(w.contains("board inbox mark-read") && !w.contains("mark-read --all"));
+    let warn = warnings[0].body.as_str();
+    assert!(warnings.len() == 1 && warn.contains("board inbox list") && !warn.contains("--from"));
+    assert!(warn.contains("board inbox mark-read") && !warn.contains("mark-read --all"));
     assert_eq!(store.unread_count(recipient).await?, 10_001);
     assert_eq!(store.unread_count(human).await?, 10_000);
     let mut send = direct(other)?;
