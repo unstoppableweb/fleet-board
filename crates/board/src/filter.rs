@@ -90,7 +90,7 @@ pub(crate) async fn explain(
         match result {
             ExplainResult::Known(result) => render(&result),
             ExplainResult::Future { canonical, .. } => {
-                println!("filter: {}", safe_text(&canonical))
+                println!("filter: {}", safe_text(&canonical));
             }
         }
         render_scope(scoped, all_boards);
