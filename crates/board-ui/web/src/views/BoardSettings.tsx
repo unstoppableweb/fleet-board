@@ -759,7 +759,7 @@ function Members(props: {
                   createEffect(() => {
                     if (!state.open) return;
                     // Until the menu loads, focus is still on the trigger.
-                    const anchor = state.anchor();
+                    const anchor = state.returnFocus?.();
                     const escape = (event: KeyboardEvent): void => {
                       if (event.key !== "Escape" || event.defaultPrevented || isComposing(event)) return;
                       event.preventDefault();
