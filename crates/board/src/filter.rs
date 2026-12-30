@@ -25,7 +25,7 @@ impl Method for ExplainMethod {
     type Result = ExplainResult;
 }
 
-/// Keep the daemon's terms for JSON even if this CLI cannot render them.
+/// Keep the daemon's terms and classes for JSON even if this CLI cannot render them.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(untagged)]
 enum ExplainResult {
@@ -33,7 +33,7 @@ enum ExplainResult {
     Future {
         canonical: String,
         filter: Map<String, Value>,
-        classes: Vec<PredicateClass>,
+        classes: Vec<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved: Option<Map<String, Value>>,
     },
