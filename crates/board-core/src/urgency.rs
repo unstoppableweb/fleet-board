@@ -225,7 +225,6 @@ const fn notice_urgency(
         | Topic::DeliveryRepointed
         | Topic::DeliveryRepointRefused
         | Topic::RoleChanged
-        | Topic::InboxWarning
         | Topic::Unknown => Urgency::Immediate,
         Topic::Comment
         | Topic::Subscribe
@@ -498,7 +497,7 @@ mod tests {
     ];
 
     /// Every topic. `topic_list_is_complete` fails when one is missing.
-    const TOPICS: [Topic; 23] = [
+    const TOPICS: [Topic; 22] = [
         Topic::Comment,
         Topic::Status,
         Topic::Owner,
@@ -509,7 +508,6 @@ mod tests {
         Topic::BoardJoined,
         Topic::InstructionsChanged,
         Topic::Overflow,
-        Topic::InboxWarning,
         Topic::DeliveryDegraded,
         Topic::DeliveryRecovered,
         Topic::DeliveryRepointed,

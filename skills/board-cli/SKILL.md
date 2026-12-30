@@ -589,10 +589,7 @@ A full message (`board inbox read`, `board inbox hook`) and each delivery payloa
 
 Comments notify the item's owner under the existing rules and subscribers at level `all`. Creating an item subscribes its creator at `all` by default (`--creator-level status` for less, `none` for no subscription; the daemon-wide default is `subscription.creator-level`), so an owner's comment on work you filed reaches you. Status changes notify subscribers at `status` or `all` and the owner with the change message. Ownership changes notify the previous and new owners and subscribers at `status` or `all`; adding a subscriber notifies that agent when their level is `status` or `all`. When a task becomes unblocked, its owner and subscribers at `status` or `all` receive `deps_cleared`. Setting or replacing a wait always notifies the waited-on agent; the owner and subscribers at `status` or `all` also hear about it. Clearing a wait, or replacing it with another agent, notifies the previous target unless they were the actor, plus the owner and `status`/`all` subscribers. A `waiting_on` body contains the question or says who cleared the wait and whether by comment. Subscribers at `none` receive no item notifications, except a reply in a comment thread that they take part in. Automatic board joins and instruction changes also notify the affected agent or members. The acting agent is omitted by default; a human or the local administrator can enable it with `board settings set inbox.notify-self true`. Read messages expire after the configured retention, seven days by default. Direct sends are limited to 60 per sender per minute and 10 per sender/recipient pair per minute. At the unread limit, a direct send returns `conflict/inbox_full`.
 
-The inbox limit is 10,000 unread rows, excluding the overflow digest and
-`inbox_warning`. At 8,000 regular unread rows, an agent receives one
-`inbox_warning` notice (not repeated while unread) naming `board inbox list`
-and `board inbox mark-read <id>...`.
+The inbox limit is 10,000 unread rows, excluding the overflow digest.
 The server always gives each `member_removed` notice its own row and leaves
 the digest unchanged. For agents, the server keeps `mentioned` and
 `waiting_on` rows through 10,500 regular unread messages, then folds them

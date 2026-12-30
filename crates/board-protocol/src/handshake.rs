@@ -76,7 +76,6 @@ pub const TOPICS: &[&str] = &[
     "board_joined",
     "instructions_changed",
     "overflow",
-    "inbox_warning",
     "deps_cleared",
     "waiting_on",
     "delivery_degraded",

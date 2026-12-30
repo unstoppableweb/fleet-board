@@ -9223,7 +9223,6 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "board_joined",
         "instructions_changed",
         "overflow",
-        "inbox_warning",
         "deps_cleared",
         "waiting_on",
         "delivery_degraded",

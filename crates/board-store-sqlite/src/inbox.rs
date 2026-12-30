@@ -360,30 +360,14 @@ fn moved_to(conn: &Connection, message: &Message) -> Result<Option<board_core::S
 }
 
 fn regular_unread(conn: &Connection, agent: AgentId) -> Result<u64> {
-    let sql = "SELECT COUNT(*) FROM messages WHERE recipient=? AND topic IN ('overflow','inbox_warning') AND read_at IS NULL";
-    let exempt = conn
-        .query_row(sql, [agent.to_string()], |r| db::unsigned(r, 0))
+    let has_digest: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=? AND topic='overflow' AND read_at IS NULL)",
+            [agent.to_string()],
+            |r| r.get(0),
+        )
         .map_err(db::error)?;
-    Ok(unread(conn, agent)?.saturating_sub(exempt))
-}
-
-fn maybe_warn(m: &mut Mutation<'_>, agent: AgentId) -> Result<()> {
-    let limit = board_core::limits::INBOX_WARNING_THRESHOLD;
-    let sql = "SELECT kind='agent' AND unread_count>=?2 AND NOT EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND topic='inbox_warning' AND read_at IS NULL) FROM agents WHERE id=?1";
-    let p = params![agent.to_string(), db::integer(limit)?];
-    let eligible = m
-        .conn
-        .query_row(sql, p, |r| r.get(0))
-        .optional()
-        .map_err(db::error)?
-        .unwrap_or(false);
-    if eligible && regular_unread(m.conn, agent)? >= limit {
-        insert(
-            m,
-            &mut board_core::inbox::inbox_warning_message(agent, m.ctx.now),
-        )?;
-    }
-    Ok(())
+    Ok(unread(conn, agent)?.saturating_sub(u64::from(has_digest)))
 }
 
 fn insert(m: &mut Mutation<'_>, message: &mut Message) -> Result<()> {
@@ -426,11 +410,7 @@ fn insert(m: &mut Mutation<'_>, message: &mut Message) -> Result<()> {
             params![db::integer(head.seq.0)?, message.id.to_string()],
         )
         .map_err(db::error)?;
-    crate::delivery::enqueue(m, message, human)?;
-    if !matches!(message.topic, Some(Topic::Overflow | Topic::InboxWarning)) {
-        maybe_warn(m, message.recipient)?;
-    }
-    Ok(())
+    crate::delivery::enqueue(m, message, human)
 }
 
 pub(crate) fn read(m: &mut Mutation<'_>, ids: Vec<MessageId>) -> Result<Vec<Message>> {

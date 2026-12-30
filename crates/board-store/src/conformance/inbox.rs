@@ -7974,17 +7974,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         }
     }
     assert_eq!(accepted, 10_000);
-    // Rule 3: one warning at 8,000 unread, not repeated while unread.
-    let mut wf = InboxFilter::default();
-    (wf.topic, wf.unread_only) = (Some(Topic::InboxWarning), true);
-    let warnings = store
-        .list_inbox(recipient, wf, PageRequest::first())
-        .await?
-        .items;
-    let warn = warnings[0].body.as_str();
-    assert!(warnings.len() == 1 && warn.contains("board inbox list") && !warn.contains("--from"));
-    assert!(warn.contains("board inbox mark-read") && !warn.contains("mark-read --all"));
-    assert_eq!(store.unread_count(recipient).await?, 10_001);
+    assert_eq!(store.unread_count(recipient).await?, 10_000);
     assert_eq!(store.unread_count(human).await?, 10_000);
     let mut send = direct(other)?;
     send.recipients.push(recipient);
@@ -8037,7 +8027,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?
         .value
         .comment;
-    assert_eq!(store.unread_count(recipient).await?, 10_004);
+    assert_eq!(store.unread_count(recipient).await?, 10_003);
     assert_eq!(
         (
             unread_topic_count(store.as_ref(), human, Topic::Mentioned).await?,
@@ -8134,7 +8124,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
             board_core::Precondition::default(),
         )
         .await?;
-    assert_eq!(store.unread_count(recipient).await?, 10_002);
+    assert_eq!(store.unread_count(recipient).await?, 10_001);
     // A human's change folded last keeps the aggregate at
     // digest. It covers many actors, not the one of the last fold.
     let overflow = || {
@@ -8175,11 +8165,11 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         store.set_waiting(&a, items[1], wq.clone(), pre).await?;
         store.clear_waiting(&a, items[1], None, pre).await?;
     }
-    assert_eq!(store.unread_count(recipient).await?, 10_502);
+    assert_eq!(store.unread_count(recipient).await?, 10_501);
     assert_eq!(overflow().await?.items[0].id, refolded[0].id);
     store.set_waiting(&a, items[1], wq, pre).await?;
     let capped = overflow().await?.items;
-    assert_eq!(store.unread_count(recipient).await?, 10_502);
+    assert_eq!(store.unread_count(recipient).await?, 10_501);
     assert_ne!(capped[0].id, refolded[0].id, "501st priority notice folded");
     assert!(capped[0].body.as_str().contains("- waiting_on: 1"));
 
@@ -8210,7 +8200,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
             StoreError::Internal("the unread list includes a removal notice above the limit".into())
         })?;
     assert!(overflow().await?.items == capped, "the digest is unchanged");
-    assert_eq!(store.unread_count(recipient).await?, 10_503);
+    assert_eq!(store.unread_count(recipient).await?, 10_502);
     let direct_row = first_dm()
         .await?
         .items
@@ -8230,7 +8220,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     };
     let marked = store.mark_read(&reader, None).await?;
     assert!(marked.value.contains(&notice.id));
-    assert_eq!(marked.value.len(), 10_502);
+    assert_eq!(marked.value.len(), 10_501);
     assert_eq!(store.unread_count(recipient).await?, 0);
     let all = store
         .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
