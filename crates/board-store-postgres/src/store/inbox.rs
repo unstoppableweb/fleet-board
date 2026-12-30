@@ -552,11 +552,12 @@ pub(super) fn insert(m: &mut Mutation<'_, '_>, mut messages: &mut [Message]) -> 
             let inbox = inboxes
                 .get_mut(&message.recipient)
                 .ok_or(StoreError::NotFound { what: "agent" })?;
-            // A removal notice always keeps its own row; `mentioned` and `waiting_on`
-            // keep up to 500 rows above the limit so comment and wait ids are not folded.
+            // A removal notice always keeps its own row. Mentioned and waiting_on
+            // notices keep up to 500 rows above the limit for agents.
             if message.topic == Some(Topic::MemberRemoved)
                 || inbox.regular < UNREAD_LIMIT
-                || (matches!(message.topic, Some(Topic::Mentioned | Topic::WaitingOn))
+                || (inbox.is_agent
+                    && matches!(message.topic, Some(Topic::Mentioned | Topic::WaitingOn))
                     && inbox.regular
                         < UNREAD_LIMIT + board_core::limits::MAX_OVERFLOW_PRIORITY_NOTICES)
             {

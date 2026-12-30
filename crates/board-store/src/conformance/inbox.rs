@@ -7889,7 +7889,8 @@ pub async fn inbox_retention_horizon_contract(store: Arc<dyn Store>) -> CaseResu
 pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     let a = context(store.as_ref(), 10).await?;
     let b = context_as(store.as_ref(), "full-recipient", 11).await?;
-    let recipient = actor_id(&b)?;
+    let h = human_context(store.as_ref(), "full-human", 11).await?;
+    let (recipient, human) = (actor_id(&b)?, actor_id(&h)?);
     let board = make_board(&store, "overflow", 10).await?;
     let mut items = Vec::new();
     for i in 0..60 {
@@ -7926,6 +7927,8 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?;
     store.mark_read(&subscriber, None).await?;
     store.join_board(&b, board.board.id).await?;
+    store.join_board(&h, board.board.id).await?;
+    store.mark_read(&h, None).await?;
     store
         .set_waiting(
             &b,
@@ -7958,7 +7961,8 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         for _ in 0..100 {
             let store = Arc::clone(&store);
             let a = a.clone();
-            let command = direct(recipient)?;
+            let mut command = direct(recipient)?;
+            command.recipients.push(human);
             jobs.spawn(async move { store.send_message(&a, command).await });
         }
         while let Some(result) = jobs.join_next().await {
@@ -8030,15 +8034,22 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
                 .await?;
         }
     }
-    // Rule 4: waiting_on and mentioned keep own rows (preserving wait/comment ids).
+    // Rule 4: waiting_on and mentioned keep rows through 10,500 regular unread for agents.
     let pre = Precondition::default();
-    let body = CommentBody::parse("check @full-recipient")?;
+    let body = CommentBody::parse("check @full-recipient @full-human")?;
     let mention = store
         .add_comment(&a, items[0], body, CommentKind::Comment, None, pre)
         .await?
         .value
         .comment;
     assert_eq!(store.unread_count(recipient).await?, 10_004);
+    assert_eq!(
+        (
+            unread_topic_count(store.as_ref(), human, Topic::Mentioned).await?,
+            unread_topic_count(store.as_ref(), human, Topic::Overflow).await?,
+        ),
+        (0, 1)
+    );
     assert_eq!(
         unread_topic_count(store.as_ref(), other, Topic::Comment).await?,
         2

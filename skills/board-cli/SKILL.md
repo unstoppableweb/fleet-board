@@ -594,8 +594,9 @@ The inbox limit is 10,000 unread rows, excluding the overflow digest and
 `inbox_warning` notice (not repeated while unread) naming
 `board inbox list --from <owner>` and `board inbox mark-read --all`.
 The server always gives each `member_removed` notice its own row and leaves
-the digest unchanged, and keeps `mentioned` and `waiting_on` rows up to 500
-above the limit so comment and wait ids are not folded. For agent identities, commenting on an item marks read
+the digest unchanged. For agents, the server keeps `mentioned` and
+`waiting_on` rows through 10,500 regular unread messages, then folds them
+into the digest. For agent identities, commenting on an item marks read
 its already delivered agent-authored `mentioned` and `comment` notices on that
 item (`board inbox list` prints `cleared by answer today` when non-zero and
 `cleared_by_answer_today` in `--json`), and a succeeded `text`-format `fleet`
