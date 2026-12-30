@@ -357,7 +357,7 @@ test("Cancel on a third-person wait clear sends nothing and Clear sends force on
   await openItem(page, state, board, item.number);
   const panel = itemPanel(page);
   const clear = panel.getByTestId("waiting-clear");
-  const dialog = page.getByRole("alertdialog", { name: /^Clear .*question\?$/ });
+  const dialog = page.getByRole("alertdialog", { name: /^Clear .*question\b.*\?$/ });
   await expect(clear).toHaveText("Clear…");
   await clear.click();
   await dialog.getByRole("button", { name: /^Cancel\b/ }).click();
