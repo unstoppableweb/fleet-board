@@ -688,7 +688,7 @@ This may have been stored. Read first, then decide.
 A request deadline gives `timeout`. A disconnect after the transport accepts the request gives `unavailable`.
 Both errors give `details.outcome: "unknown"` and exit **9**.
 For these RPC errors, `retryable` is true for reads and keyed requests. A download is not an RPC: its timeout is retryable, and its disconnect is retryable and exits **1**.
-A reply to `wiki read` or `wiki list` cut after its headers is retryable `unavailable` and exits **1**.
+A cut reply body from `wiki read`, `wiki list` or the first read in `wiki append` gives retryable `unavailable` and exit **1**.
 The CLI may report exit **9** if it could not confirm that the request went out.
 A failed handshake or refused connection sends no request and exits **1** with
 retryable `unavailable`. For any unknown outcome, read the current state first.

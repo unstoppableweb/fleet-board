@@ -5123,6 +5123,18 @@ fn cut_read_replies_report_retryable_json_and_exit_one() -> Result<()> {
         vec!["--json", "-b", "web", "wiki", "list"],
         vec![
             "--json",
+            "-b",
+            "web",
+            "wiki",
+            "append",
+            "Note.md",
+            "--expected-revision",
+            "1",
+            "--file",
+            file.to_str().context("file path")?,
+        ],
+        vec![
+            "--json",
             "attach",
             "get",
             attachment,
@@ -5167,11 +5179,11 @@ fn cut_read_replies_report_retryable_json_and_exit_one() -> Result<()> {
         );
     }
     assert!(!output.exists());
-    assert_eq!(cuts.load(Ordering::SeqCst), 6);
+    assert_eq!(cuts.load(Ordering::SeqCst), 7);
     assert_eq!(
         retryable,
-        [true, true, true],
-        "wiki read, wiki list, attach get"
+        [true, true, true, true],
+        "wiki read, wiki list, wiki append, attach get"
     );
     Ok(())
 }
@@ -9765,8 +9777,8 @@ fn proxy(
                 .map_err(std::io::Error::other)?
                 .filter(|(head, body)| head.starts_with("HTTP/1.1 200 ") && !body.is_empty())
                 .ok_or_else(|| std::io::Error::other("expected a complete read reply"))?;
-            // The first three replies lose a body byte, the next three all of it.
-            if cuts.fetch_add(1, Ordering::SeqCst) < 3 {
+            // Send headers and a partial body for the first four replies.
+            if cuts.fetch_add(1, Ordering::SeqCst) < 4 {
                 client.write_all(head.as_bytes())?;
                 client.write_all(&body[..body.len() - 1])?;
             }
