@@ -3446,6 +3446,39 @@ describe("ItemStore: task relations reconcile by seq (phase 16)", () => {
     expect(controller.relatedItem(parentId)?.title).toBe("Parent after reload");
   });
 
+  it("re-reads a reattached parent after a transient failure and discards the old lookup", async () => {
+    const parentId = "tsk_parent";
+    const parent = (title: string, version: number) =>
+      ({ item: detail(version, "", { id: parentId, title }), cursor: cursor(20 + version) });
+    let resolveOld!: (result: ReturnType<typeof parent>) => void;
+    let reads = 0;
+    const fake = fakeRpc({
+      get_item: ({ item }) => {
+        if (item !== parentId) return { item: detail(1, "", { parent_id: parentId }), cursor: cursor(10) };
+        if (++reads === 1) return new Promise((resolve) => { resolveOld = resolve; });
+        if (reads === 2) throw new ApiError({ code: "unavailable", message: "Connection lost", retryable: true }, 503);
+        return parent("Current parent", 5);
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 10),
+      item_history: () => page([], 10),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    expect(controller.relatedItem(parentId)).toBeUndefined();
+    controller.applyEvent(event(12, "item_updated", { item: card(2) }));
+    controller.applyEvent(event(13, "item_updated", { item: card(3, { parent_id: parentId }) }));
+    expect(controller.relatedItem(parentId)).toBeUndefined();
+    await settle();
+    expect(reads).toBe(2);
+    expect(controller.relatedItem(parentId)).toBeUndefined();
+    await settle();
+    expect(controller.relatedItem(parentId)?.title).toBe("Current parent");
+    resolveOld(parent("Prior lookup", 6));
+    await settle();
+    expect(controller.relatedItem(parentId)?.title).toBe("Current parent");
+  });
+
   it("restarts pending parent and project lookups when a reload fails", async () => {
     const pending = ["tsk_parent", "prj_project"];
     const releases = new Map<string, (value: { item: ItemDetail; cursor: Cursor }) => void>();

@@ -393,6 +393,7 @@ export interface MultiBoardItemPanelProps<E extends BoardEntry> {
   identity: Identity;
   entry: E;
   stream: MultiBoardStream<E>;
+  streamState: Accessor<ConnectionState>;
   state: ReturnType<typeof createMultiBoardPanelState>;
   number: number;
   mount: number;
@@ -475,6 +476,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       attachmentQuota={manifest?.limits?.attachment_board_quota_bytes}
       relocate={props.relocate}
       onMoved={(fn) => props.entry.controller.onMoved(fn)}
+      streamState={props.streamState}
       attachments={attachments}
       join={() => {
         if (joining()) return;

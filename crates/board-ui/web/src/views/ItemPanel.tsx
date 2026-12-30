@@ -412,6 +412,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   createEffect(() => { if (blocked()) copyToast.dispose(); });
   const related = (id: () => string | undefined): Accessor<Related | null | undefined> => () => {
     track();
+    props.streamState?.();
     const key = id();
     return key ? controller.relatedItem(key) : undefined;
   };
