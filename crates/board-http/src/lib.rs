@@ -724,7 +724,8 @@ async fn guard(
                 let check =
                     check.filter(|check| hosted || !matches!(check, LastCheck::Hosted { .. }));
                 // Fail-safe for a hosted reply with no usable release check.
-                // Keep the unknown outcome and its retry rule if the reply has them.
+                // Keep the unknown outcome and its retry rule if the reply has them,
+                // unless a confirmed revocation or expiry answers 401.
                 if hosted && (api || mcp) && !sse && !released {
                     let error = match response.extensions().get::<LastCheck>() {
                         Some(LastCheck::Hosted {
