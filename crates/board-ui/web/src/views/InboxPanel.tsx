@@ -55,7 +55,7 @@ function InboxSubject(props: { message: MessageSummary; activeBoard?: string; bo
 /** The inbox panel; same placement as the board's instructions panel. */
 export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null; activeBoard?: string }): JSX.Element {
   const controller = props.inbox.controller;
-  const board = useBoardInventory();
+  const { byId: board } = useBoardInventory();
   const { senderName, markAllRead, deniedBoards } = inboxDetails(controller);
   const store = controller.store;
   const [selected, setSelected] = createSignal<string | null>(null);

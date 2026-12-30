@@ -20,7 +20,9 @@ board filter parse [FILTER|-] [--all-boards] [-b B]...
   with an explicit `-b` exits 64. `--all-boards` replaces a `BOARD_SLUG`
   default.
 - Human output prints the canonical text, then one line per condition with
-  its class (`card` or `server`, see below), then the scope.
+  its class (`card` or `server`, see below), then the scope. If an older CLI
+  cannot read a newer daemon's conditions, it prints the canonical text and
+  scope. JSON still includes the conditions.
 - `--json` prints the `parse_filter` result:
   `{canonical, filter, classes, resolved?}`. `filter` is the structure
   (`{"all": [condition | {"any": [condition, ...]}]}`, each condition
