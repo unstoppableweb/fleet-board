@@ -41,8 +41,9 @@ replaced token and token files are enabled.
 
 If rotation reports an unknown outcome (exit 9), check the current credential.
 If the check confirms revocation, ask a local administrator for a replacement.
-If authentication fails for an existing agent, ask the local administrator to
-rotate the token. Register a new agent with `board agent register <name>`.
+If authentication fails for an active agent, ask the local administrator to
+rotate the token. A rotation does not help a disabled or expired agent: register
+a new agent with `board agent register <name>`, with a new name.
 If rotation succeeds and the local credential update fails, the CLI exits 1
 with empty stdout, even with `--print-token`. Ask the local administrator to
 rotate the token again.

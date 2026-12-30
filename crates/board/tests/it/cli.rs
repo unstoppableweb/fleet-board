@@ -5053,6 +5053,10 @@ fn missing_ambiguous_and_invalid_identity_exit_seven() -> Result<()> {
         "expected lead guidance: {unauthorized_msg}"
     );
     assert!(
+        unauthorized_msg.contains("rotate the token of an active agent"),
+        "expected the rotation by an administrator: {unauthorized_msg}"
+    );
+    assert!(
         !unauthorized_msg.contains("board agent register")
             && !unauthorized_msg.contains("export BOARD_AGENT"),
         "unauthorized must not suggest another identity: {unauthorized_msg}"
@@ -5448,9 +5452,11 @@ fn rotation_replaces_local_credentials_and_rejects_the_old_token() -> Result<()>
         "the authentication error code must be unauthorized"
     );
     assert!(
-        error["error"]["message"].as_str().is_some_and(
-            |message| message.contains("Ask the local administrator to rotate the token")
-        ),
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message
+                .contains("Ask the local administrator to rotate the token")
+                && message.contains("disabled or expired agent")),
         "the authentication error needs rotation instructions"
     );
     board
@@ -5502,7 +5508,8 @@ fn rotation_save_error_gives_recovery_instructions() -> Result<()> {
     assert!(
         error["error"]["message"].as_str().is_some_and(|message| {
             message.contains("The daemon rotated the token.")
-                && message.contains("Ask the local administrator to rotate the token again.")
+                && message.contains("Ask the local administrator to rotate the token again")
+                && !message.contains(".:")
         }),
         "the save error needs recovery instructions"
     );
