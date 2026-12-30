@@ -24963,24 +24963,32 @@ async fn start_rpc_probe(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rpc_probe_reply_after_revocation_answers_401() -> TestResult {
-    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
-    let marker = h.temp.path().join("probe-count");
-    let (worker, request) = start_rpc_probe(&h, &marker).await?;
-    let (held, release) = gate.hold_next_guard();
-    let probe = spawn_rpc_reply(&h, request);
-    tokio::time::timeout(Duration::from_secs(10), held).await??;
-    rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
-    release.send(()).map_err(|()| "the reply stopped waiting")?;
-    let reply = tokio::time::timeout(Duration::from_secs(30), probe).await???;
-    assert_eq!(
-        tokio::fs::read(marker).await?.as_slice(),
-        b"x",
-        "the probe runs once"
-    );
-    assert_rpc_unauthorized(reply).await?;
-    h.board.request_shutdown();
-    tokio::time::timeout(Duration::from_secs(30), worker).await??;
-    finish_shared(h).await
+    // Held at the last check, then at the token check before it.
+    for at_guard in [true, false] {
+        let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+        let marker = h.temp.path().join("probe-count");
+        let (worker, request) = start_rpc_probe(&h, &marker).await?;
+        let (held, release) = if at_guard {
+            gate.hold_next_guard()
+        } else {
+            gate.hold_next_reply()
+        };
+        let probe = spawn_rpc_reply(&h, request);
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
+        release.send(()).map_err(|()| "the reply stopped waiting")?;
+        let reply = tokio::time::timeout(Duration::from_secs(30), probe).await???;
+        assert_eq!(
+            tokio::fs::read(marker).await?.as_slice(),
+            b"x",
+            "the probe runs once"
+        );
+        assert_rpc_unauthorized(reply).await?;
+        h.board.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(30), worker).await??;
+        finish_shared(h).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

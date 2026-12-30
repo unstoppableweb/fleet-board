@@ -3337,6 +3337,11 @@ generation right before they send:
   credential change is pending; then a credential change that is
   pending (the retryable pending-change `unavailable`); then the retryable
   `unavailable` of a read that a delete overtook.
+  A delivery probe reply is an exception: where this list says that a
+  pending change or a retryable check failure answers a retryable
+  `unavailable`, a probe reply answers `unavailable` with
+  `details.outcome: "unknown"` and `retryable: false`. The probe can have
+  sent a message. A refused token gets 401, as for each other request.
   The table
   below gives what each class of method does when `started` changed.
 - **Hosted release decision.** The request guard holds every hosted reply
