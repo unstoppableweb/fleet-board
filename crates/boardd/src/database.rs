@@ -674,9 +674,8 @@ pub(crate) async fn run_migrate(args: MigrateArgs) -> ExitCode {
                 "a boardd is serving this workspace; stop it first",
             )),
             Err(error @ LockError::InvalidSchemaName) => Err(Refused::new(2, error.to_string())),
-            Err(LockError::Connect(_) | LockError::Database) => {
-                Err(Refused::new(1, "database error"))
-            }
+            Err(LockError::Connect(error)) => Err(Refused::new(1, error.to_string())),
+            Err(LockError::Database) => Err(Refused::new(1, "database error")),
         };
         (result, endpoint.last_failure())
     })
