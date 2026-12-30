@@ -811,7 +811,6 @@ fn post_reply(
     if waiting.is_some() {
         super::waits::columns(&mut m.c, &t.card)?;
     }
-    crate::store::inbox::clear_answered(m, id, comment.author.id)?;
     let count = t.card.comment_count;
     let changes = mention_change.map(|change| vec![change]);
     #[rustfmt::skip]

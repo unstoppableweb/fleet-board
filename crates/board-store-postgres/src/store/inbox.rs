@@ -295,14 +295,6 @@ pub(super) fn mark(
         .map(|row| decode::<Message>(col(row, 0)?))
         .collect::<Result<Vec<_>>>()?
     };
-    mark_messages(m, agent, messages)
-}
-
-fn mark_messages(
-    m: &mut Mutation<'_, '_>,
-    agent: AgentId,
-    messages: Vec<Message>,
-) -> Result<Vec<MessageId>> {
     let mut changed = Vec::new();
     for mut message in messages {
         if message.read_at.is_some() {
@@ -336,13 +328,6 @@ fn mark_messages(
         }
     }
     Ok(changed)
-}
-
-pub(super) fn clear_answered(m: &mut Mutation<'_, '_>, item: ItemId, agent: AgentId) -> Result<()> {
-    let sql = "SELECT m.data FROM @.messages m JOIN @.agents r ON r.id=m.recipient AND r.kind='agent' AND r.unread_count>0 JOIN @.events e ON e.seq=m.event_seq AND e.via IS NULL JOIN @.agents a ON a.id=e.actor AND a.kind='agent' WHERE m.recipient=$1 AND m.item=$2 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('mentioned','comment') AND (EXISTS(SELECT 1 FROM @.deliveries d WHERE d.message_id=m.id AND d.state='delivered') OR EXISTS(SELECT 1 FROM @.hook_cursors h WHERE h.agent=m.recipient AND m.inbox_seq>0 AND h.seq>=m.inbox_seq)) ORDER BY m.seq";
-    let rows =
-        m.c.datas::<Message>(sql, &[&agent.to_string(), &item.to_string()])?;
-    mark_messages(m, agent, rows).map(|_| ())
 }
 
 pub(super) fn hook(

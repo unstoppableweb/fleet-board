@@ -224,7 +224,7 @@ mod items {
         idempotency_method_contract, move_board_dependencies_and_quota_contract,
         inbox_board_access_local_contract, comment_threads_contract,
         mentions_side_effects_and_current_search_contract,
-        inbox_auto_read_contract, inbox_overflow_contract, inbox_notifications_contract, inbox_races_contract,
+        inbox_overflow_contract, inbox_notifications_contract, inbox_races_contract,
         wait_reactivate_contract, wait_target_expired_contract,
         wait_target_expired_stored_text_contract, wait_target_expired_concurrency_contract,
         wait_target_expired_delivery_contract,

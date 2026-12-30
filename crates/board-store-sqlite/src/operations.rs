@@ -7657,7 +7657,6 @@ impl Store for SqliteStore {
             };
             // Only the mentions change (R15): `subscribers_changed`, emitted
             // below in the same transaction, records the auto-subscription.
-            crate::inbox::clear_answered(m, id, comment.author.id)?;
             let changes = mention_change.map(|change| vec![change]);
             let notice_start = m.mention_notices.len();
             m.emit_suppressing_mentions(
@@ -9767,7 +9766,6 @@ fn answer_wait(
     }
     crate::waits::sync_projection(m.conn, &mut item)?;
     changed_without_activity(m, &mut item)?;
-    crate::inbox::clear_answered(m, id, author_id)?;
 
     let mention_changes = mention_change.map(|change| vec![change]);
     let notice_start = m.mention_notices.len();

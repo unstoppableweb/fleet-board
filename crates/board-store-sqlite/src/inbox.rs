@@ -359,13 +359,7 @@ fn moved_to(conn: &Connection, message: &Message) -> Result<Option<board_core::S
 }
 
 fn regular_unread(conn: &Connection, agent: AgentId) -> Result<u64> {
-    let has_digest: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=? AND topic='overflow' AND read_at IS NULL)",
-            [agent.to_string()],
-            |r| r.get(0),
-        )
-        .map_err(db::error)?;
+    let has_digest:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=? AND topic='overflow' AND read_at IS NULL)",[agent.to_string()],|r|r.get(0)).map_err(db::error)?;
     Ok(unread(conn, agent)?.saturating_sub(u64::from(has_digest)))
 }
 
@@ -473,14 +467,6 @@ pub(crate) fn mark(m: &mut Mutation<'_>, ids: Option<Vec<MessageId>>) -> Result<
             vec![agent.to_string().into()],
         )?
     };
-    mark_messages(m, agent, messages)
-}
-
-fn mark_messages(
-    m: &mut Mutation<'_>,
-    agent: AgentId,
-    messages: Vec<Message>,
-) -> Result<Vec<MessageId>> {
     let mut changed = Vec::new();
     for mut message in messages {
         if message.read_at.is_some() {
@@ -497,9 +483,6 @@ fn mark_messages(
             clear_overflow(m.conn, agent)?;
         }
         changed.push(message.id);
-    }
-    if changed.is_empty() {
-        return Ok(changed);
     }
     m.conn
         .execute(
@@ -522,17 +505,6 @@ fn mark_messages(
     crate::delivery::cancel_agent(m.conn, agent, m.ctx.now)?;
     Ok(changed)
 }
-
-pub(crate) fn clear_answered(m: &mut Mutation<'_>, item: ItemId, agent: AgentId) -> Result<()> {
-    let sql = "SELECT m.data FROM messages m JOIN agents r ON r.id=m.recipient AND r.kind='agent' AND r.unread_count>0 JOIN events e ON e.seq=m.event_seq AND e.via IS NULL JOIN agents a ON a.id=e.actor AND a.kind='agent' WHERE m.recipient=?1 AND m.item=?2 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('mentioned','comment') AND (EXISTS(SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.state='delivered') OR EXISTS(SELECT 1 FROM hook_cursors h WHERE h.agent=m.recipient AND m.inbox_seq>0 AND h.seq>=m.inbox_seq)) ORDER BY m.seq";
-    let rows = db::rows::<Message>(
-        m.conn,
-        sql,
-        vec![agent.to_string().into(), item.to_string().into()],
-    )?;
-    mark_messages(m, agent, rows).map(|_| ())
-}
-
 fn clear_overflow(conn: &Connection, agent: AgentId) -> Result<()> {
     conn.execute(
         "UPDATE agents SET overflow_item_count=0 WHERE id=?",
