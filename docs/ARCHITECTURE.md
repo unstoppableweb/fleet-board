@@ -1518,8 +1518,9 @@ Every agent has an **inbox** of **messages** (`msg_…`):
     lane preferences) naming `board inbox list` and `board inbox mark-read <id>...`.
     No second warning is sent while the count stays at or above 8,000 (even
     after reading or pruning the warning); the episode resets once regular
-    unread drops below 8,000 (at a read or before an insert), and all unread
-    warnings stay exempt from the limit count. Human accounts do not receive it.
+    unread drops below 8,000 (at a read or before an insert), and a new warning
+    supersedes any older unread one (at most one unread warning per agent,
+    exempt from the limit count). Human accounts do not receive it.
   - At or above the limit, the store refuses **direct messages** with
     `conflict/inbox_full`.
   - The store always inserts a **removal notice** (`member_removed`) as its

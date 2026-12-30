@@ -300,6 +300,7 @@ pub struct Message {
 
 /// Builds the warning sent once when an agent's inbox reaches 80% of its limit.
 pub fn inbox_warning_message(recipient: AgentId, now: Timestamp) -> Message {
+    let (t, m) = (limits::INBOX_WARNING_THRESHOLD, limits::MAX_UNREAD_MESSAGES);
     Message {
         id: MessageId::new(),
         recipient,
@@ -309,9 +310,7 @@ pub fn inbox_warning_message(recipient: AgentId, now: Timestamp) -> Message {
         topic: Some(Topic::InboxWarning),
         subject: Some(MessageSubject("Inbox at 80% unread limit".to_owned())),
         body: MessageBody(format!(
-            "Your inbox reached {} of {} unread messages. Review unread messages with `board inbox list`, then mark only reviewed IDs read with `board inbox mark-read <id>...`.",
-            limits::INBOX_WARNING_THRESHOLD,
-            limits::MAX_UNREAD_MESSAGES
+            "Your inbox reached {t} of {m} unread messages. Review unread messages with `board inbox list`, then mark only reviewed IDs read with `board inbox mark-read <id>...`."
         )),
         reference: None,
         created_at: now,

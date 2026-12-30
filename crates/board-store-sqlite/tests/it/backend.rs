@@ -23364,7 +23364,8 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
         ("marker-reads".to_owned(), i64::try_from(item_b.number)?, 1)
     );
     let wt = Some(board_core::Topic::InboxWarning);
-    assert_eq!(inbox_of(asker_b.id, wt).await?.len(), 1);
+    let w1 = inbox_of(asker_b.id, wt).await?;
+    assert_eq!(w1.len(), 1);
     drop(connection);
     let sql = "UPDATE agents SET unread_count=8001 WHERE id=?";
     Connection::open(&path)?.execute(sql, [asker_b.id.to_string()])?;
@@ -23376,7 +23377,8 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
         urgent: false,
     };
     store.send_message(&ctx_a, msg).await?;
-    assert_eq!(inbox_of(asker_b.id, wt).await?.len(), 2);
+    let w2 = inbox_of(asker_b.id, wt).await?;
+    assert!(w2.len() == 1 && w2[0].id != w1[0].id);
     store.close().await?;
     Ok(())
 }
