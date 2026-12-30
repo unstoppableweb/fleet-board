@@ -1,7 +1,7 @@
 import { type Locator, type Page, type Request } from "@playwright/test";
 import { test, expect } from "../backstop";
 import { gzipSync } from "node:zlib";
-import { pickItemAction, authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, frames, holdBoardStream, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
+import { pickItemAction, authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, frames, getItem, holdBoardStream, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
 import { adminRpc, registerAgent, SEED, unixAgentRpc, type Credential } from "../rpc";
 
 /** The seeded board (read only): e2e#4 is the queued task with an owner, a subscriber, labels and a project. */
@@ -337,6 +337,41 @@ test("the item panel updates the clear action as the wait changes", async ({ pag
   await expect(panel.getByTestId("waiting-text")).toHaveText(["Keep me?", "Rewritten?"]);
   await rpc(state, "set_waiting", { ...params, agent: state.agent.name }, asker);
   await expect(chip).toHaveAttribute("title", `Waiting on @${state.agent.name} +1`);
+});
+
+test("Cancel on a third-person wait clear sends nothing and Clear sends force once", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "waiting-cancel");
+  const asker = await newAgent(state, "asker");
+  const recipient = await newAgent(state, "recipient");
+  await joinBoard(state, board, asker);
+  const { item } = await createTask(state, board, "Confirm release");
+  const question = "Ready to release?";
+  const { item: waiting } = await rpc(state, "set_waiting", { item: item.id, agent: recipient.agent.name, question }, asker);
+  const writes: unknown[] = [];
+  page.on("request", (request) => {
+    const body = request.url().endsWith("/api/v1/rpc") ? request.postDataJSON() : null;
+    if (body?.method === "clear_waiting") writes.push(body.params);
+  });
+
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const clear = panel.getByTestId("waiting-clear");
+  const dialog = page.getByRole("alertdialog", { name: /^Clear .*question\?$/ });
+  await expect(clear).toHaveText("Clear…");
+  await clear.click();
+  await dialog.getByRole("button", { name: /^Cancel\b/ }).click();
+  await expect(dialog).toHaveCount(0);
+  await frames(page);
+  expect(writes, "Cancel sends no clear request").toEqual([]);
+  expect((await getItem(state, item.id)).item.version).toBe(waiting.version);
+  await expect(panel.getByTestId("waiting-text")).toHaveText(question);
+
+  await clear.click();
+  await dialog.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(panel.getByTestId("waiting-block")).toHaveCount(0);
+  await frames(page);
+  expect(writes).toEqual([{ item: item.id, wait: waiting.wait_id, if_version: waiting.version, force: true }]);
 });
 
 test("a question waiting on the viewer: the feed shows it like a comment, the quick reply answers it and the highlight clears", async ({ page }) => {
