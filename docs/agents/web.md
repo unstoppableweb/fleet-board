@@ -164,7 +164,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content at most 169,962 B**: what a typical task open loads (the first load,
+- **Task content at most 169,916 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -179,8 +179,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 169,962 B
-  content cap (169,862 B measured, plus 100 B of room).
+  Count all other files against the 169,916 B
+  content cap (169,816 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -3160,8 +3160,9 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
   (`properties/queue.ts`) and its stylesheet (`styles/properties.css`). `properties/model.ts` is pure: the label tree,
   the toggle and the `Group/Name` parser.
 - **Members**: lazy `properties/MemberPicker.tsx` supplies the searchable
-  rows for Owner, Lead, Add subscriber, Ask and Redirect. The caller owns the
-  candidate list and the write. Board membership annotates those options.
+  rows for Owner, Lead, Add subscriber, Ask, Redirect and the create form's
+  Owner and Subscribers fields. The caller owns the candidate list and the
+  write. Board membership annotates those options.
 - **Menus** (`<kind>-menu`), each with the current value(s) checked and
   type-to-filter:
   - **Status** (`status-option`): the item kind's statuses with their
@@ -3377,9 +3378,10 @@ status, else its first; never the Duplicate status), a project (tasks), labels
 `create_item` with `position: "top"` through `BoardController.createItem`.
 Its fields are the kit's (docs/design/forms.md): `TextField` and `TextArea`
 (the `MentionField` wraps the kit field and finds its textarea), `Select`
-for Status (with its glyph), Project and Owner, and `SelectMany` (checkbox
-rows that stay open while picking) for Labels (led by their dot) and
-Subscribers. The optional fields say so in their labels. Cancel shows `Esc`
+for Status (with its glyph) and Project, `SelectMany` for Labels (led by
+their dot), and the shared searchable `MemberPicker` for Owner and
+Subscribers. The form starts loading the member picker when it opens.
+The optional fields say so in their labels. Cancel shows `Esc`
 and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are in
 `styles/create-form.css`, loaded through `views/sidePanelStyles.ts`.
 One idempotency key covers a draft: a double submit or a retry after a lost
@@ -3389,9 +3391,10 @@ counts it, in either order, so the card shows once and the column total
 moves once (`store/board.test.ts`); the item panel then opens on it. A
 refusal for want of membership shows the join prompt and, in the form, a
 note with its own Join board button (the draft is kept); a 401 signs the session out; other errors show in the form. Focus
-stays in the dialog (Tab wraps), Escape closes it (not while a create is in
-flight: its answer opens the new item), Ctrl+Enter submits, and
-focus goes back to what opened it. `board.spec.ts` ("create: …") covers a
+stays in the dialog (Tab wraps), Escape closes an open or loading picker
+before the dialog, and Ctrl/⌘ Enter submits even from a picker's search field.
+A create in flight keeps the form open until its answer. Closing the form
+returns focus to its trigger. `board.spec.ts` ("create: …") covers a
 task from the board view, a column's "+", `c`, and a project from the
 projects view.
 

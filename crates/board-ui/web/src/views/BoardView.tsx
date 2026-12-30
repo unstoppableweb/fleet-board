@@ -1261,7 +1261,7 @@ export function BoardView(props: {
             projects={kind === "task" ? projectOptions() : []}
             agents={agents}
             directory={createDirectory}
-            controller={controller}
+            ctx={ctx}
             selfJoinAllowed={selfJoinAllowed()}
             join={joinBoard}
             onCreated={(item) => {
