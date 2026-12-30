@@ -2640,6 +2640,14 @@ mod graph {
                 [7, 4, 3, 3],
                 "scan counts for events, inbox events, deliveries, and keyed results"
             );
+            let updates = |table| {
+                statements
+                    .iter()
+                    .filter(|sql| sql.starts_with("UPDATE ") && sql.contains(table))
+                    .count()
+            };
+            assert_eq!(updates(".events e SET"), 3);
+            assert_eq!(updates(".idempotency i SET"), 3);
             let events = store
                 .events_after(&before, &board_store::EventFilter::default(), 32)
                 .await?;
@@ -2672,6 +2680,156 @@ mod graph {
             None,
         )?;
         Ok((workspace, Arc::new(postgres)))
+    }
+
+    #[test]
+    fn item_and_board_delete_redact_exact_stored_rows() -> TestResult {
+        for delete_board in [false, true] {
+            let (workspace, postgres) = recovery_store()?;
+            let store: Arc<dyn Store> = postgres;
+            let rt = runtime()?;
+            let (owner, source, item, number, created) = rt.block_on(async {
+                let owner = agent(&store, "row-owner", 41).await?;
+                let source = board(&store, &owner, "source").await?;
+                let other = board(&store, &owner, "other").await?;
+                let kept = task(&store, &owner, other, "same title").await?;
+                let linked = task(&store, &owner, other, "linked").await?;
+                let ctx = keyed(&owner, "create-task", "create_item", 1)?;
+                let new = input(json!({
+                    "board": source, "kind": "task", "title": "same title", "creator_level": "none",
+                }))?;
+                let created = store.create_item(&ctx, new, None).await?;
+                let item = created.value.item.id;
+                store.relate_items(&owner, item, kept).await?;
+                store.unrelate_items(&owner, item, kept).await?;
+                store.relate_items(&owner, item, linked).await?;
+                Ok::<_, Box<dyn Error>>((
+                    owner,
+                    source,
+                    item,
+                    created.value.item.number,
+                    created.events[0].seq,
+                ))
+            })?;
+            let mut admin = workspace.admin()?;
+            let schema = &workspace.schema;
+            let old_body = format!("Claims\n- old-source#{number} same title");
+            let notice = json!({
+                "kind": "notification", "topic": "member_removed", "subject": "Board access",
+                "body": old_body, "ref": { "board": source, "seq": created },
+            });
+            let inbox = json!({ "data": { "message": notice } });
+            admin.execute(
+                &format!(
+                    "INSERT INTO {schema}.inbox_events (recipient,seq,tag,at,kind,data)
+                          VALUES ($1,1,1,0,'message_received',$2)"
+                ),
+                &[&id(&owner)?.to_string(), &inbox.to_string()],
+            )?;
+            admin.execute(
+                &format!("INSERT INTO {schema}.idempotency (agent,key,method,fingerprint,result,cursor,created_at)
+                          SELECT agent,'read-notice','read_messages',fingerprint,$1,cursor,created_at
+                          FROM {schema}.idempotency WHERE key='create-task'"),
+                &[&format!("hosted:{}", json!({ "hosted_scope": {}, "payload": [notice] }))],
+            )?;
+            let mut rows = |table, order| -> Res<Vec<serde_json::Value>> {
+                admin
+                    .query(
+                        &format!(
+                            "SELECT to_jsonb(t)::text FROM {schema}.{table} t ORDER BY {order}"
+                        ),
+                        &[],
+                    )?
+                    .iter()
+                    .map(|r| Ok(serde_json::from_str(r.try_get(0)?)?))
+                    .collect()
+            };
+            let mut events = rows("events", "seq")?;
+            let mut keyed_rows = rows("idempotency", "agent,key")?;
+            let mut inbox_rows = rows("inbox_events", "recipient,seq")?;
+            let item_id = json!(item);
+            let board_id = json!(source);
+            let mut copies = 0;
+            for row in &mut events {
+                let mut data: serde_json::Value =
+                    serde_json::from_str(row["data"].as_str().ok_or("event data")?)?;
+                let title_pointer = ["/item", "/added/0/item", "/removed/0/item"]
+                    .into_iter()
+                    .find(|path| data.pointer(path).is_some_and(|card| card["id"] == item_id));
+                if let Some(path) = title_pointer {
+                    let card = data.pointer_mut(path).ok_or("event item")?;
+                    card["title"] = json!("(deleted item)");
+                    copies += 1;
+                } else if delete_board && data["board"]["id"] == board_id {
+                    data["board"]["name"] = json!("(deleted board)");
+                } else {
+                    continue;
+                }
+                row["data"] = json!(data.to_string());
+                row["redacted"] = json!(1);
+            }
+            assert_eq!(copies, 4);
+            let count = events.len();
+            let result = keyed_rows[0]["result"].as_str().ok_or("create result")?;
+            let mut result: serde_json::Value = serde_json::from_str(result)?;
+            result["item"]["title"] = json!("(deleted item)");
+            result["item"]["deleted"] = json!(true);
+            keyed_rows[0]["result"] = json!(result.to_string());
+            let mut notice = notice;
+            if delete_board {
+                notice["subject"] = json!("(deleted board)");
+                notice["body"] = json!("(deleted board)");
+            } else {
+                notice["body"] = json!(format!("Claims\n- old-source#{number} (deleted item)"));
+            }
+            keyed_rows[1]["result"] = json!(format!(
+                "hosted:{}",
+                json!({ "hosted_scope": {}, "payload": [notice] })
+            ));
+            inbox_rows[0]["data"] = json!(
+                json!({
+                    "data": { "message": notice }, "redacted": true,
+                })
+                .to_string()
+            );
+
+            let written = if delete_board {
+                rt.block_on(store.delete_board(&owner, source))?
+            } else {
+                rt.block_on(store.delete_item(&owner, item, false, false, Precondition::default()))?
+            };
+            let actual = rows("events", "seq")?;
+            assert_eq!(actual.len(), count + 2);
+            assert_eq!(&actual[..count], &events);
+            assert_eq!(written.events.len(), 2);
+            assert_eq!(actual[count]["kind"], "relations_changed");
+            assert_eq!(actual[count]["redacted"], 0);
+            let data: serde_json::Value =
+                serde_json::from_str(actual[count]["data"].as_str().ok_or("delete event data")?)?;
+            assert_eq!(data["removed"][0]["item"]["title"], "(deleted item)");
+            assert_eq!(actual[count]["seq"], json!(written.events[0].seq));
+            assert_eq!(
+                actual[count + 1]["kind"],
+                if delete_board {
+                    "board_deleted"
+                } else {
+                    "item_deleted"
+                }
+            );
+            assert_eq!(actual[count + 1]["redacted"], 0);
+            assert_eq!(actual[count + 1]["seq"], json!(written.events[1].seq));
+            assert_eq!(
+                rows("idempotency", "agent,key")?,
+                keyed_rows,
+                "keyed results"
+            );
+            assert_eq!(
+                rows("inbox_events", "recipient,seq")?,
+                inbox_rows,
+                "inbox events"
+            );
+        }
+        Ok(())
     }
 
     #[test]
