@@ -5097,6 +5097,87 @@ fn multi_wait_feature_reserves_the_cli_topic() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+fn cut_read_replies_report_retryable_json_and_exit_one() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    board.json_with_stdin(
+        &["-b", "web", "wiki", "create", "Note.md", "--file", "-"],
+        b"# Note\n",
+    )?;
+    let item = board.json(&["-b", "web", "task", "create", "With attachment"])?;
+    let item = item["item"]["id"].as_str().context("item id")?;
+    let file = board.home.path().join("note.txt");
+    fs::write(&file, b"note")?;
+    board.json(&["attach", "add", item, file.to_str().context("file path")?])?;
+    let listed = board.json(&["attach", "list", item])?;
+    let attachment = listed["items"][0]["id"].as_str().context("attachment id")?;
+    let output = board.home.path().join("download.txt");
+    let cuts = Arc::new(AtomicUsize::new(0));
+    let _proxy = TestProxy::start(
+        board.home.path(),
+        ProxyMode::CutReadReplies(Arc::clone(&cuts)),
+    )?;
+    let mut retryable = Vec::new();
+    for args in [
+        vec!["--json", "-b", "web", "wiki", "read", "Note.md"],
+        vec!["--json", "-b", "web", "wiki", "list"],
+        vec![
+            "--json",
+            "attach",
+            "get",
+            attachment,
+            "-o",
+            output.to_str().context("output path")?,
+        ],
+    ] {
+        let out = board.output(&args, 1)?;
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unavailable", "{args:?}: {error}");
+        assert!(error["error"]["details"].is_null(), "{args:?}: {error}");
+        let message = error["error"]["message"].as_str().context("message")?;
+        assert!(message.contains("end of file"), "{args:?}: {message}");
+        retryable.push(error["error"]["retryable"].clone());
+    }
+    // Lost before the headers: a wiki request may have been sent, so it stays
+    // an unknown outcome. A download stays exit 1.
+    for (args, exit) in [
+        (vec!["--json", "-b", "web", "wiki", "read", "Note.md"], 9),
+        (vec!["--json", "-b", "web", "wiki", "list"], 9),
+        (
+            vec![
+                "--json",
+                "attach",
+                "get",
+                attachment,
+                "-o",
+                output.to_str().context("output path")?,
+            ],
+            1,
+        ),
+    ] {
+        let out = board.output(&args, exit)?;
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unavailable", "{args:?}: {error}");
+        assert_eq!(error["error"]["retryable"], true, "{args:?}: {error}");
+        assert_eq!(
+            error["error"]["details"]["outcome"] == "unknown",
+            exit == 9,
+            "{args:?}: {error}"
+        );
+    }
+    assert!(!output.exists());
+    assert_eq!(cuts.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        retryable,
+        [true, true, true],
+        "wiki read, wiki list, attach get"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
     let board = Board::new()?;
     let _ = board.board()?;
@@ -9092,6 +9173,7 @@ enum ProxyMode {
     RefuseAttachments,
     /// Routes an upload to the daemon and withholds the reply after success.
     UploadWithoutReply,
+    CutReadReplies(Arc<AtomicUsize>),
     /// Before it forwards the n-th `query_items` request, sends the n-th of
     /// these RPC bodies to the daemon (with the caller's own headers), and
     /// counts the `query_items` requests it saw: a catalog change inside the
@@ -9203,6 +9285,7 @@ impl TestProxy {
             ProxyMode::EndAfterHello => "run/end-after-hello.sock",
             ProxyMode::RefuseAttachments => "run/refuse-attachments.sock",
             ProxyMode::UploadWithoutReply => "run/lose-upload.sock",
+            ProxyMode::CutReadReplies(_) => "run/cut-reads.sock",
             ProxyMode::ChangeCatalog(..) => "run/change-catalog.sock",
             ProxyMode::ChangeLabelsMidScan(..) => "run/change-labels-mid-scan.sock",
             ProxyMode::ChangeInstructions(..) => "run/change-instructions.sock",
@@ -9223,6 +9306,10 @@ impl TestProxy {
             });
         }
         let upload = match &mode {
+            ProxyMode::CutReadReplies(_) => {
+                info["http_url"] = Value::Null;
+                None
+            }
             ProxyMode::UploadWithoutReply => {
                 let upload = std::net::TcpListener::bind("127.0.0.1:0")?;
                 upload.set_nonblocking(true)?;
@@ -9669,6 +9756,22 @@ fn proxy(
         }
         server.write_all(&head)?;
         server.write_all(&body)?;
+        if let ProxyMode::CutReadReplies(cuts) = mode
+            && (target.ends_with(board_protocol::wiki::PATH_WIKI_READ)
+                || target.contains(board_protocol::wiki::PATH_WIKI_PAGES)
+                || target.ends_with("/content"))
+        {
+            let (head, body) = super::mcp::read_http(&mut BufReader::new(server))
+                .map_err(std::io::Error::other)?
+                .filter(|(head, body)| head.starts_with("HTTP/1.1 200 ") && !body.is_empty())
+                .ok_or_else(|| std::io::Error::other("expected a complete read reply"))?;
+            // The first three replies lose a body byte, the next three all of it.
+            if cuts.fetch_add(1, Ordering::SeqCst) < 3 {
+                client.write_all(head.as_bytes())?;
+                client.write_all(&body[..body.len() - 1])?;
+            }
+            return Ok(());
+        }
         let (mut from_client, mut to_server) = (client.try_clone()?, server.try_clone()?);
         let forward = thread::spawn(move || {
             let _ = std::io::copy(&mut from_client, &mut to_server);
@@ -9708,6 +9811,7 @@ fn proxy(
         | ProxyMode::UnknownCreate
         | ProxyMode::EndAfterHello
         | ProxyMode::RefuseAttachments
+        | ProxyMode::CutReadReplies(_)
         | ProxyMode::ChangeCatalog(..)
         | ProxyMode::ChangeLabelsMidScan(..)
         | ProxyMode::ChangeInstructions(..)

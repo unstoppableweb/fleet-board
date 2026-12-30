@@ -28,7 +28,8 @@ pub(crate) async fn run(app: &App, command: Wiki) -> Result<u8> {
                     limit: page.limit,
                     after: page.after.map(PageToken),
                 })
-                .await?;
+                .await
+                .map_err(|error| crate::read_reply_error("wiki", error))?;
             if app.json {
                 println!("{}", render_json(&list, terminal)?);
             } else {
@@ -48,7 +49,10 @@ pub(crate) async fn run(app: &App, command: Wiki) -> Result<u8> {
         }
         Wiki::Read { path } => {
             let board = resolve_board(&client, board).await?;
-            let page = client.read_wiki(board, &WikiPath::parse(&path)?).await?;
+            let page = client
+                .read_wiki(board, &WikiPath::parse(&path)?)
+                .await
+                .map_err(|error| crate::read_reply_error("wiki", error))?;
             if app.json {
                 println!("{}", render_json(&page, terminal)?);
             } else {

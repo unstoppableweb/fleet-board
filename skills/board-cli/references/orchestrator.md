@@ -604,7 +604,7 @@ Do not retry an error with `retryable: false`.
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | Success, or a wait timed out | After a wait, re-check the state, then wait again or act |
-| 1 | Other error | Check the recovery details first. For `retryable: true`, wait briefly before you retry. For a keyed write, use the original key and arguments. `unavailable` with `details.read_first: true`: the stored result of your retry is unavailable or the daemon withheld a committed change. The message gives the reason. Read the current state first (`board task show`, `board task list`), then decide; never send the same command again without that read. `unavailable` with reason `query_budget`: make the filter or the scope smaller before you retry. `unavailable` with reason `query_busy`: retry the same command after a short wait. `agent show`, `agent list` and `board board members` already retry `query_busy` (3 times) and `query_budget` (1 time) by themselves, so an error from them means the daemon stayed busy. `snapshot_required`: re-list the inbox and wait from its new cursor. `unsupported`: the daemon is older than the CLI; restart a matching `boardd` |
+| 1 | Other error | Check the recovery details first. For `retryable: true`, wait briefly before you retry. For a keyed write, use the original key and arguments. `unavailable` with `details.read_first: true`: the stored result of your retry is unavailable or the daemon withheld a committed change. The message gives the reason. Read the current state first (`board task show`, `board task list`), then decide; never send the same command again without that read. `unavailable` with reason `query_budget`: make the filter or the scope smaller before you retry. `unavailable` with reason `query_busy`: retry the same command after a short wait. The CLI can retry the RPCs for `agent show`, `agent list` and `board board members` by itself: up to three times for `query_busy`, and once for `query_budget` if the first attempt reports that reason. `snapshot_required`: re-list the inbox and wait from its new cursor. `unsupported`: the daemon is older than the CLI; restart a matching `boardd` |
 | 2 | A wait's condition was met | Act on it |
 | 3 | Daemon not running (`board daemon status`) | `board daemon start` |
 | 4 | Conflict | See the reasons below |
@@ -615,8 +615,8 @@ Do not retry an error with `retryable: false`.
 | 9 | Unknown outcome. The write may have committed. | Read the current state first. If you retry a keyed write, use the original key and arguments. A store error with `details.outcome: "unknown"` has `retryable: true` only if the request had an idempotency key. |
 | 64 | Usage or invalid request | Fix the command. Project or self relations, and `--repoint-deps` across boards, are invalid requests. It never means a wait was met |
 
-`BOARD_REQUEST_TIMEOUT` sets the per-request timeout. The default is `30s` for most commands and `5m` for `admin backup`. The maximum is `24h`, so a keyed retry stays within the seven-day retention period. A longer value exits 64.
-A keyed retry replays for seven days. To retry reading messages, read them by
+`BOARD_REQUEST_TIMEOUT` sets the per-request timeout. The default is `30s` for most commands and `5m` for `admin backup`. The maximum is `24h` per request. A longer value exits 64.
+The store can replay a keyed request while it retains the result. Keys expire after seven days. To retry reading messages, read them by
 id: `inbox read --unread` can't take a key.
 
 | Conflict reason | Cause | What to do |

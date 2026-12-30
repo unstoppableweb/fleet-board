@@ -535,7 +535,12 @@ A page with a time budget can stop at its deadline. `task list --all-boards`, `t
 {"error":{"code":"unavailable","message":"the query waited 500 ms for a free read connection and did not start; send the same request again after a short wait","details":{"reason":"query_busy"},"retryable":true}}
 ```
 
-`agent show`, `agent list` and `board board members` also read under this budget: they check board membership for the `delivery` summary. The CLI retries these reads by itself, with a jittered wait: up to 3 times after `query_busy` (about 250 ms, 1 s and 2.5 s), and 1 time after `query_budget` (about 1 s). Only when the last retry also stops do you get the error above, with exit 1.
+`agent show`, `agent list` and `board board members` also read under this budget: they check board membership for the `delivery` summary.
+
+The CLI can retry the RPCs for `agent show`, `agent list` and `board board members` if they return retryable `unavailable`. The local administrator skips the delivery visibility check for `agent list`.
+For `query_busy`, it makes up to three retries with jittered waits based on 250 ms, 1 s and 2.5 s.
+For `query_budget`, it retries only if the first attempt reports that reason. The base wait is 1 s.
+Only when the last retry also stops do you get the error above, with exit 1.
 
 A keyed retry (the same `--idempotency-key`, or a `task create --key`) whose stored result a delete removed or replaced while the reply was prepared is `unavailable` with `retryable: false` and `details.read_first: true` (manifest feature `error.read_first`), exit 1. Do not send the same command again at once: the delete can have removed what the key replays, and a resend would create it again. Read the current state first (for example `board task show` or `board task list`), then decide.
 
@@ -574,8 +579,9 @@ If that wait reaches its deadline, the client sends no command RPC and returns t
 If the connection closes after the transport accepts an RPC or upload, the error is `unavailable`.
 The error has `details.outcome: "unknown"` and `details.method`. This error maps to exit 9.
 For `timeout` and these disconnect errors of an RPC, `retryable` is true for reads and keyed requests only.
-These rules do not cover a download: its timeout is retryable with no key, and its disconnect exits 1.
-An upload requires a key for `retryable: true`. A batch shows the upload error in `failed[].error`.
+These rules do not cover a download: its timeout is retryable with no key, and its disconnect is retryable and exits 1.
+A reply to `wiki read` or `wiki list` cut after its headers is retryable `unavailable` and exits 1.
+An upload with an unknown outcome requires a key for `retryable: true`. A batch shows the upload error in `failed[].error`.
 An all-channel probe shows the channel error in `errors[].error`. The first error sets the exit code.
 A probe takes no idempotency key. Check the recipient before you repeat a probe.
 

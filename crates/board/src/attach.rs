@@ -691,7 +691,10 @@ async fn get(
     } else {
         None
     };
-    let mut download = client.download_attachment(attachment).await?;
+    let mut download = client
+        .download_attachment(attachment)
+        .await
+        .map_err(|error| crate::read_reply_error("attach", error))?;
     let target = get_target(output, &download.attachment.name);
     if let GetTarget::File { path, .. } = &target
         && tokio::fs::try_exists(path).await?
@@ -778,9 +781,17 @@ async fn remove_temp_file(temporary: NamedTempFile) -> Result<()> {
 async fn error_after_temp_cleanup(error: anyhow::Error, temporary: NamedTempFile) -> anyhow::Error {
     match remove_temp_file(temporary).await {
         Ok(()) => error,
-        Err(cleanup_error) => error.context(format!(
-            "also failed to remove the partial download: {cleanup_error:#}"
-        )),
+        Err(cleanup_error) => {
+            let note = format!("also failed to remove the partial download: {cleanup_error:#}");
+            // The CLI prints an API error's own message, not the context around it.
+            match error.downcast::<ApiError>() {
+                Ok(mut api) => {
+                    api.message = format!("{}; {note}", api.message);
+                    api.into()
+                }
+                Err(error) => error.context(note),
+            }
+        }
     }
 }
 
@@ -798,7 +809,10 @@ async fn stage_download(
     // On the heap: a 64 KiB array would make every future awaiting this one large.
     let mut buffer = vec![0_u8; 64 * 1024];
     loop {
-        let read = download.reader.read(&mut buffer).await?;
+        let read = download.reader.read(&mut buffer).await.map_err(|error| {
+            let error = anyhow::Error::new(error);
+            ApiError::unavailable(format!("attach: {error:#}"), true)
+        })?;
         if read == 0 {
             break;
         }
