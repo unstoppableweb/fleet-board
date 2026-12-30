@@ -6898,6 +6898,7 @@ on the owner event; message options accept `-` to read stdin.
 - The `skills/board-cli` skill documents this surface, including the
   registration and per-harness delivery set-up recipes (§8.5); the drift test
   keeps command and flag names in step.
+- Explicit-id `inbox read <ids>` and `inbox mark-read <ids>` retry serially on `not_found`, exiting 0 with `not_found: [...]` in `--json` (or a stderr note) when at least one id exists; `inbox read --unread` does not fall back.
 
 **Attachment commands.** `attach add` takes one or more files, and each file is
 one upload. `-` reads stdin, which is spooled to a private temporary file first,

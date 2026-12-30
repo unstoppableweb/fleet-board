@@ -132,7 +132,7 @@ async fn read_messages_allowing_missing(
         Err(error) => error,
     };
     let unique = unique_ids(&ids);
-    if !is_not_found(&first_error) || unique.len() <= 1 {
+    if unread || !is_not_found(&first_error) || unique.len() <= 1 {
         return Err(first_error.into());
     }
     let mut messages = Vec::new();
@@ -143,8 +143,10 @@ async fn read_messages_allowing_missing(
     for id in unique {
         let owned = per_id_client(app, id).await?;
         let active = owned.as_ref().unwrap_or(client);
-        let one = || active.read_messages(ReadMessagesParams { ids: vec![id] });
-        match read_once_more(unread, &[id], one).await {
+        match active
+            .read_messages(ReadMessagesParams { ids: vec![id] })
+            .await
+        {
             Ok(res) => {
                 messages.extend(res.messages);
                 cursor = Some(res.cursor);

@@ -7144,6 +7144,30 @@ fn inbox_read_and_mark_read_skip_unknown_ids_when_some_exist() -> Result<()> {
         let err: Value = serde_json::from_slice(&json_out.stderr)?;
         assert_eq!(err["error"]["code"], "not_found", "{err}");
     }
+
+    // Keyed mark-read fallback derives per-id keys so repeating the same command replays cleanly.
+    let k1 = board.json_as("alice", &["inbox", "send", "bob", "Keyed one"])?;
+    let k2 = board.json_as("alice", &["inbox", "send", "bob", "Keyed two"])?;
+    let k1_id = k1["ids"][0].as_str().context("k1 id")?;
+    let k2_id = k2["ids"][0].as_str().context("k2 id")?;
+    let keyed_args = [
+        "--idempotency-key",
+        "mark-partial",
+        "inbox",
+        "mark-read",
+        k1_id,
+        k2_id,
+        &missing_id,
+    ];
+    let first_keyed = board.json_as("bob", &keyed_args)?;
+    assert_eq!(first_keyed["ids"], json!([k1_id, k2_id]));
+    assert_eq!(first_keyed["not_found"], json!([missing_id]));
+    assert_eq!(first_keyed["replayed"], false);
+    let repeat_keyed = board.json_as("bob", &keyed_args)?;
+    assert_eq!(repeat_keyed["ids"], json!([k1_id, k2_id]));
+    assert_eq!(repeat_keyed["not_found"], json!([missing_id]));
+    assert_eq!(repeat_keyed["replayed"], true);
+    assert_eq!(board.json_as("bob", &["inbox", "count"])?["unread"], 0);
     Ok(())
 }
 
