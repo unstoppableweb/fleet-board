@@ -639,6 +639,13 @@ export function MenuList(props: MenuListProps): JSX.Element {
   // keeps its element, and with it the keyboard focus.
   const byId = createMemo(() => new Map(rows().map((item) => [item.id, item])));
   const ids = createMemo(() => rows().map((item) => item.id));
+  const headings = createMemo(() => {
+    let first: MenuItem | undefined;
+    return rows().map((item) => {
+      if (!first || (first.group ?? "") !== (item.group ?? "")) first = item;
+      return first;
+    });
+  });
   const Row = (p: { id: string; index: () => number }): JSX.Element => {
     const id = p.id;
     const item = (): MenuItem => byId().get(id) ?? { id, label: "" };
@@ -660,9 +667,11 @@ export function MenuList(props: MenuListProps): JSX.Element {
       if (at < label.length) parts.push({ text: label.slice(at), match: false });
       return parts;
     };
-    const firstInGroup = (): boolean => {
-      const prev = rows()[p.index() - 1];
-      return prev === undefined || (prev.group ?? "") !== (item().group ?? "");
+    const heading = () => headings()[p.index()];
+    const firstInGroup = (): boolean => heading()?.id === id;
+    const groupDescription = (): string | undefined => {
+      const first = heading();
+      return mode() === "listbox" && first?.groupLabel !== undefined ? `${rowDomId(first.id)}:group` : undefined;
     };
     const groupStart = (): boolean => p.index() > 0 && firstInGroup();
     return (
@@ -672,7 +681,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
           <div class="ui-menu-divider" role={mode() === "listbox" ? undefined : "separator"} aria-hidden={mode() === "listbox" ? true : undefined} />
         </Show>
         <Show when={firstInGroup() && item().groupLabel !== undefined}>
-          <div class="ui-menu-group-label" role={mode() === "listbox" ? undefined : "presentation"} aria-hidden={mode() === "listbox" ? true : undefined} data-testid="menu-group-label">
+          <div id={groupDescription()} class="ui-menu-group-label" role={mode() === "listbox" ? undefined : "presentation"} aria-hidden={mode() === "listbox" ? true : undefined} data-testid="menu-group-label">
             {item().groupLabel}
           </div>
         </Show>
@@ -687,6 +696,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
           role={rowRole(item(), mode())}
           tabindex={mode() === "menu" ? (isActive() ? 0 : -1) : undefined}
           aria-checked={mode() === "menu" && item().kind !== undefined && item().kind !== "action" ? item().checked === true : undefined}
+          aria-describedby={groupDescription()}
           aria-selected={mode() === "listbox" ? item().checked === true || (props.multiple === true ? false : isActive()) : undefined}
           aria-disabled={item().disabled || props.waiting || undefined}
           aria-haspopup={hasSub() ? "menu" : undefined}
