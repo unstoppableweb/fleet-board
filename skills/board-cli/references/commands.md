@@ -64,7 +64,7 @@ authenticated the CLI.
 
 Channel specs are `exec:<JSON argv array>`, `webhook:<URL>[,format=board_v1|opencode_v1][,secret=NAME][,content=notice|summary][,escalate=AGENT]`, and `fleet:<SESSION>[,wake=idle|parked|running|stopped][,content=notice|summary][,format=json][,quiet=N][,escalate=AGENT]`. `exec` defaults to `notice`; to select `summary` or `escalate_to`, use `exec:<JSON object>` with `argv`, `content`, `cwd`, `env`, `timeout_secs` and `escalate_to` fields (the `kind` field is not used). Only whole exec argv elements `{agent}`, `{count}` and `{session}` are placeholders; `{session}` requires a registered `--harness-ref`. For webhook and fleet, options follow the target, separated by commas; percent-encode literal commas in a URL. Fleet `wake` values are a pipe-separated list. Every channel defaults to `notice`; see [harness setup](harnesses.md) for complete examples and behavior.
 
-All-channel `agent test-delivery` reports authentication, permission and transport errors per channel and continues without retrying a failed channel. A timeout or lost response means the probe's outcome is unknown.
+All-channel `agent test-delivery` reports authentication, permission and transport errors per channel and continues without retrying a failed channel. The probe can send a message even if its reply fails. If the error has `details.outcome: "unknown"` and `retryable: false`, check the destination before you send that probe again. This error has exit code 9 when it is the first error.
 
 ## Daemon
 

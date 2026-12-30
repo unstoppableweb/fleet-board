@@ -3346,6 +3346,11 @@ generation right before they send:
   credential change is pending; then a credential change that is
   pending (the retryable pending-change `unavailable`); then the retryable
   `unavailable` of a read that a delete overtook.
+  A delivery probe reply is an exception: where this list says that a
+  pending change or a retryable check failure answers a retryable
+  `unavailable`, a probe reply answers `unavailable` with
+  `details.outcome: "unknown"` and `retryable: false`. The probe can have
+  sent a message. A refused token gets 401, as for each other request.
   The table
   below gives what each class of method does when `started` changed.
 - **Hosted release decision.** The request guard holds every hosted reply
@@ -7653,6 +7658,13 @@ pending | retrying → cancelled
   requests. A pass sends at most two wake-up nudges. After shutdown is
   requested no queued or carried probe starts, and the worker closes its
   request queue.
+  After the worker answers a probe, a confirmed token refusal returns HTTP
+  401 with no probe result. A retryable credential check failure or an
+  expired hosted release deadline returns `unavailable` with
+  `details.outcome: "unknown"` and `retryable: false`. A missing worker
+  reply gives this error in local mode and for a Unix socket call from the
+  local administrator. The probe can have sent a message. Check the
+  destination before you send the probe again.
 - **Retries and waits.** Full-jitter exponential backoff (1 s base, 5 min
   cap). A batch is `dead` once it has spent one hour *failing*: each row
   keeps the time spent failing (`failing_ms`, migration `0010`), and an
