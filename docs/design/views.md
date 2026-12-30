@@ -203,7 +203,7 @@ view.
 ## Item panel
 
 The panel opens beside the columns and keeps them visible. Esc, Close or
-Back closes it. Focus stays on a control outside the panel while that
+Back closes it. Focus stays on a control in the underlying view while that
 control is still on the page. Otherwise focus returns to the card. Order,
 top to bottom:
 
