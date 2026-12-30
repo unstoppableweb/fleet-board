@@ -44,7 +44,7 @@ pub use hosted_notices::{
     hosted_inbox_scope_contract, hosted_new_comment_notice_grant_contract,
     hosted_notice_scope_contract, hosted_wait_delivery_retry_contract,
     rolled_back_board_deletion_preserves_grants_and_private_cursors,
-    wait_delivery_source_deletion_contract,
+    status_delivery_skips_unreadable_source, wait_delivery_source_deletion_contract,
 };
 mod delivery;
 pub use delivery::{

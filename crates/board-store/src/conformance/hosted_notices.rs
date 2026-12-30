@@ -11,9 +11,9 @@ use crate::{
 use board_core::{
     ActorRef, AgentId, AgentLookup, AgentName, AgentPatch, AttachmentId, BoardId, BoardPatch,
     BoardRef, BoardRole, BoardSlug, CommentBody, CommentKind, DeliveryChannelRegistration,
-    DeliveryContent, InboxEventBody, Instructions, ItemId, ItemKind, ItemRef, MessageBody,
-    MessageRef, MessageSubject, MessageSummary, PageRequest, Position, Precondition, SetWaiting,
-    StatusCategory, SubscriptionLevel, TaskId, Timestamp, Topic, WaitingQuestion,
+    DeliveryContent, EventBody, InboxEventBody, Instructions, ItemId, ItemKind, ItemRef,
+    MessageBody, MessageRef, MessageSubject, MessageSummary, PageRequest, Position, Precondition,
+    Seq, SetWaiting, StatusCategory, SubscriptionLevel, TaskId, Timestamp, Topic, WaitingQuestion,
 };
 use std::sync::Arc;
 
@@ -124,6 +124,64 @@ async fn claim(s: &dyn Store, now: i64) -> CaseResult<crate::DeliveryBatch> {
     s.claim_delivery(Timestamp(now), &crate::ChannelExclusion::new())
         .await?
         .ok_or_else(|| StoreError::Internal("no queued batch".into()))
+}
+
+/// A claim skips the channel with the unreadable event and keeps its notice pending.
+pub async fn status_delivery_skips_unreadable_source(
+    s: &dyn Store,
+    damage: impl FnOnce(Seq) -> CaseResult,
+) -> CaseResult {
+    let owner = context_as(s, "status-owner", 2).await?;
+    let recipient = id_of(&context_as(s, "status-recipient", 2).await?)?;
+    let healthy = id_of(&context_as(s, "status-healthy", 2).await?)?;
+    let board = board(s, &owner, "status-delivery").await?;
+    grant(s, board, recipient).await?;
+    let item = task(s, &owner, board, "Review the plan", vec![recipient]).await?;
+    set_channel(s, recipient, DeliveryContent::Notice).await?;
+    set_channel(s, healthy, DeliveryContent::Notice).await?;
+    let status = s
+        .list_statuses(board, ItemKind::Task)
+        .await?
+        .value
+        .into_iter()
+        .find(|status| status.category == StatusCategory::Done)
+        .ok_or_else(|| StoreError::Internal("destination status missing".into()))?;
+    let to = MoveTo {
+        status: status.id,
+        position: Position::Bottom,
+    };
+    let moved = s
+        .move_item(&owner, item, to, None, Precondition::default())
+        .await?;
+    let source = moved
+        .events
+        .iter()
+        .find(|event| matches!(event.body, EventBody::ItemMoved { .. }))
+        .ok_or_else(|| StoreError::Internal("status event missing".into()))?;
+    s.send_message(
+        &owner,
+        SendMessage {
+            recipients: vec![healthy],
+            subject: None,
+            body: MessageBody::parse("Ready for review")?,
+            reference: None,
+            urgent: false,
+        },
+    )
+    .await?;
+    assert_eq!(s.delivery_counts().await?.get("pending"), Some(&2));
+    damage(source.seq)?;
+
+    let batch = claim(s, 10).await?;
+    assert_eq!(batch.agent.id, healthy);
+    assert_eq!(batch.attempt, 1);
+    assert!(
+        s.claim_delivery(Timestamp(10), &ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+    assert_eq!(s.delivery_counts().await?.get("pending"), Some(&1));
+    Ok(())
 }
 
 async fn queue_wait(
