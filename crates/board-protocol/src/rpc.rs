@@ -1032,7 +1032,7 @@ pub struct ListItemsParams {
     /// Items carrying every one of these exact `key=value` fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub field: Vec<board_core::FieldFilter>,
-    /// Only owned items whose activity is older than this many seconds.
+    /// Only owned items whose later assignment or activity time is older than this many seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_for_secs: Option<u64>,
     /// Only items whose owner agent is in this state.
@@ -1080,7 +1080,7 @@ pub struct FindItemsParams {
     /// Items with a current mention of this agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mentioned: Option<AgentLookup>,
-    /// Only owned items whose activity is older than this many seconds.
+    /// Only owned items whose later assignment or activity time is older than this many seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_for_secs: Option<u64>,
     /// Only items whose owner agent is in this state.

@@ -1228,7 +1228,7 @@ pub async fn status_delete_rank_contract(store: Arc<dyn Store>) -> CaseResult {
             &context(store.as_ref(), 504).await?,
             board.board.id,
             board_core::ItemKind::Task,
-            status_input("Temporary", StatusCategory::Blocked)?,
+            status_input("Temporary", StatusCategory::Done)?,
             Some(backlog),
         )
         .await?
@@ -1249,6 +1249,22 @@ pub async fn status_delete_rank_contract(store: Arc<dyn Store>) -> CaseResult {
         506,
     )
     .await?;
+    let mover = context(store.as_ref(), 507).await?;
+    let other_owner = context_as(store.as_ref(), "status-delete-owner", 507).await?;
+    store.join_board(&other_owner, board.board.id).await?;
+    for (item, ctx) in [(first.item.id, &mover), (second.item.id, &other_owner)] {
+        store
+            .set_owner(
+                ctx,
+                item,
+                SetOwner {
+                    owner: ctx.actor.id(),
+                    ..SetOwner::default()
+                },
+                Precondition::default(),
+            )
+            .await?;
+    }
     assert!(matches!(
         store
             .delete_status(&context(store.as_ref(), 507).await?, temporary.id, None)
@@ -1282,14 +1298,24 @@ pub async fn status_delete_rank_contract(store: Arc<dyn Store>) -> CaseResult {
         assert_eq!(*from_status, temporary.id);
         assert_eq!(moved.status_id, queued);
         assert_eq!(*reason, MoveReason::StatusDeleted);
+        assert_eq!(moved.owner_assigned_at, Some(Timestamp(508)));
     }
     assert!(matches!(
         deleted.events.last().map(|event| &event.body),
         Some(EventBody::StatusDeleted { moved: 2, .. })
     ));
-    for item_id in [first.item.id, second.item.id] {
-        assert_eq!(store.get_item(item_id).await?.value.card.status_id, queued);
+    for (item, active_at) in [(first.item.id, 508), (second.item.id, 507)] {
+        let card = store.get_item(item).await?.value.card;
+        assert_eq!(card.status_id, queued);
+        assert_eq!(card.owner_assigned_at, Some(Timestamp(508)));
+        assert_eq!(card.owner_active_at, Some(Timestamp(active_at)));
     }
+    let mut stale = item_query(board.board.id, Some(queued));
+    stale.active_before = Some(Timestamp(508));
+    assert_eq!(
+        store.list_items(stale, PageRequest::first()).await?.items,
+        []
+    );
     child_counters::status_delete_counter_events(&store).await?;
 
     let before_column = store
@@ -2423,7 +2449,7 @@ pub async fn claim_next_ordering_contract(store: Arc<dyn Store>) -> CaseResult {
     )?;
     done_task.priority = Priority::Urgent;
     done_task.owner = Some(owner);
-    store.create_item(&ctx, done_task, None).await?;
+    let done_task = store.create_item(&ctx, done_task, None).await?.value.item;
     let mut other = item_input(
         board.board.id,
         Some(backlog),
@@ -2474,9 +2500,26 @@ pub async fn claim_next_ordering_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(retry.events.len(), 0);
     assert_eq!(store.head().await?, result.cursor);
     ctx.idempotency = None;
-    let no_match = store.claim_next_task(&ctx, mine).await?;
+    let no_match = store.claim_next_task(&ctx, mine.clone()).await?;
     assert_eq!(no_match.value, None);
     assert_eq!(no_match.events.len(), 0);
+    ctx.now = Timestamp(827);
+    let reopened = store
+        .claim_next_task(
+            &ctx,
+            ClaimNext {
+                from: vec![done],
+                reopen: true,
+                ..mine
+            },
+        )
+        .await?
+        .value
+        .ok_or_else(|| StoreError::Internal("expected an owned done task".into()))?
+        .item;
+    assert_eq!(reopened.id, done_task.id);
+    assert_eq!(reopened.owner_assigned_at, Some(ctx.now));
+    assert_eq!(reopened.owner_active_at, Some(ctx.now));
     Ok(())
 }
 
@@ -3828,7 +3871,7 @@ where
     member_history_dependency_counts_contract(factory().await).await?;
     duplicate_repoint_large_closure_contract(factory().await).await?;
     hosted_dependent_capacity_contract(factory().await).await?;
-    status_delete_rank_contract(factory().await).await?;
+    Box::pin(status_delete_rank_contract(factory().await)).await?;
     pagination_board_contract(factory().await).await?;
     viewer_role_contract(factory().await).await?;
     client_session_contract(factory().await).await?;
@@ -5302,7 +5345,7 @@ macro_rules! __conformance_tests {
             async fn status_delete_rank_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
-                $crate::conformance::status_delete_rank_contract($store).await
+                Box::pin($crate::conformance::status_delete_rank_contract($store)).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

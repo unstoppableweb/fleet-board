@@ -123,6 +123,23 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
         )
         .await?;
     assert_eq!(moved.value.owner_active_at, Some(Timestamp(12)));
+    let done = status_id(&board, StatusCategory::Done)?;
+    for (status, now, assigned_at) in [(done, 12, 10), (queued, 13, 13)] {
+        let moved = store
+            .move_item(
+                &at(&bystander, now),
+                item.id,
+                MoveTo {
+                    status,
+                    position: Position::Bottom,
+                },
+                None,
+                Precondition::default(),
+            )
+            .await?;
+        assert_eq!(moved.value.owner_assigned_at, Some(Timestamp(assigned_at)));
+        assert_eq!(moved.value.owner_active_at, Some(Timestamp(12)));
+    }
 
     let added = store
         .add_subscribers(
@@ -414,7 +431,6 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     assert_eq!(claimed.value.owner_active_at, Some(Timestamp(22)));
     assert_eq!(claimed.value.owner_assigned_at, Some(Timestamp(22)));
-    let done = status_id(&board, StatusCategory::Done)?;
     store
         .move_item(
             &at(&owner, 23),

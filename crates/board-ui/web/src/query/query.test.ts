@@ -67,7 +67,10 @@ describe("re-query trigger rules", () => {
     expect(tickMs({ all: [condition("updated", "server")] })).toBe(TICK_MS);
     expect(tickMs({ all: [condition("stale", "server")] })).toBe(TICK_MS);
     expect(tickMs({ all: [condition("updated", "card")] })).toBeNull();
-    expect(requeryOn({ all: [condition("stale", "server")] }, "owner_activity")).toBe(true);
+    const stale: ResolvedFilter = { all: [condition("stale", "server")] };
+    expect(requeryOn(stale, "owner_activity")).toBe(true);
+    expect(requeryOn(stale, "item_moved")).toBe(true);
+    expect(requeryOn(stale, "item_board_changed")).toBe(true);
   });
   it("a renamed label or status re-resolves the filter", () => {
     expect(requeryOn({ all: [condition("label", "card")] }, "label_updated")).toBe(true);

@@ -1666,6 +1666,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "owner_active_at": 1799999950000,
+          "owner_assigned_at": 1799999950000,
           "parent_id": "tsk_00000000000000000000000008",
           "priority": "high",
           "project_id": "prj_00000000000000000000000000",

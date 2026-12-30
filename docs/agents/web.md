@@ -2386,13 +2386,15 @@ The board view's toolbar has a **Stale** select (Off, 1h, 4h, 1d) and a
 **Sort** select (Rank, Activity), shown only when the manifest has
 `item.owner_activity` (`stale-filter`, `sort-mode`).
 
-- **Stale**: keeps owned cards whose `owner_active_at` is strictly older than
-  now minus the threshold; an unowned card never matches. Client-side over the
+- **Stale**: keeps owned cards whose later `owner_active_at` or
+  `owner_assigned_at` is strictly older than now minus the threshold. The
+  card needs at least one clock. Client-side over the
   loaded cards, like the other filters (`isStale` in `filters.ts`), reading the
   shared minute clock (`views/clock.ts`), so cards turn stale as time passes.
   Not in the URL. "Clear filters" resets it; the sort is not a filter and stays.
-- **Activity sort**: orders each column's loaded cards stalest owner first,
-  unowned cards last, ties in rank order (`sortByActivity`). The store keeps
+- **Activity sort**: orders each column's loaded cards by the same liveness
+  clock, oldest first, with unowned or clockless cards last and ties in rank order
+  (`sortByActivity`). The store keeps
   rank order, so a column that has not paged in fully is ordered among what it
   has. A card whose owner turns active or stale moves at once.
 - **Drag under the activity sort**: reordering within a column is off. A drop
@@ -2912,15 +2914,18 @@ moves a card's `owner_active_at` without a version bump, so the board store
 keeps, per held card, the seq that value is known as of. An event applies only
 when its seq is newer and its `owner` is still the card's owner. A card
 replacing the held one by a newer version keeps the held `owner_active_at`
-when it is from a newer seq about the same owner; an incoming card that is not
-newer by version still brings a newer `owner_active_at` (by seq, same owner).
+when it is from a newer seq about the same owner and assignment time. An
+incoming card can update activity without a version bump under those same
+conditions. Reopening a task by a move refreshes the assignment time. The
+badge still reads `owner_active_at`.
 An event for a card not held yet is kept (the newest per item) and applied
 when the card arrives, if it is newer than that card's source and about its
 owner. `item_deleted` drops it; past the map limit the store sets the overflow
 flag, and the board reloads, as for counters. Owner activity is never a
 history or activity-feed entry. The detail store (`item.ts`) applies the same
 rules to its one card; a write's answer has no seq, so when it is newer by
-version, the later of the two `owner_active_at` values wins for the same owner.
+version, the later of the two `owner_active_at` values wins for the same owner
+and assignment time.
 
 ## Board roles and the move policy
 
