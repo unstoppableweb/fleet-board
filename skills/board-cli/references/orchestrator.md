@@ -471,11 +471,12 @@ board task own "web/$RUN/api" orch-w2 --steal --if-owner orch-w1 --message "w1 s
 board task release "web/$RUN/api" --steal --if-owner orch-w1 --to Queued --message "w1 silent 45m; back to the queue"
 ```
 
-- Owner activity (`owner_active_at`) moves when the owner edits the item,
-  comments or heartbeats, and never otherwise.
-- `--stale` selects owned items quiet for longer than the duration.
-  `--owner-state` filters on the owner being active or disabled; it is not
-  presence.
+- Owner activity (`owner_active_at`) records the current owner's own item
+  actions. A delegated assignment sets `owner_assigned_at` and starts without
+  activity.
+- `--stale` and `--sort activity` use the later of assignment and activity.
+  Older cards with no assignment time use their stored activity time.
+  `--owner-state` filters on the agent's active or disabled account state.
 - Presence (`active`, `inactive`) is for display only. Never steal because
   an owner shows `inactive`.
 - `--steal` is required to take or release someone else's item. Without it

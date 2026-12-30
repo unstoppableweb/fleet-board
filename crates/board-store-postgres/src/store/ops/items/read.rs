@@ -463,8 +463,9 @@ fn ordered(
     let cursor = head(c, store)?;
     if activity {
         page(found, request, cursor, |card: &ItemCard| {
-            let at = card.owner_active_at.map_or(i64::MAX, |at| at.0);
-            (card.owner_active_at.is_none(), at, card.id.to_string())
+            let activity = card.owner_liveness_at();
+            let at = activity.map_or(i64::MAX, |at| at.0);
+            (activity.is_none(), at, card.id.to_string())
         })
     } else {
         page(found, request, cursor, |card: &ItemCard| {

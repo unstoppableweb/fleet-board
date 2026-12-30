@@ -175,8 +175,8 @@ fn ordered(
             encode(&(col::<i64>(row, 2)?, card.id.to_string()))?
         } else {
             encode(&(
-                card.owner_active_at.is_none(),
-                card.owner_active_at.map_or(i64::MAX, |time| time.0),
+                card.owner_liveness_at().is_none(),
+                card.owner_liveness_at().map_or(i64::MAX, |time| time.0),
                 card.id.to_string(),
             ))?
         })),

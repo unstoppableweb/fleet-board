@@ -3161,8 +3161,8 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(page2.items.len(), 1);
     assert_eq!(page2.items[0].id, item.id);
     let activity = page2.items[0]
-        .owner_active_at
-        .ok_or_else(|| StoreError::Internal("missing activity".into()))?;
+        .owner_liveness_at()
+        .ok_or_else(|| StoreError::Internal("missing owner liveness time".into()))?;
     let page = PageRequest::new(None, None)?;
     query.active_before = Some(activity);
     assert_eq!(

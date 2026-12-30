@@ -16614,6 +16614,7 @@ fn runbook_51_to_50() -> Result<String, Box<dyn std::error::Error>> {
 }
 
 fn step_down_52_to_51(path: &std::path::Path) -> TestResult {
+    Connection::open(path)?.pragma_update(None, "user_version", 52)?;
     run_in_sqlite3_shell(
         path,
         &runbook_step("  -- 52 → 51: remove the project appearance format marker.")?,
@@ -16979,7 +16980,7 @@ async fn project_milestones_v50_upgrade_and_downgrade_guards() -> TestResult {
     let direct = SqliteStore::open(&path)?;
     assert_eq!(direct.head().await?, head);
     direct.close().await?;
-    assert_eq!(version(&path)?, 52);
+    assert_eq!(version(&path)?, SCHEMA_VERSION);
     let backup = dir.path().join("milestones-upgrade.db.pre-52.bak");
     assert_eq!(version(&backup)?, 51);
     step_down_52_to_51(&path)?;
@@ -17224,7 +17225,11 @@ async fn project_appearance_downgrade_guards() -> TestResult {
     let (ctx, styled) = fixture_project_appearance(&store).await?;
     let step = runbook_step("  -- 52 → 51: remove the project appearance format marker.")?;
     let refuse = |p: &std::path::Path| {
-        refused_44_to_43(p, &step, "project appearance data must be absent", 52)
+        let connection = Connection::open(p)?;
+        connection.pragma_update(None, "user_version", 52)?;
+        let result = refused_44_to_43(p, &step, "project appearance data must be absent", 52);
+        connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        result
     };
     refuse(&path)?;
     clear_fixture_project_appearance(&store, &ctx, styled).await?;
@@ -17273,6 +17278,83 @@ async fn project_appearance_downgrade_guards() -> TestResult {
         Connection::open(&path)?.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(version, 51);
     refused_44_to_43(&path, &step, "this step needs user_version 52", 51)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_assignment_upgrade_and_downgrade_preserve_liveness() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy-owner.db");
+    let store = SqliteStore::open(&path)?;
+    let store_id = store.store_id();
+    let (ctx, item) = board_store::conformance::fixture_project_appearance(&store).await?;
+    let owner = ctx.actor.id().ok_or("fixture actor")?;
+    let legacy = store
+        .set_owner(
+            &ctx,
+            item,
+            SetOwner {
+                owner: Some(owner),
+                ..SetOwner::default()
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    store.close().await?;
+    Connection::open(&path)?.execute_batch(
+        "UPDATE items SET card=json_remove(card,'$.owner_assigned_at'),
+                          data=json_remove(data,'$.owner_assigned_at');
+         ALTER TABLE items DROP COLUMN owner_assigned_at; PRAGMA user_version=52;",
+    )?;
+    let store = SqliteStore::open(&path)?;
+    assert_eq!(store.store_id(), store_id);
+    let card = store.get_item(item).await?.value.card;
+    assert_eq!(card.owner_assigned_at, None);
+    assert_eq!(card.owner_active_at, legacy.owner_active_at);
+    assert_eq!(card.owner_liveness_at(), Some(ctx.now));
+    assert!(dir.path().join("legacy-owner.db.pre-53.bak").exists());
+
+    let assigned_at = Timestamp(ctx.now.0 + 1);
+    let creator = WriteCtx {
+        now: assigned_at,
+        ..ctx.clone()
+    };
+    let mut task = task_input(card.board_id, "Delegated task")?;
+    task.owner = test_actor(&store).await?.id();
+    let assigned = store.create_item(&creator, task, None).await?.value.item;
+    assert_eq!(assigned.owner_assigned_at, Some(assigned_at));
+    assert_eq!(assigned.owner_active_at, None);
+    store.close().await?;
+
+    let step = runbook_step("  -- 53 → 52: restore the single owner activity clock.")?;
+    let constraint = "this step needs user_version 53";
+    Connection::open(&path)?.pragma_update(None, "user_version", 54)?;
+    refused_44_to_43(&path, &step, constraint, 54)?;
+    Connection::open(&path)?.pragma_update(None, "user_version", 53)?;
+    run_in_sqlite3_shell(&path, &step)?;
+    refused_44_to_43(&path, &step, constraint, 52)?;
+
+    let connection = Connection::open(&path)?;
+    let has_assignment_column: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name='owner_assigned_at')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(!has_assignment_column);
+    for (id, at) in [(item, ctx.now), (assigned.id, assigned_at)] {
+        let (indexed, card, detail): (i64, String, String) = connection.query_row(
+            "SELECT owner_active_at, card, data FROM items WHERE id=?",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(indexed, at.0);
+        for json in [card, detail] {
+            let json: serde_json::Value = serde_json::from_str(&json)?;
+            assert_eq!(json["owner_active_at"], at.0);
+            assert!(json.get("owner_assigned_at").is_none());
+        }
+    }
     Ok(())
 }
 

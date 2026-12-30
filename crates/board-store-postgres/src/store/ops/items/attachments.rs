@@ -463,7 +463,7 @@ fn save_counts(c: &mut Conn<'_, '_>, item: &board_core::ItemDetail) -> Result<()
         &[
             &item.card.id.to_string(),
             &integer(item.card.attachment_count)?,
-            &item.card.owner_active_at.map(|at| at.0),
+            &item.card.owner_liveness_at().map(|at| at.0),
             &card,
             &data,
         ],

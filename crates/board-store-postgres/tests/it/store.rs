@@ -167,7 +167,8 @@ mod items {
         hosted_dependent_capacity_contract, duplicate_repoint_large_closure_contract,
         cross_board_dependency_contract, dependency_counter_maintenance_contract,
         duplicate_dependency_repoint_contract, duplicate_replacement_and_deletion_contract,
-        owner_activity_list_contract, owner_preconditions_contract,
+        owner_activity_queries_contract, owner_activity_refresh_contract, owner_preconditions_contract,
+        disable_agent_releases_owned_items_contract,
         // Resolve refs, title search and filter catalog.
         resolve_items_contract, title_search_contract,
         filter_catalog_contract,

@@ -1705,6 +1705,55 @@ fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
     Ok(())
 }
 
+fn version_fifteen_fixture_sql(schema: &str) -> String {
+    format!(
+        "UPDATE {schema}.items SET card=(card::jsonb-'owner_assigned_at')::text,
+         data=(data::jsonb-'owner_assigned_at')::text;
+         ALTER TABLE {schema}.items DROP COLUMN owner_assigned_at;
+         UPDATE {schema}.meta SET value='15' WHERE key='postgres_schema';
+         UPDATE {schema}.meta SET value='52' WHERE key='sqlite_schema'"
+    )
+}
+
+#[test]
+fn owner_assignment_upgrade_preserves_legacy_activity() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    workspace.grant_store_access()?;
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (ctx, item) = rt.block_on(board_store::conformance::fixture_project_appearance(
+        store.as_ref(),
+    ))?;
+    let owner = ctx.actor.id().ok_or("fixture actor")?;
+    rt.block_on(store.set_owner(
+        &ctx,
+        item,
+        board_core::SetOwner {
+            owner: Some(owner),
+            ..board_core::SetOwner::default()
+        },
+        board_core::Precondition::default(),
+    ))?;
+    drop(store);
+    let mut migrator = workspace.migrator()?;
+    let before = meta(&mut migrator, schema)?;
+    migrator
+        .batch_execute(&version_fifteen_fixture_sql(schema))
+        .map_err(safe("make v15 fixture"))?;
+    let upgraded = migrate(&workspace.migrator_config(), NoTls, schema)?;
+    assert_eq!(upgraded.from_version, 15);
+    assert_eq!(meta(&mut migrator, schema)?, before);
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let card = rt.block_on(store.get_item(item))?.value.card;
+    assert_eq!(card.owner_assigned_at, None);
+    assert_eq!(card.owner_active_at, Some(ctx.now));
+    assert_eq!(card.owner_liveness_at(), Some(ctx.now));
+    Ok(())
+}
+
 #[test]
 fn project_appearance_downgrade_guards() -> TestResult {
     use board_store::conformance::{clear_fixture_project_appearance, fixture_project_appearance};
@@ -1731,9 +1780,10 @@ fn project_appearance_downgrade_guards() -> TestResult {
     let checks = step.trim_start().strip_prefix("BEGIN;").ok_or("BEGIN")?;
     let mut migrator = workspace.migrator()?;
     let before = meta(&mut migrator, schema)?;
+    let v15 = version_fifteen_fixture_sql(schema);
     let mut refuse = |name: &str, seed: &str| -> TestResult {
         migrator
-            .batch_execute(&format!("BEGIN; {seed}"))
+            .batch_execute(&format!("BEGIN; {v15}; {seed}"))
             .map_err(safe("seed appearance"))?;
         let error = migrator
             .batch_execute(checks)
@@ -1806,6 +1856,9 @@ fn project_appearance_downgrade_guards() -> TestResult {
     for (name, sql) in cases {
         refuse(name, &sql)?;
     }
+    migrator
+        .batch_execute(&v15)
+        .map_err(safe("make v15 fixture"))?;
     migrator
         .batch_execute(&step)
         .map_err(safe("downgrade after deletion"))?;
@@ -2007,6 +2060,7 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
             status_changed_at: board_core::Timestamp(1),
             claimed_at: None,
             owner_active_at: None,
+            owner_assigned_at: None,
             completed_at: None,
             deleted: false,
         })?;
@@ -6110,9 +6164,14 @@ fn snapshot_pg_table(
     table: &str,
     drop_key: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    let extra = if table == "items" {
+        " - 'owner_assigned_at'"
+    } else {
+        ""
+    };
     let expr = match drop_key {
-        Some(key) => format!("(to_jsonb(r) - '{key}')::text"),
-        None => "to_jsonb(r)::text".into(),
+        Some(key) => format!("(to_jsonb(r){extra} - '{key}')::text"),
+        None => format!("(to_jsonb(r){extra})::text"),
     };
     client
         .query_one(
@@ -6384,6 +6443,10 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     let latest = meta(&mut migrator, schema)?;
+    let v15 = version_fifteen_fixture_sql(schema);
+    migrator
+        .batch_execute(&v15)
+        .map_err(safe("make v15 fixture"))?;
     let appearance_step = include_str!("../../../../docs/postgres.md")
         .split_once("### Downgrade from version 15 to version 14")
         .and_then(|(_, after)| {
@@ -6474,6 +6537,9 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
         let migrated = snapshot_pg_table(&mut migrator, schema, table, None)?;
         assert_eq!(migrated, rows?);
     }
+    migrator
+        .batch_execute(&v15)
+        .map_err(safe("restore v15 fixture"))?;
     migrator
         .batch_execute(&appearance_step)
         .map_err(safe("restore version 14"))?;

@@ -36,6 +36,7 @@ and existing rows.
 | `0013_board_appearance.sql` | Checks existing board JSON for the reserved `icon` and `color` keys. Advances the stored format to 50 without changing board rows. See the [downgrade procedure](../../docs/postgres.md#downgrade-from-version-13-to-version-12). |
 | `0014_project_milestones.sql` | Project milestones catalog (`project_milestones`), nullable `items.milestone_id` (`ON DELETE RESTRICT`), indexes, and integrity triggers, matching SQLite schema 51. |
 | `0015_project_appearance.sql` | Checks item JSON for the reserved `icon` and `color` keys and advances the stored format to 52. See the [downgrade procedure](../../docs/postgres.md#downgrade-from-version-15-to-version-14). |
+| `0016_owner_assignment.sql` | Adds the nullable owner assignment clock and advances the stored format to 53. Existing item clocks are preserved. See the [downgrade procedure](../../docs/postgres.md#downgrade-from-version-16-to-version-15). |
 
 After each migration, print the runtime table grants with
 `boardd migrate --database-schema SCHEMA --print-grants ROLE`. Apply the
