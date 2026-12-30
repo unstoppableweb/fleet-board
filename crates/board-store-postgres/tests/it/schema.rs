@@ -13,7 +13,8 @@ use board_core::{
     Timestamp, WikiPath,
 };
 use board_store_postgres::{
-    CURRENT_VERSION, MigrateError, RuntimeOpenError, conformance_store, migrate, open_runtime,
+    CURRENT_VERSION, MigrateError, PgStore, RuntimeOpenError, conformance_store, migrate,
+    open_runtime,
 };
 use board_store_sqlite::SCHEMA_VERSION;
 use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, error::SqlState};
@@ -701,6 +702,12 @@ fn a_non_utf8_database_is_refused_before_creating_tables() -> TestResult {
     assert_eq!(
         open_runtime(&mut client, "workspace", None),
         Err(RuntimeOpenError::UnsupportedEncoding)
+    );
+    config.options("-c log_parameter_max_length=-1");
+    assert_eq!(
+        PgStore::open(&config, NoTls, "workspace", None).unwrap_err(),
+        RuntimeOpenError::UnsupportedEncoding,
+        "store open must refuse the encoding before parameter logging"
     );
     assert!(
         tables(&mut client, "workspace")?.is_empty(),

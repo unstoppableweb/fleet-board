@@ -72,6 +72,19 @@ ALTER DEFAULT PRIVILEGES FOR ROLE OWNER IN SCHEMA SCHEMA
     GRANT USAGE, SELECT ON SEQUENCES TO RUNTIME;
 ```
 
+Set `debug_print_plan = off` to disable debug plan output. This output can
+include bind values from custom plans. If PostgreSQL loads `auto_explain`,
+run these commands as a superuser to disable its plan output for both roles.
+
+```sql
+ALTER ROLE OWNER SET auto_explain.log_min_duration = -1;
+ALTER ROLE RUNTIME SET auto_explain.log_min_duration = -1;
+```
+
+The `auto_explain.log_parameter_max_length = 0` setting disables the
+separate parameter list. Custom plans can include bind values with this
+setting.
+
 Set each password in `psql` with `\password OWNER` and
 `\password RUNTIME`. Never write a password in SQL text: the server can
 log the statement, and `psql` keeps it in its history.
@@ -134,10 +147,9 @@ on these tables.
 ## Run `boardd migrate`
 
 Stop `boardd` and automatic restarts. Drain and close all workspace pools.
-The wait upgrade requires an offline workspace. Apply the owner logging
-settings above to existing roles. If `auto_explain` is loaded, pin
-`auto_explain.log_min_duration = -1` for both roles. Keep clients offline
-through the runtime check below.
+The wait upgrade requires an offline workspace. Apply the logging settings
+in [Two roles](#two-roles) to existing roles. Keep clients offline through
+the runtime check below.
 
 **Version 11 prerequisite (`pg_trgm`).** Migration `0011` creates a
 GIN trigram index on `lower(title)`. The `pg_trgm` extension must be
@@ -588,6 +600,7 @@ check finds a schema or permission error, boardd reports that error.
 | `PostgreSQL server is unreachable` | Check that PostgreSQL is running. Check the host and port in the runtime URL. Check network access. If a TLS line appears, check the TLS problem it describes. |
 | `PostgreSQL authentication failed` | Check the runtime role name and password. Check that PostgreSQL permits the role to log in from the daemon's address. |
 | `could not open the database: connection, authentication or server error; check the runtime URL, the role and the network` | Check the database name and password in the runtime URL. Check that PostgreSQL accepts writes and supports the selected TLS mode. If a TLS line appears, check the problem it describes. Check the PostgreSQL server log. |
+| `the server can log bind values` | Apply the runtime logging settings in [Two roles](#two-roles). Check `debug_print_plan` and, if PostgreSQL loads `auto_explain`, check `auto_explain.log_min_duration`. |
 
 To upgrade, stop boardd and run `boardd migrate` as the owner. Apply the
 [runtime table grants](#runtime-table-grants) as the owner, then start the

@@ -38,6 +38,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
 use self::client::PgClient;
+use crate::migrate::check_server_settings;
 #[cfg(feature = "pg-tests")]
 use crate::open::logs_no_bind_values;
 use crate::open::{LOG_SETTINGS, RuntimeOpenError, SetupError, Sql, logging_is_safe, validate};
@@ -389,16 +390,17 @@ impl PgStore {
                                 "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0{limit}"
                             ))
                             .map_err(SetupError::initialize)?;
-                        let safe = client
+                        let mut check = client
+                            .transaction(IsolationLevel::ReadCommitted, true)
+                            .map_err(SetupError::initialize)?;
+                        check_server_settings(&mut check)?;
+                        let safe = check
                             .query(LOG_SETTINGS, &[])
                             .and_then(|rows| logging_is_safe(&rows))
                             .map_err(SetupError::initialize)?;
                         if !safe {
                             return Err(RuntimeOpenError::ParameterLogging.into());
                         }
-                        let check = client
-                            .transaction(IsolationLevel::ReadCommitted, true)
-                            .map_err(SetupError::initialize)?;
                         let store_id = validate(check, &workspace, expected)?;
                         if timeout.is_some() {
                             client
