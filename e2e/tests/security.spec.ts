@@ -1118,7 +1118,7 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
   }
 }
 
-test("HTML report: redact tokens before a guest exists and refuse cuts", async ({ page }) => {
+test("HTML report: redact tokens before a guest exists and refuse cuts", async ({ page, context }) => {
   const state = readState();
   const board = await createBoard(state, "report-tokens");
   await createTask(state, board, "Inspect");
@@ -1127,7 +1127,10 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   const split = `<b>${token.slice(0, 30)}</b><i>${token.slice(30)}</i>`;
   const around = (middle: string) => `${token.slice(0, 28)}${middle}${token.slice(28)}`;
   const link = (name: string) => `<a href="/reports/${name}">Summary</a>`;
-  const files = [token, `<input value="${token}">`, `<script>const value='${token}'</script>`,
+  const literalInput = `<input value="${token}">`;
+  const scriptCredential = `<script>const value='${token}'</script>`;
+  const encodedLink = link(`daily%FF/ba\tt%255f${BOARD_TAIL}`);
+  const files = [token, literalInput, scriptCredential,
     `<a href="/#token=${SECRET}">Link</a>`, `bat&#95;${BOARD_TAIL}`, split,
     `<template><svg><text>${token.slice(0, 30)}<tspan>${token.slice(30)}</tspan></text></svg></template>`,
     '<div><template shadowrootmode="open">Summary</template></div>',
@@ -1135,11 +1138,13 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
     `<p>${token}</p><p>${split}</p>`,
     around("<dialog>Notes.</dialog>"), around("<span popover>Notes.</span>"),
     `<details>${around("<span hidden>Notes.</span>")}</details>`,
-    link(around("\t")), link(`daily%FF/ba\tt%255f${BOARD_TAIL}`),
+    link(around("\t")), encodedLink,
     "a".repeat(262144) + token];
+  let copyAddress = "";
   for (const [index, body] of files.entries()) {
     const name = index === 0 ? `${shown.seed(token)}.html` : `case${index}.html`;
-    await upload(state, { item: `${board}#1`, name, type: "text/html" }, Buffer.from(`<!doctype html>${body}`));
+    const result = await upload(state, { item: `${board}#1`, name, type: "text/html" }, Buffer.from(`<!doctype html>${body}`));
+    if (index === 0) copyAddress = `${boardUrl(state, board)}/i/1/a/${result.attachment.id}`;
   }
   const notes = `<html>\n${token}\n${"line\n".repeat(54000)}${token}\nEnd of notes`;
   await upload(state, { item: `${board}#1`, name: "notes.txt", type: "text/plain" }, Buffer.from(notes));
@@ -1147,20 +1152,27 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   await upload(state, { item: `${board}#1`, name: "draft.txt", type: "text/plain" }, Buffer.from(draft));
   await upload(state, { item: `${board}#1`, name: "links.html", type: "text/html" }, Buffer.from(`<!doctype html>${link("daily")}${link("daily%FF")}`));
   await shown.install(page);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: state.httpUrl });
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
   let guests = 0;
+  let shells = 0;
   page.on("frameattached", frame => { if (frame.parentFrame() !== page.mainFrame()) guests++; });
-  for (const index of files.keys()) {
+  page.on("request", request => { if (request.url() === `${state.httpUrl}/attachment-viewer/v1`) shells++; });
+  for (const [index, body] of files.entries()) {
+    const before = shells;
     await page.getByTestId("attachment-open").nth(index).click();
     const preview = page.getByTestId("attachment-preview");
     if (index === files.length - 1) await expect(preview).toContainText("complete file");
     else {
       await expect(preview.getByRole("button", { name: "Check for HTML" }), "HTML report requires an explicit check").toHaveCount(1);
       await preview.getByRole("button", { name: "Check for HTML" }).click();
-      await expect(page.getByTestId("report")).toHaveAttribute("data-state", "blocked");
+      await expect(page.getByTestId("report"), body === encodedLink ? "percent-decoded URL is blocked" : `report case ${index}`).toHaveAttribute("data-state", "blocked");
       await expect(preview.getByTestId("preview-text")).toBeVisible();
       await showsText(preview.getByTestId("preview-text"), "Source redacted.", "equals", "source notice");
+      if (body === literalInput) expect.soft(shells - before, "literal input is blocked before checking markup").toBe(0);
+      if (body === scriptCredential) expect.soft(shells - before, "script credentials are blocked before checking markup").toBe(0);
+      if (body === encodedLink) expect(shells - before, "the encoded URL reaches the markup check").toBe(1);
     }
     await expect(preview.locator("iframe")).toHaveCount(0);
     await expect(preview.getByRole("button", { name: /Run scripts|Rendered/ })).toHaveCount(0);
@@ -1169,6 +1181,8 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
       const [download] = await Promise.all([page.waitForEvent("download"), preview.getByTestId("preview-download").click()]);
       expect(download.suggestedFilename().includes(BOARD_TAIL)).toBe(false);
       await preview.getByTestId("preview-copy-link").click();
+      await expect.poll(() => page.evaluate(address => navigator.clipboard.readText().then(text => text === address), copyAddress),
+        { message: "clipboard holds the attachment address" }).toBe(true);
     }
   }
   await page.getByTestId("attachment-open").filter({ hasText: "notes.txt" }).click();
@@ -1191,9 +1205,9 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   const report = page.getByTestId("report");
   const sourceButton = report.getByRole("button", { name: "Source" });
   await sourceButton.click();
-  for (const row of ["window", "origin", "challenge", "extra", "missing", "disposed", "malformed"] as const) {
+  for (const row of ["source", "origin", "challenge", "extra", "missing", "disposed", "malformed"] as const) {
     const channel = await page.evaluateHandle(kind => {
-      const result = { port: null as MessagePort | null };
+      const result = { port: null as MessagePort | null, unexpectedReply: false };
       function intercept(event: MessageEvent) {
         if (event.source !== document.querySelector<HTMLIFrameElement>('[data-testid="report"] iframe')?.contentWindow) return;
         window.removeEventListener("message", intercept, true);
@@ -1208,8 +1222,12 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
           return;
         }
         const { port1, port2 } = new MessageChannel();
+        port2.onmessage = () => {
+          result.unexpectedReply = true;
+          port2.postMessage("failed");
+        };
         const change = {
-          window: { source: window }, origin: { origin: location.origin },
+          source: { source: window }, origin: { origin: location.origin },
           challenge: { data: data.slice(0, -1) + (data.endsWith("0") ? "1" : "0") },
           extra: { ports: [port1, port2] }, missing: { ports: [] },
         }[kind];
@@ -1220,8 +1238,9 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
       return result;
     }, row);
     await report.getByRole("button", { name: "Rendered" }).click();
+    await expect.poll(() => channel.evaluate(result => !!result.port), { message: `${row}: live handshake observed` }).toBe(true);
     await expect(report, row).toHaveAttribute("data-state", row === "malformed" ? "limit" : "loaded");
-    expect(await channel.evaluate(result => !!result.port), row).toBe(true);
+    expect(await channel.evaluate(result => result.unexpectedReply), row).toBe(false);
     if (row === "malformed") await expect(report.locator("iframe, pre")).toHaveCount(0);
     else {
       await sourceButton.click();
