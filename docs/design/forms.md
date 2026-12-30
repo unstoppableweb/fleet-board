@@ -64,12 +64,14 @@ What input do you need?
 ## Board icon and color
 
 In General, a valid icon or color pick updates the draft and previews the
-board glyph in the header. The section marks it as not saved until Save writes it.
+board glyph beside Change and in the header. The section marks it as not saved
+until Save writes it.
 Reset restores default appearance in the draft. Custom color offers a
 saturation and brightness area, a hue slider and a hex field. The hex
 field accepts three or six hex digits with a leading `#`. The server
-stores six lowercase digits. Invalid text stays in the open picker and does
-not change the draft. Closing the picker keeps the last valid choice.
+stores six lowercase digits. Press Enter or Tab to apply a three-digit color.
+Invalid text stays in the open picker and does not change the draft. Closing
+the picker keeps the last valid choice.
 
 ## Edit in place
 
