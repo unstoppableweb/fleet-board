@@ -1499,7 +1499,10 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   `mentioned` and `comment` notices on the same item that were already shown
   (push delivery succeeded or hook acknowledged) before the comment; notices by
   a human, undelivered notices, or failed/unknown deliveries stay unread, and
-  `list_inbox` reports `cleared_by_answer_today` (UTC).
+  `list_inbox` reports `cleared_by_answer_today` (UTC). Likewise, a succeeded
+  `fleet` channel delivery marks read the agent-authored `status`, `owner` and
+  `deps_cleared` notices in that delivered batch (direct messages, mentions,
+  comments, waits, removals and human-authored notices stay unread).
 - **Retention.** Read messages are deleted once they have been read for
   longer than `inbox.read_retention`: default 7 days, configurable with
   `set_settings` (daemon-wide; 1 hour to 365 days, carried on the wire as

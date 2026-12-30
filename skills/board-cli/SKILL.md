@@ -594,8 +594,9 @@ The server always gives each `member_removed` notice its own row and leaves
 the digest unchanged. For agent identities, commenting on an item marks read
 its already delivered agent-authored `mentioned` and `comment` notices on that
 item (`board inbox list` prints `cleared by answer today` when non-zero and
-`cleared_by_answer_today` in `--json`); human accounts and human-authored
-notices are never auto-cleared. At or above the limit, the server folds other
+`cleared_by_answer_today` in `--json`), and a succeeded `fleet` delivery marks
+read agent-authored `status`, `owner` and `deps_cleared` notices in that batch.
+Human accounts and human-authored notices are never auto-cleared. At or above the limit, the server folds other
 board notices into the digest. The displayed unread count includes the digest
 and each unread removal notice.
 

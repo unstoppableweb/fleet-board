@@ -350,6 +350,21 @@ pub(super) fn clear_answered(m: &mut Mutation<'_, '_>, item: ItemId, agent: Agen
     mark_messages(m, agent, rows, true).map(|_| ())
 }
 
+pub(super) fn clear_fleet_delivered(
+    m: &mut Mutation<'_, '_>,
+    batch: &board_store::DeliveryBatch,
+) -> Result<()> {
+    if batch.channel.registration.kind() != board_core::DeliveryChannelKind::Fleet {
+        return Ok(());
+    }
+    let sql = "SELECT m.data FROM @.deliveries d JOIN @.messages m ON m.id=d.message_id JOIN @.agents r ON r.id=m.recipient AND r.kind='agent' JOIN @.events e ON e.seq=m.event_seq JOIN @.agents a ON a.id=e.actor AND a.kind='agent' WHERE d.batch_key=$1 AND d.channel_id=$2 AND d.state='delivered' AND m.recipient=$3 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('status','owner','deps_cleared') ORDER BY m.seq";
+    let rows = m.c.datas::<Message>(
+        sql,
+        &[&batch.key, &batch.channel.id, &batch.agent.id.to_string()],
+    )?;
+    mark_messages(m, batch.agent.id, rows, false).map(|_| ())
+}
+
 pub(super) fn cleared_by_answer_since(
     c: &mut Conn<'_, '_>,
     agent: AgentId,

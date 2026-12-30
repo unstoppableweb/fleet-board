@@ -465,6 +465,9 @@ pub(super) fn finish(
             &i64::from(batch.attempt),
         ],
     )?;
+    if matches!(outcome, DeliveryOutcome::Delivered) {
+        super::inbox::clear_fleet_delivered(m, batch)?;
+    }
     if !matches!(outcome, DeliveryOutcome::Delivered)
         && failure
             .as_ref()

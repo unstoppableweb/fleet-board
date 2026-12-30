@@ -8742,5 +8742,91 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(drain(100, Out::Delivered, None).await? >= 1);
     say(&owner, t2.id, "human reply").await?;
     assert_eq!(cnt(o_id, Topic::Mentioned).await?, 1);
+
+    // Rule 2: fleet Delivered clears agent-authored status/owner/deps_cleared for agents only;
+    // direct/waiting_on, human author/recipient, exec channel and failed fleet stay unread.
+    let exec_ag = context_as(store.as_ref(), "exec-agent", 101).await?;
+    let (peer_id, e_id) = (actor_id(&peer)?, actor_id(&exec_ag)?);
+    store.join_board(&exec_ag, board.board.id).await?;
+    let exec = Reg::Exec {
+        argv: vec!["/bin/true".into()],
+        cwd: None,
+        timeout_secs: 30,
+        env: vec![],
+        content: Notice,
+        escalate_to: None,
+    };
+    let ep = AgentPatch {
+        delivery_channels: Some(vec![exec]),
+        ..Default::default()
+    };
+    store.update_agent(&admin, e_id, ep).await?;
+    let dep = make_item(&store, board.board.id, None, "Dep", 102)
+        .await?
+        .item;
+    let ItemId::Task(dep_t) = dep.id else {
+        unreachable!();
+    };
+    let mut t3_in = super::item_input(board.board.id, None, "T3", Position::Bottom, None, None)?;
+    t3_in.dependencies.push(dep_t);
+    let t3 = store.create_item(&peer, t3_in, None).await?.value.item;
+    let subs = vec![w_id, o_id, e_id];
+    store
+        .add_subscribers(&peer, t3.id, subs, Some(SubscriptionLevel::All), pre)
+        .await?;
+    for ctx in [&worker, &owner, &exec_ag] {
+        store.mark_read(ctx, None).await?;
+    }
+    drain(110, Out::Delivered, None).await?;
+    let before = clr(w_id).await?;
+    let status = |c| {
+        board
+            .task_statuses
+            .iter()
+            .find(|s| s.category == c)
+            .map(|s| s.id)
+    };
+    let active = status(StatusCategory::Active).ok_or(StoreError::Internal("no active".into()))?;
+    let done = status(StatusCategory::Done).ok_or(StoreError::Internal("no done".into()))?;
+    let mv = |ctx: &WriteCtx, id: ItemId, status| {
+        let (st, ctx) = (Arc::clone(&store), ctx.clone());
+        let to = MoveTo {
+            status,
+            position: Position::Bottom,
+        };
+        async move { st.move_item(&ctx, id, to, None, pre).await }
+    };
+    mv(&peer, t3.id, active).await?;
+    let own = board_core::SetOwner {
+        owner: Some(peer_id),
+        ..Default::default()
+    };
+    store.set_owner(&peer, t3.id, own, pre).await?;
+    mv(&peer, dep.id, done).await?;
+    store.send_message(&peer, direct(w_id)?).await?;
+    let wq = board_core::SetWaiting {
+        agent: w_id,
+        question: WaitingQuestion::parse("ok?")?,
+        questions: None,
+    };
+    store.set_waiting(&peer, t3.id, wq, pre).await?;
+    mv(&owner, t3.id, done).await?;
+    assert!(drain(200, Out::Delivered, None).await? >= 1);
+    assert_eq!(
+        (
+            clr(w_id).await?,
+            cnt(w_id, Topic::Owner).await?,
+            cnt(w_id, Topic::DepsCleared).await?,
+            cnt(w_id, Topic::Status).await?,
+            cnt(w_id, Topic::WaitingOn).await?,
+            store.unread_count(w_id).await?,
+        ),
+        (before, 0, 0, 1, 1, 3)
+    );
+    assert!(cnt(o_id, Topic::Status).await? >= 1 && cnt(e_id, Topic::Status).await? >= 1);
+    store.mark_read(&worker, None).await?;
+    mv(&peer, t3.id, active).await?;
+    assert!(drain(300, Out::Dead, None).await? >= 1);
+    assert_eq!(cnt(w_id, Topic::Status).await?, 1);
     Ok(())
 }
