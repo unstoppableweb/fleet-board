@@ -5003,7 +5003,9 @@ One database file `$BOARD_HOME/board.db`.
     `project_milestones`. PostgreSQL migration `0014` adds the same table,
     column, indexes, and triggers.
   - `0052` (project appearance) reserves `icon` and `color` in the item card
-    and detail JSON without rewriting rows. `CURRENT_SCHEMA_VERSION = 52` (exported as
+    and detail JSON without rewriting rows.
+  - `0053` (owner assignment) adds nullable `items.owner_assigned_at` and
+    preserves existing clocks. `CURRENT_SCHEMA_VERSION = 53` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -5091,6 +5093,35 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **53 → 52 downgrade (owner assignment).** Stop the daemon and all agents
+  that can start it. Keep the pre-upgrade backup and back up the schema 53
+  database before running the file-based procedure above. Version 52 uses
+  one clock for display, stale scans and ordering. Copy the indexed liveness
+  time into both current item JSON projections before dropping the assignment
+  column. This loses the split
+  between assignment and actual activity on current items. The older UI
+  can show activity on assignment again. Event history and saved results
+  stay as recorded. Version 52 accepts absent activity and ignores the
+  optional assignment field on those copies.
+
+  ```sql
+  -- 53 → 52: restore the single owner activity clock.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 53" CHECK (v=53));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version();
+  UPDATE items SET
+    card=json_patch(json_remove(card,'$.owner_assigned_at'),json_object('owner_active_at',owner_active_at)),
+    data=json_patch(json_remove(data,'$.owner_assigned_at'),json_object('owner_active_at',owner_active_at))
+  WHERE owner_assigned_at IS NOT NULL;
+  ALTER TABLE items DROP COLUMN owner_assigned_at;
+  PRAGMA user_version=52;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 

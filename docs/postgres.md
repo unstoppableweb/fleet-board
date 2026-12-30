@@ -245,6 +245,43 @@ if the check returns the same store ID.
 After a TLS failure, a second line names the class: the certificate is not
 trusted, not valid for the host, or expired.
 
+### Downgrade from version 16 to version 15
+
+Stop the workspace and drain its connections. Keep the pre-upgrade backup
+and back up the version 16 workspace. Replace `__workspace__` with the
+validated workspace name and run the script as the migrator with
+`psql -X -v ON_ERROR_STOP=1 -f FILE`. The step requires
+PostgreSQL schema 16 and SQLite format 53. It folds the indexed liveness
+clock into both current item JSON projections and drops the assignment
+column. This loses the split between assignment and actual activity on
+current items, so the older UI can show activity on assignment again. Event
+history and saved results retain their original values. Version 15 accepts
+absent activity and ignores the optional assignment field on those copies.
+
+```sql
+BEGIN;
+SET LOCAL search_path TO pg_catalog, pg_temp;
+SELECT "__workspace__".acquire_workspace_write_lock();
+LOCK TABLE "__workspace__".meta, "__workspace__".items IN SHARE ROW EXCLUSIVE MODE;
+DO $$
+BEGIN
+    IF (SELECT value FROM "__workspace__".meta WHERE key = 'postgres_schema') IS DISTINCT FROM '16'
+       OR (SELECT value FROM "__workspace__".meta WHERE key = 'sqlite_schema') IS DISTINCT FROM '53' THEN
+        RAISE EXCEPTION 'this step needs postgres_schema 16 and sqlite_schema 53';
+    END IF;
+END $$;
+UPDATE "__workspace__".items SET
+    card = ((card::jsonb - 'owner_assigned_at' - 'owner_active_at') ||
+            jsonb_strip_nulls(jsonb_build_object('owner_active_at', owner_active_at)))::text,
+    data = ((data::jsonb - 'owner_assigned_at' - 'owner_active_at') ||
+            jsonb_strip_nulls(jsonb_build_object('owner_active_at', owner_active_at)))::text
+WHERE owner_assigned_at IS NOT NULL;
+ALTER TABLE "__workspace__".items DROP COLUMN owner_assigned_at;
+UPDATE "__workspace__".meta SET value = '15' WHERE key = 'postgres_schema';
+UPDATE "__workspace__".meta SET value = '52' WHERE key = 'sqlite_schema';
+COMMIT;
+```
+
 ### Downgrade from version 15 to version 14
 
 Stop the workspace and drain its connections. Keep the pre-upgrade backup.

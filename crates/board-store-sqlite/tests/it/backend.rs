@@ -17282,7 +17282,7 @@ async fn project_appearance_downgrade_guards() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn owner_assignment_upgrade_preserves_legacy_activity() -> TestResult {
+async fn owner_assignment_upgrade_and_downgrade_preserve_liveness() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("legacy-owner.db");
     let store = SqliteStore::open(&path)?;
@@ -17309,11 +17309,52 @@ async fn owner_assignment_upgrade_preserves_legacy_activity() -> TestResult {
     )?;
     let store = SqliteStore::open(&path)?;
     assert_eq!(store.store_id(), store_id);
-    let item = store.get_item(item).await?.value.card;
-    assert_eq!(item.owner_assigned_at, None);
-    assert_eq!(item.owner_active_at, legacy.owner_active_at);
-    assert_eq!(item.owner_liveness_at(), Some(ctx.now));
+    let card = store.get_item(item).await?.value.card;
+    assert_eq!(card.owner_assigned_at, None);
+    assert_eq!(card.owner_active_at, legacy.owner_active_at);
+    assert_eq!(card.owner_liveness_at(), Some(ctx.now));
     assert!(dir.path().join("legacy-owner.db.pre-53.bak").exists());
+
+    let assigned_at = Timestamp(ctx.now.0 + 1);
+    let creator = WriteCtx {
+        now: assigned_at,
+        ..ctx.clone()
+    };
+    let mut task = task_input(card.board_id, "Delegated task")?;
+    task.owner = test_actor(&store).await?.id();
+    let assigned = store.create_item(&creator, task, None).await?.value.item;
+    assert_eq!(assigned.owner_assigned_at, Some(assigned_at));
+    assert_eq!(assigned.owner_active_at, None);
+    store.close().await?;
+
+    let step = runbook_step("  -- 53 → 52: restore the single owner activity clock.")?;
+    let constraint = "this step needs user_version 53";
+    Connection::open(&path)?.pragma_update(None, "user_version", 54)?;
+    refused_44_to_43(&path, &step, constraint, 54)?;
+    Connection::open(&path)?.pragma_update(None, "user_version", 53)?;
+    run_in_sqlite3_shell(&path, &step)?;
+    refused_44_to_43(&path, &step, constraint, 52)?;
+
+    let connection = Connection::open(&path)?;
+    let has_assignment_column: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name='owner_assigned_at')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(!has_assignment_column);
+    for (id, at) in [(item, ctx.now), (assigned.id, assigned_at)] {
+        let (indexed, card, detail): (i64, String, String) = connection.query_row(
+            "SELECT owner_active_at, card, data FROM items WHERE id=?",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(indexed, at.0);
+        for json in [card, detail] {
+            let json: serde_json::Value = serde_json::from_str(&json)?;
+            assert_eq!(json["owner_active_at"], at.0);
+            assert!(json.get("owner_assigned_at").is_none());
+        }
+    }
     Ok(())
 }
 
