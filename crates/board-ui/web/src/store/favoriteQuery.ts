@@ -1,5 +1,5 @@
 import { errorCode, wait } from "../api/client";
-import { cursorSeq, cursorStoreId, kindOfId, type Cursor, type EventEnvelope, type ItemCard, type ItemGroup, type ItemId, type ItemQuery, type PageToken, type Rpc } from "../api/types";
+import { cursorSeq, cursorStoreId, kindOfId, type Cursor, type EventEnvelope, type ItemCard, type ItemGroup, type ItemId, type ItemQuery, type PageToken, type QueryItemsPage, type Rpc } from "../api/types";
 import { autoRetryDelay, PageQueue } from "./unifiedLoad";
 
 export interface FavoriteGroup {
@@ -10,6 +10,8 @@ export interface FavoriteGroup {
   loading: boolean;
   failed: boolean;
 }
+
+type Refill = { page: QueryItemsPage; groups: Map<string, FavoriteGroup>; locations: Map<ItemId, string>; index: number };
 
 function snapshotSeq(cursor?: Cursor, store?: string): number {
   return cursor && store === cursorStoreId(cursor) ? cursorSeq(cursor) : -1;
@@ -31,6 +33,7 @@ export class FavoriteQuery {
   #recheck = false;
   #settle?: ReturnType<typeof setTimeout>;
   #abort?: AbortController;
+  #resume?: () => void;
   #discovery?: AbortSignal;
   #ready = true;
   #disposed = false;
@@ -61,12 +64,23 @@ export class FavoriteQuery {
         if (errorCode(error) === "unauthorized") return this.unauthorized();
         const delay = autoRetryDelay(error, attempt);
         if (delay === undefined) {
+          this.#resume = undefined;
           this.failed = true;
           return this.changed();
         }
         await wait(delay, signal).catch(() => undefined);
       }
     }
+  }
+
+  retry(): void {
+    if (!this.#resume) return this.invalidate();
+    const resume = this.#resume;
+    this.#resume = undefined;
+    this.#events = new Map();
+    this.failed = false;
+    resume();
+    this.changed();
   }
 
   invalidate(ready = this.#ready): void {
@@ -81,7 +95,7 @@ export class FavoriteQuery {
     this.#settle = undefined;
     this.#dirty = this.#recheck = false;
     this.#abort?.abort();
-    this.#abort = undefined;
+    this.#abort = this.#resume = undefined;
     this.#store = undefined;
     this.#events = undefined;
     if (clear) {
@@ -166,7 +180,7 @@ export class FavoriteQuery {
     this.loading = false;
   }
 
-  #request(params: ItemQuery, signal: AbortSignal, restarts: number, group?: FavoriteGroup, attempt = 0): void {
+  #request(params: ItemQuery, signal: AbortSignal, restarts: number, group?: FavoriteGroup, attempt = 0, refill?: Refill): void {
     const restart = restarts < 2;
     const stopped = () => signal.aborted || (restart && this.#dirty);
     this.#reads++;
@@ -177,9 +191,10 @@ export class FavoriteQuery {
         let continuation = !!group;
         try {
           if (stopped()) return;
-          const page = await this.rpc("query_items", params, signal);
+          const page = refill?.page ?? await this.rpc("query_items", params, signal);
           if (stopped()) return;
-          const locations = group ? this.locations : new Map<ItemId, string>();
+          if (!group) refill ??= { page, groups: new Map(), locations: new Map(), index: 0 };
+          const locations = refill?.locations ?? this.locations;
           const append = (target: FavoriteGroup, { items: cards = [], next }: Pick<ItemGroup, "items" | "next">, cursor = page.cursor) => {
             const accepted = this.merge(cards, cursor, signal);
             if (stopped()) return false;
@@ -193,13 +208,15 @@ export class FavoriteQuery {
             return true;
           };
           if (group) append(group, page);
-          else {
+          else if (refill) {
             if (!page.groups) throw Error();
-            const groups = new Map<string, FavoriteGroup>();
-            for (const entry of page.groups) {
+            const { groups } = refill;
+            for (const entry of page.groups.slice(refill.index)) {
               const { key, total } = entry;
-              const target: FavoriteGroup = { key, total, next: undefined, rows: [], loading: false, failed: false };
-              if (!append(target, entry)) return;
+              const staged = groups.get(key);
+              const target = staged ?? { key, total, next: undefined, rows: [], loading: false, failed: false };
+              if (!staged && !append(target, entry)) return;
+              groups.set(key, target);
               const previous = this.groups.get(key);
               const depth = previous ? Math.min(previous.rows.length, previous.total, total) : 0;
               while (!this.#dirty && target.next && target.rows.length < depth) {
@@ -211,7 +228,7 @@ export class FavoriteQuery {
                 if (this.#dirty || more.next === target.next) break;
                 if (!append(target, more, more.cursor)) return;
               }
-              groups.set(key, target);
+              refill.index++;
             }
             this.groups = groups;
             this.locations = locations;
@@ -230,12 +247,15 @@ export class FavoriteQuery {
             return this.unauthorized();
           }
           if (continuation && (code === "invalid_request" || code === "snapshot_required")) return this.invalidate();
+          const checkpointOf = () => continuation && refill && !this.#stale(refill.page.cursor, true) ? refill : undefined;
           const delay = autoRetryDelay(error, attempt);
           if (delay !== undefined) {
             await wait(delay, signal);
-            if (!stopped() && !this.#recheck) this.#request(params, signal, restarts, group, attempt + 1);
+            if (!stopped() && !this.#recheck) this.#request(params, signal, restarts, group, attempt + 1, checkpointOf());
             return;
           }
+          const checkpoint = checkpointOf();
+          if (checkpoint && !this.failed) this.#resume = () => this.#request(params, signal, restarts, group, 0, checkpoint);
           const target = group ?? this;
           target.loading = false;
           target.failed = true;

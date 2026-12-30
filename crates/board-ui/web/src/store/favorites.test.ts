@@ -302,6 +302,45 @@ describe("favorite pages", () => {
     view.pages.dispose();
   });
 
+  it("retries a failed refill token and restarts when the snapshot expires", async () => {
+    for (const expired of [false, true]) {
+      const view = listing();
+      await view.answer(page([item], "old-one"));
+      view.pages.more("active");
+      await view.answer({ cursor: "board.9", items: [card("old-two")], next: "old-two" });
+      view.pages.more("active");
+      await view.answer({ cursor: "board.9", items: [card("old-three")] });
+
+      view.pages.invalidate();
+      await view.answer(page(["new-one"], "new-two"));
+      await view.answer({ cursor: "board.9", items: [card("new-two")], next: "new-three" });
+      const failed = await view.next();
+      failed.reply.reject(Error("refill failed"));
+      await failed.reply.promise.catch(() => undefined);
+      expect(view.pages.failed).toBe(true);
+      expect(view.ids()).toEqual([item, "old-two", "old-three"]);
+
+      view.pages.retry();
+      const retry = await view.next();
+      expect(retry.params).toEqual({ ...query, group: "active", after: "new-three" });
+      if (expired) {
+        retry.reply.reject({ code: "snapshot_required" });
+        const fresh = await view.next();
+        expect(fresh.params).toEqual(query);
+        expect(view.ids()).toEqual([item, "old-two", "old-three"]);
+        fresh.reply.resolve(page(["fresh-one", "fresh-two", "fresh-three"]));
+        await fresh.reply.promise;
+      } else {
+        retry.reply.resolve({ cursor: "board.9", items: [card("new-three")] });
+        await retry.reply.promise;
+      }
+      expect(view.ids()).toEqual(expired ? ["fresh-one", "fresh-two", "fresh-three"] : ["new-one", "new-two", "new-three"]);
+      expect(view.pages.failed).toBe(false);
+      expect(view.merged.filter((id) => id === "new-one" || id === "new-two")).toEqual(["new-one", "new-two"]);
+      view.pages.dispose();
+    }
+  });
+
   it("refills 250 favorites after a move but yields to Load more after two interrupted restarts", async () => {
     const view = listing();
     const ids = Array.from({ length: 250 }, (_, index) => `tsk_${index}`);
