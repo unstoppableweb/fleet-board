@@ -1,8 +1,11 @@
 .nav-heading {
   margin: var(--space-group) 0 var(--space-tight);
   font: inherit;
-  color: var(--fg-secondary);
 }
+
+.nav-heading .nav-row { font-size: var(--text-2xs); }
+
+#nav-boards .entity-icon { margin-inline-end: var(--space-tight); }
 
 #nav-boards {
   flex: 1;
@@ -26,15 +29,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--fg-primary);
-}
-
-.nav-row[aria-controls^="nav-"] > .ui-icon:last-child {
-  margin-inline-start: auto;
-}
-
-.nav-row[aria-expanded="false"][aria-controls^="nav-"] > .ui-icon:last-child {
-  transform: rotate(-90deg);
 }
 
 .nav-resize {

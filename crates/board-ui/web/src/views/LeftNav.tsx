@@ -6,7 +6,7 @@ import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
 import { Button } from "../ui/Button";
 import { EntityIcon } from "../ui/EntityIcon";
-import { ChevronDownIcon, navIcon, svg } from "../ui/icons";
+import { navIcon, NavTriangle, svg } from "../ui/icons";
 import { boardResource, boardRows } from "./BoardPicker";
 import { Divider } from "./Divider";
 import type { InboxUi } from "./Inbox";
@@ -118,7 +118,7 @@ export default function LeftNav(props: {
     <>
       <h2 class="nav-heading">
         <button type="button" class="nav-row" aria-controls="nav-boards" aria-expanded={open()} data-current={!open() && route() ? "" : undefined}
-          onClick={() => { setOpen(!open()); store(); }}>Boards <ChevronDownIcon /></button>
+          onClick={() => { setOpen(!open()); store(); }}>Boards<NavTriangle /></button>
       </h2>
       <div id="nav-boards" hidden={!open()}>
         <Show when={!boards.error} fallback={<p>Could not load boards. <Button variant="link" onClick={reload}>Retry</Button></p>}>
@@ -138,7 +138,7 @@ export default function LeftNav(props: {
                         {open() && props.visible && (
                           <EntityIcon icon={board()?.icon} color={board()?.color} size={16} fallback={id} />
                         )}
-                        <span title={label()}>{name()}</span><ChevronDownIcon />
+                        <span title={label()}>{name()}</span><NavTriangle />
                       </button>
                       <ul id={`nav-${id}`} aria-label={label()} hidden={!active(id)}>
                         <For each={active(id) ? destinations : []}>{(target) => (
