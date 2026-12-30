@@ -92,7 +92,7 @@ impl Store for PgStore {
     ) -> Result<Vec<Arc<Event>>> {
         db::check_event_filter(filter)?;
         let (cursor, filter) = (*cursor, filter.clone());
-        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let budget = self.page_budget();
         self.lease(Some(budget), move |c, store| {
             db::check_cursor(c, store, &cursor)?;
             db::events(c, cursor.seq.0, &filter, limit)
@@ -493,7 +493,7 @@ impl Store for PgStore {
             return Ok(HashSet::new());
         }
         let targets: Vec<_> = targets.iter().map(ToString::to_string).collect();
-        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let budget = self.page_budget();
         self.lease(Some(budget), move |c, _| {
             members::agents_sharing_a_board(c, caller, &targets)
         })
@@ -510,7 +510,7 @@ impl Store for PgStore {
         query: MemberListQuery,
         reader: Option<AgentId>,
     ) -> Result<Page<BoardMember>> {
-        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let budget = self.page_budget();
         self.lease(Some(budget), move |c, store| {
             members::list_members_with_presence(c, store, &query, reader)
         })
@@ -601,11 +601,11 @@ impl Store for PgStore {
             Ok((snapshot, [status(to)?, status(expected)?]))
         }).await
     }
-    #[rustfmt::skip]    async fn list_items_for_member(&self, query: ItemQuery, refs: board_store::ItemListRefs, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::member_list(c, store, (query, refs, member), &page)).await }
-    #[rustfmt::skip]    async fn get_board_view_for_member(&self, board: BoardId, kind: ItemKind, per_status: u32, member: AgentId) -> Result<BoardView> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::member_board_view(c, store, (board, kind, per_status), member)).await }
+    #[rustfmt::skip]    async fn list_items_for_member(&self, query: ItemQuery, refs: board_store::ItemListRefs, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::member_list(c, store, (query, refs, member), &page)).await }
+    #[rustfmt::skip]    async fn get_board_view_for_member(&self, board: BoardId, kind: ItemKind, per_status: u32, member: AgentId) -> Result<BoardView> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::member_board_view(c, store, (board, kind, per_status), member)).await }
     #[rustfmt::skip]    async fn get_description_revision_for_member(&self, item: &ItemRef, revision: u64, member: AgentId) -> Result<Snapshot<DescriptionRevision>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::description_revision(c, store, id, revision) }).await }
-    #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::list_items(c, store, (&query, None), &page)).await }
-    #[rustfmt::skip]    async fn get_board_view(&self, board: BoardId, kind: ItemKind, per_status: u32, viewer: Option<AgentId>) -> Result<BoardView> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::board_view(c, store, board, kind, per_status, viewer)).await }
+    #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::list_items(c, store, (&query, None), &page)).await }
+    #[rustfmt::skip]    async fn get_board_view(&self, board: BoardId, kind: ItemKind, per_status: u32, viewer: Option<AgentId>) -> Result<BoardView> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::board_view(c, store, board, kind, per_status, viewer)).await }
     #[rustfmt::skip]    async fn get_description_revision(&self, item: ItemId, revision: u64) -> Result<Snapshot<DescriptionRevision>> { self.read(move |c, store| items::description_revision(c, store, item, revision)).await }
     #[rustfmt::skip]
     async fn create_item(&self, ctx: &WriteCtx, item: NewItem, key_fingerprint: Option<Fingerprint>) -> Result<Written<ItemCreated>> {
@@ -646,9 +646,9 @@ impl Store for PgStore {
         })
         .await
     }
-    #[rustfmt::skip]    async fn list_comments(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::comments(c, store, (item, false, None), &page)).await }
-    #[rustfmt::skip]    async fn list_comments_newest_first(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::comments(c, store, (item, true, None), &page)).await }
-    #[rustfmt::skip]    async fn list_comments_for_member(&self, item: &ItemRef, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Comment>> { let item = item.clone(); let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| { let id = items::member_item(c, &item, member)?; items::comments(c, store, (id, newest_first, Some(member)), &page) }).await }
+    #[rustfmt::skip]    async fn list_comments(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::comments(c, store, (item, false, None), &page)).await }
+    #[rustfmt::skip]    async fn list_comments_newest_first(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::comments(c, store, (item, true, None), &page)).await }
+    #[rustfmt::skip]    async fn list_comments_for_member(&self, item: &ItemRef, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Comment>> { let item = item.clone(); let budget = self.page_budget(); self.lease(Some(budget), move |c, store| { let id = items::member_item(c, &item, member)?; items::comments(c, store, (id, newest_first, Some(member)), &page) }).await }
     // Threads, edits, revisions and reactions. A hosted reader checks
     // the comment's item board in the same snapshot; an outsider sees a
     // missing comment or item.
@@ -709,7 +709,7 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn mentions_of(&self, agent: AgentId, page: PageRequest) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, None), &page)).await }
     // A hosted mention read groups and orders the agent's mentions before
     // its limit, so it has the page budget too.
-    #[rustfmt::skip]    async fn mentions_of_for_member(&self, agent: AgentId, page: PageRequest, member: AgentId) -> Result<Page<MentionListItem>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::mentions_of(c, store, (agent, Some(member)), &page)).await }
+    #[rustfmt::skip]    async fn mentions_of_for_member(&self, agent: AgentId, page: PageRequest, member: AgentId) -> Result<Page<MentionListItem>> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::mentions_of(c, store, (agent, Some(member)), &page)).await }
 
     #[rustfmt::skip]    async fn move_item_board(&self, ctx: &WriteCtx, item: ItemId, to_board: BoardId, status: Option<StatusRef>, project: Option<ProjectId>, message: Option<StatusMessage>, precondition: Precondition, quota: u64) -> Result<Written<ItemBoardMoved>> { self.write(ctx, (item, to_board, status, project, message, precondition, quota), items::move_item_board).await }
     #[rustfmt::skip]    async fn delete_item(&self, ctx: &WriteCtx, item: ItemId, cascade: bool, detach: bool, precondition: Precondition) -> Result<Written<u64>> { self.write(ctx, (item, cascade, detach, precondition), items::delete_item).await }
@@ -776,7 +776,7 @@ impl Store for PgStore {
         board: Option<BoardId>,
         since: Option<Timestamp>,
     ) -> Result<board_core::DeliveryReport> {
-        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let budget = self.page_budget();
         self.lease(Some(budget), move |c, _| delivery::report(c, board, since))
             .await
     }
@@ -1036,11 +1036,11 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn relate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<RelationRecord>> { self.write(ctx, (a, b), items::relate_items).await }
     #[rustfmt::skip]    async fn unrelate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<Option<RelationRecord>>> { self.write(ctx, (a, b), items::unrelate_items).await }
     #[rustfmt::skip]    async fn resolve_items(&self, refs: &[String], member: Option<AgentId>) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> { let refs = refs.to_vec(); self.read(move |c, store| items::resolve_items(c, store, &refs, member)).await }
-    #[rustfmt::skip]    async fn find_items(&self, query: FindItemsQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::find_items(c, store, &query, &page, None)).await }
-    #[rustfmt::skip]    async fn find_items_for_member(&self, query: FindItemsQuery, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::find_items(c, store, &query, &page, Some(member))).await }
-    #[rustfmt::skip]    async fn query_items(&self, query: FilterQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::query_items(c, store, &query, &page, None)).await }
-    #[rustfmt::skip]    async fn query_groups(&self, query: GroupQuery, page: PageRequest) -> Result<board_core::filter::GroupedPage> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::query_groups(c, store, &query, &page, None)).await }
-    #[rustfmt::skip]    async fn facet_counts(&self, query: FilterQuery, property: board_core::filter::Grouping) -> Result<board_core::filter::FacetCounts> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::facet_counts(c, store, &query, &property, None)).await }
+    #[rustfmt::skip]    async fn find_items(&self, query: FindItemsQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::find_items(c, store, &query, &page, None)).await }
+    #[rustfmt::skip]    async fn find_items_for_member(&self, query: FindItemsQuery, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::find_items(c, store, &query, &page, Some(member))).await }
+    #[rustfmt::skip]    async fn query_items(&self, query: FilterQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::query_items(c, store, &query, &page, None)).await }
+    #[rustfmt::skip]    async fn query_groups(&self, query: GroupQuery, page: PageRequest) -> Result<board_core::filter::GroupedPage> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::query_groups(c, store, &query, &page, None)).await }
+    #[rustfmt::skip]    async fn facet_counts(&self, query: FilterQuery, property: board_core::filter::Grouping) -> Result<board_core::filter::FacetCounts> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::facet_counts(c, store, &query, &property, None)).await }
     // No one-at-a-time `stats` permit here (the SQLite store has one):
     // a `stats` read takes a query read share, with its own budget.
     #[rustfmt::skip]    async fn stats(&self, query: StatsQuery) -> Result<board_core::Stats> { let budget = Duration::from_millis(board_core::limits::STATS_BUDGET_MS); self.lease(Some(budget), move |c, store| items::stats(c, store, &query)).await }
@@ -1053,7 +1053,7 @@ impl Store for PgStore {
         page: PageRequest,
     ) -> Result<Page<ItemCard>, ScopedQueryError> {
         scope.validate()?;
-        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let budget = self.page_budget();
         let member = scope.member;
         self.lease(Some(budget), move |c, store| {
             let catalog = ops::filter_catalog(c, &scope)?;
@@ -1073,7 +1073,7 @@ impl Store for PgStore {
         page: PageRequest,
     ) -> Result<board_core::filter::GroupedPage, ScopedQueryError> {
         scope.validate()?;
-        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let budget = self.page_budget();
         let member = scope.member;
         self.lease(Some(budget), move |c, store| {
             let catalog = ops::filter_catalog(c, &scope)?;
@@ -1092,7 +1092,7 @@ impl Store for PgStore {
         resolve: FacetResolver,
     ) -> Result<board_core::filter::FacetCounts, ScopedQueryError> {
         scope.validate()?;
-        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let budget = self.page_budget();
         let member = scope.member;
         self.lease(Some(budget), move |c, store| {
             let catalog = ops::filter_catalog(c, &scope)?;
@@ -1383,7 +1383,7 @@ impl Store for PgStore {
         })
         .await
     }
-    #[rustfmt::skip]    async fn list_project_milestones(&self, p: ProjectId, m: Option<AgentId>) -> Result<Snapshot<MilestoneCatalog>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::list_project_milestones(c, store, p, m)).await }
+    #[rustfmt::skip]    async fn list_project_milestones(&self, p: ProjectId, m: Option<AgentId>) -> Result<Snapshot<MilestoneCatalog>> { let budget = self.page_budget(); self.lease(Some(budget), move |c, store| items::list_project_milestones(c, store, p, m)).await }
     #[rustfmt::skip]    async fn create_project_milestone(&self, ctx: &WriteCtx, p: ProjectId, n: MilestoneName) -> Result<Written<ProjectMilestone>> { self.write(ctx, (p, n), items::create_project_milestone).await }
     #[rustfmt::skip]    async fn rename_project_milestone(&self, ctx: &WriteCtx, p: ProjectId, id: MilestoneId, n: MilestoneName) -> Result<Written<ProjectMilestone>> { self.write(ctx, (p, id, n), items::rename_project_milestone).await }
     #[rustfmt::skip]    async fn reorder_project_milestones(&self, ctx: &WriteCtx, p: ProjectId, o: Vec<MilestoneId>, if_o: Option<Vec<MilestoneId>>) -> Result<Written<Vec<ProjectMilestone>>> { self.write(ctx, (p, o, if_o), items::reorder_project_milestones).await }
@@ -1469,7 +1469,7 @@ impl PgStore {
         + Send
         + 'static,
     ) -> Result<Page<Event>> {
-        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let budget = self.page_budget();
         let done: Arc<std::sync::Mutex<items::Progress>> = Arc::default();
         let (scans, stop) = (
             Arc::clone(&self.scans),
