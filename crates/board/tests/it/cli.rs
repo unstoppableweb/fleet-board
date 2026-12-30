@@ -5135,6 +5135,8 @@ fn cut_read_replies_report_retryable_json_and_exit_one() -> Result<()> {
         let error: Value = serde_json::from_slice(&out.stderr)?;
         assert_eq!(error["error"]["code"], "unavailable", "{args:?}: {error}");
         assert!(error["error"]["details"].is_null(), "{args:?}: {error}");
+        let message = error["error"]["message"].as_str().context("message")?;
+        assert!(message.contains("end of file"), "{args:?}: {message}");
         retryable.push(error["error"]["retryable"].clone());
     }
     // Lost before the headers: a wiki request may have been sent, so it stays
@@ -5174,6 +5176,7 @@ fn cut_read_replies_report_retryable_json_and_exit_one() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
     let board = Board::new()?;

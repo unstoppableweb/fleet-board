@@ -692,7 +692,7 @@ A reply to `wiki read` or `wiki list` cut after its headers is retryable `unavai
 The CLI may report exit **9** if it could not confirm that the request went out.
 A failed handshake or refused connection sends no request and exits **1** with
 retryable `unavailable`. For any unknown outcome, read the current state first.
-If you retry a keyed write, use the same key and arguments. If the same caller uses a retained key for a different request, the store returns `idempotency_key_reused`.
+If you retry a keyed write, use the same key and arguments. If a different request with a retained key of the same caller reaches the key check, the store returns `idempotency_key_reused`. An access check can refuse it first.
 
 If the reply does not arrive after an upload request goes out, `attach add` exits **9**, even for an empty file.
 The upload error has `retryable: true` only if you supplied an idempotency key.
