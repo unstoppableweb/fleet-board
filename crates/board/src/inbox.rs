@@ -9,16 +9,19 @@ use args::{Inbox, InboxList, Settings};
 use board_client::ClientInboxEvent;
 use board_core::delivery::notification_body_preview;
 use board_core::{
-    AgentId, BoardId, InboxEventBody, ItemId, MessageBody, MessageSubject, MessageSummary, Topic,
+    AgentId, BoardId, InboxEventBody, ItemId, MessageBody, MessageId, MessageSubject,
+    MessageSummary, Topic,
 };
 use board_protocol::inbox::{
-    ListInboxParams, MarkReadParams, ReadMessagesParams, SendMessageParams, SetSettingsParams,
+    ListInboxParams, MarkReadParams, MarkReadResult, ReadMessagesParams, ReadMessagesResult,
+    SendMessageParams, SetSettingsParams,
 };
 use board_protocol::rpc::{
     GetCommentMethod, GetCommentParams, SendMessageMethod, SetSettingsMethod,
 };
 use futures::StreamExt as _;
-use std::collections::HashMap;
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeSet, HashMap};
 use tokio::time::{Instant, timeout_at};
 
 const MENTION_PREVIEW_BUDGET: Duration = Duration::from_secs(5);
@@ -44,7 +47,7 @@ async fn read_once_more<T, F>(
     unread: bool,
     ids: &[impl std::fmt::Display],
     read: impl Fn() -> F,
-) -> Result<T>
+) -> std::result::Result<T, board_client::ClientError>
 where
     F: std::future::Future<Output = std::result::Result<T, board_client::ClientError>>,
 {
@@ -53,14 +56,182 @@ where
         if error.details.as_ref().and_then(|details| details.get("reread_ids"))
             == Some(&serde_json::Value::Bool(true)));
     if !unread || !reread {
-        return Ok(result?);
+        return result;
     }
     let result = read().await;
     if result.is_err() {
         let ids = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
         eprintln!("board: inbox: read these ids again: {}", ids.join(" "));
     }
-    Ok(result?)
+    result
+}
+
+#[derive(serde::Serialize)]
+struct ReadMessagesOutput {
+    #[serde(flatten)]
+    result: ReadMessagesResult,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_found: Vec<MessageId>,
+}
+
+#[derive(serde::Serialize)]
+struct MarkReadOutput {
+    #[serde(flatten)]
+    result: MarkReadResult,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_found: Vec<MessageId>,
+}
+
+fn is_not_found(error: &board_client::ClientError) -> bool {
+    matches!(
+        error,
+        board_client::ClientError::Api(api) if api.code == board_protocol::ErrorCode::NotFound
+    )
+}
+
+fn unique_ids(ids: &[MessageId]) -> Vec<MessageId> {
+    let mut seen = BTreeSet::new();
+    ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+}
+
+fn join_ids(ids: &[MessageId]) -> String {
+    ids.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn per_id_client(app: &App, id: MessageId) -> Result<Option<Client>> {
+    let Some(key) = app.idempotency_key.as_ref() else {
+        return Ok(None);
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(id.to_string().as_bytes());
+    let mut compact = String::from("msg:");
+    for byte in hasher.finalize() {
+        use std::fmt::Write as _;
+        write!(&mut compact, "{byte:02x}")?;
+    }
+    let subkey = board_core::IdempotencyKey::parse(&compact)?;
+    Ok(Some(
+        app.authenticated_with_idempotency_key(Some(subkey)).await?,
+    ))
+}
+
+async fn read_messages_allowing_missing(
+    app: &App,
+    client: &Client,
+    ids: Vec<MessageId>,
+    unread: bool,
+) -> Result<(ReadMessagesResult, Vec<MessageId>)> {
+    let read = || client.read_messages(ReadMessagesParams { ids: ids.clone() });
+    let first_error = match read_once_more(unread, &ids, read).await {
+        Ok(result) => return Ok((result, Vec::new())),
+        Err(error) => error,
+    };
+    let unique = unique_ids(&ids);
+    if unread || !is_not_found(&first_error) || unique.len() <= 1 {
+        return Err(first_error.into());
+    }
+    let mut messages = Vec::new();
+    let mut not_found = Vec::new();
+    let mut cursor = None;
+    let mut inbox_cursor = None;
+    let mut replayed = true;
+    for id in unique {
+        let owned = per_id_client(app, id).await?;
+        let active = owned.as_ref().unwrap_or(client);
+        match active
+            .read_messages(ReadMessagesParams { ids: vec![id] })
+            .await
+        {
+            Ok(res) => {
+                messages.extend(res.messages);
+                cursor = Some(res.cursor);
+                if res.inbox_cursor.is_some() {
+                    inbox_cursor = res.inbox_cursor;
+                }
+                replayed &= res.replayed;
+            }
+            Err(error) if is_not_found(&error) => not_found.push(id),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let Some(cursor) = cursor else {
+        return Err(first_error.into());
+    };
+    Ok((
+        ReadMessagesResult {
+            messages,
+            cursor,
+            inbox_cursor,
+            replayed,
+        },
+        not_found,
+    ))
+}
+
+async fn mark_read_allowing_missing(
+    app: &App,
+    client: &Client,
+    ids: Vec<MessageId>,
+    all: bool,
+) -> Result<(MarkReadResult, Vec<MessageId>)> {
+    let first_error = match client
+        .mark_read(MarkReadParams {
+            ids: (!all).then_some(ids.clone()),
+            all,
+        })
+        .await
+    {
+        Ok(result) => return Ok((result, Vec::new())),
+        Err(error) => error,
+    };
+    let unique = unique_ids(&ids);
+    if all || !is_not_found(&first_error) || unique.len() <= 1 {
+        return Err(first_error.into());
+    }
+    let mut marked = Vec::new();
+    let mut not_found = Vec::new();
+    let mut cursor = None;
+    let mut inbox_cursor = None;
+    let mut replayed = true;
+    for id in unique {
+        let owned = per_id_client(app, id).await?;
+        let active = owned.as_ref().unwrap_or(client);
+        match active
+            .mark_read(MarkReadParams {
+                ids: Some(vec![id]),
+                all: false,
+            })
+            .await
+        {
+            Ok(res) => {
+                marked.extend(res.ids);
+                cursor = Some(res.cursor);
+                if res.inbox_cursor.is_some() {
+                    inbox_cursor = res.inbox_cursor;
+                }
+                replayed &= res.replayed;
+            }
+            Err(error) if is_not_found(&error) => not_found.push(id),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let Some(cursor) = cursor else {
+        return Err(first_error.into());
+    };
+    Ok((
+        MarkReadResult {
+            ids: marked,
+            cursor,
+            inbox_cursor,
+            replayed,
+        },
+        not_found,
+    ))
 }
 
 pub(super) async fn run(
@@ -112,10 +283,13 @@ pub(super) async fn run(
                     }
                 }
             }
-            let read = || client.read_messages(ReadMessagesParams { ids: ids.clone() });
-            let result = read_once_more(unread, &ids, read).await?;
+            let (result, not_found) =
+                read_messages_allowing_missing(app, client, ids, unread).await?;
             if app.json {
-                println!("{}", serde_json::to_string(&result)?);
+                println!(
+                    "{}",
+                    serde_json::to_string(&ReadMessagesOutput { result, not_found })?
+                );
             } else {
                 let preview_deadline = Instant::now() + MENTION_PREVIEW_BUDGET;
                 let mut senders = HashMap::new();
@@ -165,19 +339,23 @@ pub(super) async fn run(
                         println!("{}", output::safe_block(&instructions, "  "));
                     }
                 }
+                if !not_found.is_empty() {
+                    eprintln!("board: inbox: not found: {}", join_ids(&not_found));
+                }
             }
         }
         Some(Inbox::MarkRead { ids, all }) => {
-            let result = client
-                .mark_read(MarkReadParams {
-                    ids: (!all).then_some(ids),
-                    all,
-                })
-                .await?;
+            let (result, not_found) = mark_read_allowing_missing(app, client, ids, all).await?;
             if app.json {
-                println!("{}", serde_json::to_string(&result)?);
+                println!(
+                    "{}",
+                    serde_json::to_string(&MarkReadOutput { result, not_found })?
+                );
             } else {
                 println!("marked {} messages read", result.ids.len());
+                if !not_found.is_empty() {
+                    eprintln!("board: inbox: not found: {}", join_ids(&not_found));
+                }
             }
         }
         Some(Inbox::Send {

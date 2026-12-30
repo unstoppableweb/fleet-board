@@ -7084,6 +7084,93 @@ fn inbox_list_ignores_the_default_board_and_keyed_read_unread_is_refused() -> Re
     Ok(())
 }
 
+#[test]
+fn inbox_read_and_mark_read_skip_unknown_ids_when_some_exist() -> Result<()> {
+    let board = Board::new()?;
+    board.json(&["agent", "register", "alice"])?;
+    board.json(&["agent", "register", "bob"])?;
+    board.json(&["agent", "register", "carol"])?;
+    let first = board.json_as("alice", &["inbox", "send", "bob", "Mark me"])?;
+    let second = board.json_as("alice", &["inbox", "send", "bob", "Read me"])?;
+    let other = board.json_as("alice", &["inbox", "send", "carol", "Carol only"])?;
+    let msg_mark = first["ids"][0].as_str().context("first id")?;
+    let msg_read = second["ids"][0].as_str().context("second id")?;
+    let carol_id = other["ids"][0].as_str().context("carol id")?;
+    let missing_id = board_core::MessageId::new().to_string();
+
+    // Known + unknown mark-read in human mode: exit 0, marks known id, notes unknown id.
+    let human_mark = board.output_as("bob", &["inbox", "mark-read", msg_mark, &missing_id], 0)?;
+    assert!(String::from_utf8_lossy(&human_mark.stdout).contains("marked 1 messages read"));
+    let mark_err = String::from_utf8_lossy(&human_mark.stderr);
+    assert!(
+        mark_err.contains("not found") && mark_err.contains(&missing_id),
+        "{mark_err}"
+    );
+    assert_eq!(board.json_as("bob", &["inbox", "count"])?["unread"], 1);
+
+    // Already-read known id + another agent's id in JSON mode: exit 0, additive not_found list.
+    let json_mark = board.json_as("bob", &["inbox", "mark-read", msg_mark, carol_id])?;
+    assert_eq!(json_mark["ids"], json!([]));
+    assert_eq!(json_mark["not_found"], json!([carol_id]));
+    assert!(json_mark["cursor"].is_string());
+    assert_eq!(json_mark["replayed"], false);
+
+    // Known + unknown read in JSON mode and human mode: exit 0, reads known id, notes unknown id.
+    let json_read = board.json_as("bob", &["inbox", "read", msg_read, &missing_id])?;
+    assert_eq!(
+        json_read["messages"].as_array().context("messages")?.len(),
+        1
+    );
+    assert_eq!(json_read["messages"][0]["id"], msg_read);
+    assert_eq!(json_read["not_found"], json!([missing_id]));
+    assert_eq!(board.json_as("bob", &["inbox", "count"])?["unread"], 0);
+
+    let human_read = board.output_as("bob", &["inbox", "read", msg_read, carol_id], 0)?;
+    assert!(String::from_utf8_lossy(&human_read.stdout).contains("Read me"));
+    let read_err = String::from_utf8_lossy(&human_read.stderr);
+    assert!(
+        read_err.contains("not found")
+            && read_err.contains(carol_id)
+            && !read_err.contains("carol"),
+        "{read_err}"
+    );
+
+    // Only unknown ids keep the existing not_found error and exit code 5.
+    for cmd in ["mark-read", "read"] {
+        let human = board.output_as("bob", &["inbox", cmd, &missing_id, carol_id], 5)?;
+        assert!(String::from_utf8_lossy(&human.stderr).contains("not found"));
+        let json_out =
+            board.output_as("bob", &["--json", "inbox", cmd, &missing_id, carol_id], 5)?;
+        let err: Value = serde_json::from_slice(&json_out.stderr)?;
+        assert_eq!(err["error"]["code"], "not_found", "{err}");
+    }
+
+    // Keyed mark-read fallback derives per-id keys so repeating the same command replays cleanly.
+    let k1 = board.json_as("alice", &["inbox", "send", "bob", "Keyed one"])?;
+    let k2 = board.json_as("alice", &["inbox", "send", "bob", "Keyed two"])?;
+    let k1_id = k1["ids"][0].as_str().context("k1 id")?;
+    let k2_id = k2["ids"][0].as_str().context("k2 id")?;
+    let keyed_args = [
+        "--idempotency-key",
+        "mark-partial",
+        "inbox",
+        "mark-read",
+        k1_id,
+        k2_id,
+        &missing_id,
+    ];
+    let first_keyed = board.json_as("bob", &keyed_args)?;
+    assert_eq!(first_keyed["ids"], json!([k1_id, k2_id]));
+    assert_eq!(first_keyed["not_found"], json!([missing_id]));
+    assert_eq!(first_keyed["replayed"], false);
+    let repeat_keyed = board.json_as("bob", &keyed_args)?;
+    assert_eq!(repeat_keyed["ids"], json!([k1_id, k2_id]));
+    assert_eq!(repeat_keyed["not_found"], json!([missing_id]));
+    assert_eq!(repeat_keyed["replayed"], true);
+    assert_eq!(board.json_as("bob", &["inbox", "count"])?["unread"], 0);
+    Ok(())
+}
+
 fn hook_call(board: &Board, harness: &str, event: &str, input: &Value) -> Result<Output> {
     let out = board.cli().run_with_stdin(
         &["inbox", "hook", "--harness", harness, "--event", event],
