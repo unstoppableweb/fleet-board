@@ -537,8 +537,14 @@ pub(super) fn insert(m: &mut Mutation<'_, '_>, mut messages: &mut [Message]) -> 
             let inbox = inboxes
                 .get_mut(&message.recipient)
                 .ok_or(StoreError::NotFound { what: "agent" })?;
-            // A removal notice keeps its own row and counts toward the unread limit.
-            if message.topic == Some(Topic::MemberRemoved) || inbox.regular < UNREAD_LIMIT {
+            // A removal notice always keeps its own row; `mentioned` and `waiting_on`
+            // keep up to 500 rows above the limit so comment and wait ids are not folded.
+            if message.topic == Some(Topic::MemberRemoved)
+                || inbox.regular < UNREAD_LIMIT
+                || (matches!(message.topic, Some(Topic::Mentioned | Topic::WaitingOn))
+                    && inbox.regular
+                        < UNREAD_LIMIT + board_core::limits::MAX_OVERFLOW_PRIORITY_NOTICES)
+            {
                 inbox.regular += 1;
             } else if let std::collections::btree_map::Entry::Vacant(entry) =
                 overflow.entry(message.recipient)

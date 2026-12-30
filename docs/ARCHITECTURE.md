@@ -1524,6 +1524,9 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   - The store always inserts a **removal notice** (`member_removed`) as its
     own row and leaves the digest unchanged. Each unread removal notice
     counts toward the limit. These notices can raise the count above it.
+  - At or above the limit, `mentioned` and `waiting_on` notices keep their own
+    rows up to 500 above the limit (10,500 regular unread) so comment and wait
+    ids are preserved; beyond that they fold into the digest.
   - At or above the limit, the store folds other **notifications** into one
     per-agent **overflow digest** (topic `overflow`). The digest counts
     folded notices by topic and item. It points to the item histories,

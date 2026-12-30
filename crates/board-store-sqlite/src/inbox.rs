@@ -641,8 +641,13 @@ pub(crate) fn admit_notification(
     {
         return Ok(());
     }
-    // A removal notice keeps its own row and counts toward the unread limit.
-    if message.topic == Some(Topic::MemberRemoved) || regular_unread(m.conn, agent)? < UNREAD_LIMIT
+    // A removal notice always keeps its own row; `mentioned` and `waiting_on`
+    // keep up to 500 rows above the limit so comment and wait ids are not folded.
+    let regular = regular_unread(m.conn, agent)?;
+    if message.topic == Some(Topic::MemberRemoved)
+        || regular < UNREAD_LIMIT
+        || (matches!(message.topic, Some(Topic::Mentioned | Topic::WaitingOn))
+            && regular < UNREAD_LIMIT + board_core::limits::MAX_OVERFLOW_PRIORITY_NOTICES)
     {
         return insert(m, &mut message);
     }
