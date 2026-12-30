@@ -1861,8 +1861,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// number or key. The result holds, in request order, one entry for
     /// each reference that names a live readable item, with the reference
     /// exactly as sent and the item's current board, number, title and
-    /// status category. A reference that does not parse, that names an
-    /// unknown board, number or key, that names a deleted item, or that
+    /// status category and role, if set. A reference that does not parse,
+    /// that names an unknown board, number or key, that names a deleted item, or that
     /// names a board the caller cannot read is left out, with no error and
     /// no reason. A repeat of an earlier reference (the same text) is left
     /// out too.

@@ -305,7 +305,8 @@ fn ref_item(conn: &Connection, id: ItemId, member: Option<AgentId>) -> Result<Op
     let row = conn
         .query_row(
             "SELECT i.board_id,b.slug,i.number,i.kind,i.title,s.category,
-                    json_object('icon',json_extract(i.card,'$.icon'),'color',json_extract(i.card,'$.color')) \
+                    json_object('icon',json_extract(i.card,'$.icon'),'color',json_extract(i.card,'$.color')), \
+                    json_quote(s.role) \
              FROM items i \
              JOIN statuses s ON s.id=i.status_id \
              JOIN boards b ON b.id=i.board_id \
@@ -322,12 +323,13 @@ fn ref_item(conn: &Connection, id: ItemId, member: Option<AgentId>) -> Result<Op
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             },
         )
         .optional()
         .map_err(db::error)?;
-    let Some((board_id, slug, number, kind, title, category, appearance)) = row else {
+    let Some((board_id, slug, number, kind, title, category, appearance, role)) = row else {
         return Ok(None);
     };
     Ok(Some(RefItem {
@@ -340,6 +342,7 @@ fn ref_item(conn: &Connection, id: ItemId, member: Option<AgentId>) -> Result<Op
         title: board_core::ItemTitle::parse(&title).map_err(db::invalid)?,
         status_category: serde_json::from_value(serde_json::Value::String(category))
             .map_err(db::json_error)?,
+        status_role: db::decode(&role)?,
     }))
 }
 pub(crate) fn board_snapshot(

@@ -2633,7 +2633,7 @@ fn results() -> Vec<(String, Value)> {
         ("set_board_order", round_trip(&BoardOrderSaved { revision: 3 })),
         (
             "resolve_items",
-            serde_json::to_value(ResolveItemsResult {
+            round_trip(&ResolveItemsResult {
                 items: vec![
                     board_core::ResolvedRef {
                         reference: "web#42".to_owned(),
@@ -2646,6 +2646,7 @@ fn results() -> Vec<(String, Value)> {
                             kind: ItemKind::Task,
                             title: board_core::ItemTitle::parse("Referenced task").unwrap(),
                             status_category: StatusCategory::Active,
+                            status_role: None,
                         },
                     },
                     board_core::ResolvedRef {
@@ -2661,6 +2662,7 @@ fn results() -> Vec<(String, Value)> {
                             kind: ItemKind::Project,
                             title: board_core::ItemTitle::parse("Referenced project").unwrap(),
                             status_category: StatusCategory::Queued,
+                            status_role: None,
                         },
                     },
                     board_core::ResolvedRef {
@@ -2674,12 +2676,12 @@ fn results() -> Vec<(String, Value)> {
                             kind: ItemKind::Task,
                             title: board_core::ItemTitle::parse("Moved task").unwrap(),
                             status_category: StatusCategory::Done,
+                            status_role: Some(board_core::StatusRole::Duplicate),
                         },
                     },
                 ],
                 cursor: cursor(),
-            })
-            .unwrap(),
+            }),
         ),
         (
             "list_items",

@@ -8,8 +8,9 @@ use crate::BoardWithStatuses;
 use board_core::{
     AgentLookup, BoardPatch, BoardSlug, Color, ConflictReason, EventBody, Fingerprint, ItemCard,
     ItemChange, ItemKind, ItemRef, PageRequest, RefItem, ResolvedRef, StatusCategory, StatusId,
+    StatusRole,
     appearance::ProjectAppearancePatch,
-    input::{ItemPatch, Position, Precondition},
+    input::{ItemPatch, MarkDuplicate, Position, Precondition},
     limits,
 };
 
@@ -46,6 +47,7 @@ fn expected(
             kind: card.kind,
             title: card.title.clone(),
             status_category,
+            status_role: None,
         },
     }
 }
@@ -502,5 +504,26 @@ async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> Cas
     assert_eq!(unchanged.events, []);
     assert_eq!(unchanged.value.item.version, winner.value.item.version);
     assert_eq!(store.head().await?, before);
+
+    let canonical = make_item(&store, target.board.id, None, "Canonical task", 11).await?;
+    store
+        .mark_duplicate(
+            &actor,
+            moved.id,
+            canonical.item.id,
+            MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        )
+        .await?;
+    let duplicate = store
+        .resolve_items(&[moved_id_ref], Some(reader))
+        .await?
+        .value;
+    assert_eq!(duplicate.len(), 1);
+    assert_eq!(duplicate[0].item.status_category, StatusCategory::Done);
+    assert_eq!(duplicate[0].item.status_role, Some(StatusRole::Duplicate));
     Ok(())
 }

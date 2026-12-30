@@ -238,9 +238,9 @@ pub mod feature {
     /// `prefer_board`.
     pub const ITEM_TITLE_SEARCH: &str = "item.title_search";
     /// `resolve_items` resolves a batch of item references (1 to 100) to
-    /// their current board, number, kind, title and status category, in one
-    /// snapshot. A reference that does not resolve is left out, with no
-    /// reason.
+    /// their current board, number, kind, title, status category and optional
+    /// status role, in one snapshot. A reference that does not resolve is
+    /// left out, with no reason.
     pub const ITEM_RESOLVE_REFS: &str = "item.resolve_refs";
     /// Private task and project favorites, invalidations and `favorite:me`.
     pub const FAVORITES: &str = "favorites.v1";

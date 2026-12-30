@@ -1136,7 +1136,7 @@ pub struct RelatedItem {
 
 /// The current display data of an item that `resolve_items` found for a
 /// reference (feature `item.resolve_refs`): the [`RelatedItem`] fields, plus
-/// the item's kind and its board's current slug.
+/// the item's kind, its board's current slug and the status role, if set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefItem {
     /// Display values for a project.
@@ -1156,6 +1156,9 @@ pub struct RefItem {
     pub title: ItemTitle,
     /// Current status category.
     pub status_category: crate::status::StatusCategory,
+    /// The current status's system-defined role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_role: Option<crate::status::StatusRole>,
 }
 
 /// One reference that `resolve_items` resolved to a live item.
