@@ -682,6 +682,14 @@ retryable `unavailable`. For any unknown outcome, read the current state first.
 If you retry a keyed write, use the same key and arguments.
 A different request with the same key returns `idempotency_key_reused`.
 
+If the reply does not arrive after an upload request goes out, `attach add` exits **9**, even for an empty file.
+The upload error has `retryable: true` only if you supplied an idempotency key.
+A batch of files exits with the code of its first failure: read each `failed[].error` before you retry.
+
+If the daemon reports `delivery probe did not finish in time`, the probe may have reached the recipient.
+The error has `details.outcome: "unknown"` and `retryable: false`, and the command exits **9**.
+Check the recipient before you send another probe.
+
 Set the key with the global `--idempotency-key` or with `BOARD_IDEMPOTENCY_KEY`. Key every `task next`, `task claim` and `task create` with a key derived from the work item, such as `orch-<run>-<item>-claim`, so a retry after exit 9 replays instead of acting twice. Keys are kept for seven days.
 
 After the switch to hosted mode, `not_found` on a retry of a keyed write

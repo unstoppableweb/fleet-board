@@ -974,6 +974,7 @@ impl Client {
                 owner.as_deref().unwrap_or("none").to_owned(),
             ));
         }
+        let empty = meta.content_length == Some(0);
         let started = Arc::new(AtomicBool::new(false));
         let body = streaming_body(body, Arc::clone(&started));
         request_with_timeout(&self.options, "upload_attachment", async {
@@ -993,7 +994,10 @@ impl Client {
                 .await
             {
                 Ok(reply) => reply,
-                Err(_error) if started.load(Ordering::Acquire) => {
+                Err(error)
+                    if matches!(error, ClientError::ResponseLost { .. })
+                        || started.load(Ordering::Acquire) =>
+                {
                     return Err(self.unknown_upload_outcome());
                 }
                 Err(error) => return Err(error),
@@ -1001,7 +1005,7 @@ impl Client {
             let (status, bytes) = match response_bytes(reply, self.options.max_response_bytes).await
             {
                 Ok(result) => result,
-                Err(_error) if started.load(Ordering::Acquire) => {
+                Err(_error) if empty || started.load(Ordering::Acquire) => {
                     return Err(self.unknown_upload_outcome());
                 }
                 Err(error) => return Err(error),
@@ -1258,11 +1262,22 @@ impl Client {
             )
         };
         let request = self.http_request(request_options, body, extra_headers, uri, host)?;
-        let response = connection
-            .sender
-            .send_request(request)
-            .await
-            .map_err(hyper_io_error)?;
+        let response = if attachment
+            && request.method() == HttpMethod::PUT
+            && request
+                .headers()
+                .get(CONTENT_LENGTH)
+                .is_some_and(|length| length == "0")
+        {
+            // Hyper skips the reader for an empty upload. Check if it took the request.
+            post(&mut connection, request, "upload_attachment").await?
+        } else {
+            connection
+                .sender
+                .send_request(request)
+                .await
+                .map_err(hyper_io_error)?
+        };
         self.options.unread.capture(response.headers());
         Ok(HttpReply {
             response,
