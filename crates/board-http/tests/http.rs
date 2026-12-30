@@ -20586,11 +20586,20 @@ async fn mcp_a_cancelled_poll_ends_at_once_and_frees_its_permit() -> TestResult 
     let cursor = start.rpc_ok()["cursor"].clone();
     board_store_sqlite::test_support::set_query_budget(&h.sqlite, Duration::from_secs(60));
     let held = board_store_sqlite::test_support::hold_query_permits(&h.sqlite).await?;
-    // Sixteen polls hold the agent's sixteen call permits.
+    // Sixteen polls hold the agent's sixteen call permits; a probe can hold
+    // the 16th permit for a moment, so a refused poll asks again.
     let open: Vec<_> = (0..16u64)
         .map(|n| {
             let (h, request) = (Arc::clone(&h), poll(100 + n, cursor.clone()));
-            tokio::spawn(async move { h.mcp(true, Some(&h.token), &request).await })
+            tokio::spawn(async move {
+                loop {
+                    let reply = h.mcp(true, Some(&h.token), &request).await?;
+                    if reply.body["error"]["data"]["limit"] != "agent_calls" {
+                        return TestResult::Ok(reply);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
         })
         .collect();
     let mut full = false;
