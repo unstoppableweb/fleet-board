@@ -17349,16 +17349,13 @@ async fn owner_assignment_upgrade_and_downgrade_preserve_liveness() -> TestResul
         .value;
     store.close().await?;
     board_order_predecessor(&path)?;
-    Connection::open(&path)?.execute_batch(
-        "UPDATE items SET card=json_remove(card,'$.owner_assigned_at'),
-                          data=json_remove(data,'$.owner_assigned_at');
-         ALTER TABLE items DROP COLUMN owner_assigned_at; PRAGMA user_version=52;",
-    )?;
+    let step = runbook_step("  -- 53 → 52: restore the single owner activity clock.")?;
+    run_in_sqlite3_shell(&path, &step)?;
     let store = SqliteStore::open(&path)?;
     assert_eq!(store.store_id(), store_id);
     let card = store.get_item(item).await?.value.card;
     assert_eq!(card.owner_assigned_at, None);
-    assert_eq!(card.owner_active_at, legacy.owner_active_at);
+    assert_eq!(card.owner_active_at, legacy.owner_liveness_at());
     assert_eq!(card.owner_liveness_at(), Some(ctx.now));
     assert!(dir.path().join("legacy-owner.db.pre-53.bak").exists());
 
@@ -17374,7 +17371,6 @@ async fn owner_assignment_upgrade_and_downgrade_preserve_liveness() -> TestResul
     assert_eq!(assigned.owner_active_at, None);
     store.close().await?;
 
-    let step = runbook_step("  -- 53 → 52: restore the single owner activity clock.")?;
     let constraint = "this step needs user_version 53";
     refused_44_to_43(&path, &step, constraint, 54)?;
     board_order_predecessor(&path)?;

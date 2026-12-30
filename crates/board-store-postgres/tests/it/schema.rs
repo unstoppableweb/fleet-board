@@ -1710,21 +1710,17 @@ fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
 }
 
 fn version_fifteen_fixture_sql(schema: &str) -> Result<String, Box<dyn Error>> {
-    let board_order_step = include_str!("../../../../docs/postgres.md")
-        .split_once("### Downgrade from version 17 to version 16")
-        .and_then(|(_, after)| after.split_once("```sql\nBEGIN;"))
-        .and_then(|(_, after)| after.split_once("COMMIT;"))
-        .ok_or("documented downgrade 17 to 16 SQL")?
-        .0
-        .replace("__workspace__", schema);
-    Ok(format!(
-        "{board_order_step}
-         UPDATE {schema}.items SET card=(card::jsonb-'owner_assigned_at')::text,
-         data=(data::jsonb-'owner_assigned_at')::text;
-         ALTER TABLE {schema}.items DROP COLUMN owner_assigned_at;
-         UPDATE {schema}.meta SET value='15' WHERE key='postgres_schema';
-         UPDATE {schema}.meta SET value='52' WHERE key='sqlite_schema'"
-    ))
+    let step = |heading| {
+        include_str!("../../../../docs/postgres.md")
+            .split_once(heading)
+            .and_then(|(_, after)| after.split_once("```sql\nBEGIN;"))
+            .and_then(|(_, after)| after.split_once("COMMIT;"))
+            .map(|(sql, _)| sql.replace("__workspace__", schema))
+            .ok_or("documented downgrade SQL")
+    };
+    let board_order = step("### Downgrade from version 17 to version 16")?;
+    let owner_assignment = step("### Downgrade from version 16 to version 15")?;
+    Ok(board_order + &owner_assignment)
 }
 
 #[test]
@@ -1758,6 +1754,7 @@ fn owner_assignment_upgrade_preserves_legacy_activity() -> TestResult {
     let upgraded = migrate(&workspace.migrator_config(), NoTls, schema)?;
     assert_eq!(upgraded.from_version, 15);
     assert_eq!(meta(&mut migrator, schema)?, before);
+    workspace.grant_store_access()?;
     let store = conformance_store(&workspace.runtime_config(), schema, None)?;
     let card = rt.block_on(store.get_item(item))?.value.card;
     assert_eq!(card.owner_assigned_at, None);
