@@ -1585,11 +1585,9 @@ fn a_version_eleven_workspace_upgrades_and_title_fold_exists() -> TestResult {
     Ok(())
 }
 
-/// Builds a real version-13 PostgreSQL workspace by running migrations 0001
-/// through 0013 (and the 0012 `title_fold` trgm index) from scratch, never
-/// stepping a newer workspace down.
-fn version_thirteen_workspace() -> Result<Workspace, Box<dyn Error>> {
-    let workspace = predecessor_workspace(13)?;
+/// Builds a predecessor with the GIN index that the migrator adds after title backfill.
+fn title_fold_workspace(version: i64) -> Result<Workspace, Box<dyn Error>> {
+    let workspace = predecessor_workspace(version)?;
     let schema = &workspace.schema;
     workspace
         .migrator()?
@@ -1606,7 +1604,7 @@ fn version_thirteen_workspace() -> Result<Workspace, Box<dyn Error>> {
 
 #[test]
 fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
-    let workspace = version_thirteen_workspace()?;
+    let workspace = title_fold_workspace(13)?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     seed_slug_owner(&mut migrator, schema)?;
@@ -2523,7 +2521,11 @@ fn title_fold_query_items_unicode_title_search() -> TestResult {
 }
 
 fn check_private_head(version: i64) -> TestResult {
-    let workspace = predecessor_workspace(version)?;
+    let workspace = if version >= 12 {
+        title_fold_workspace(version)?
+    } else {
+        predecessor_workspace(version)?
+    };
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     seed_slug_owner(&mut migrator, schema)?;
@@ -6393,11 +6395,9 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     let latest = meta(&mut migrator, schema)?;
+    let predecessor = board_order_predecessor_sql(schema);
     migrator
-        .batch_execute(&format!(
-            "BEGIN; {} COMMIT;",
-            board_order_predecessor_sql(schema)
-        ))
+        .batch_execute(&format!("BEGIN; {predecessor} COMMIT;"))
         .map_err(safe("set up schema 15"))?;
     let appearance_step = include_str!("../../../../docs/postgres.md")
         .split_once("### Downgrade from version 15 to version 14")
@@ -6489,6 +6489,9 @@ fn project_milestones_downgrade_14_to_13_guards() -> TestResult {
         let migrated = snapshot_pg_table(&mut migrator, schema, table, None)?;
         assert_eq!(migrated, rows?);
     }
+    migrator
+        .batch_execute(&format!("BEGIN; {predecessor} COMMIT;"))
+        .map_err(safe("restore version 15"))?;
     migrator
         .batch_execute(&appearance_step)
         .map_err(safe("restore version 14"))?;
