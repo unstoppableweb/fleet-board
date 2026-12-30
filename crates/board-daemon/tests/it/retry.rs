@@ -1331,6 +1331,46 @@ async fn sign_in_timestamp_preserves_list_and_keyed_claim_replies() -> TestResul
 }
 
 #[tokio::test]
+async fn sqlite_commit_reply_permits_retry_by_outcome() -> TestResult {
+    use board_store_sqlite::test_support::{CommitFault, set_commit_fault};
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("board.db");
+    let store = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    let actor = test_actor(store.as_ref()).await?;
+    let board = Board::new(store.clone(), meta());
+    board
+        .dispatch(
+            request(json!({"method":"create_board","params":{"slug":"work"}}))?,
+            &actor,
+        )
+        .await?;
+    let baseline = store.head().await?;
+
+    for (fault, keyed, unknown) in [
+        (CommitFault::Busy, false, false),
+        (CommitFault::Corrupt, false, true),
+        (CommitFault::Corrupt, true, true),
+    ] {
+        let mut write =
+            json!({"method":"create_item","params":{"board":"work","kind":"task","title":"Task"}});
+        if keyed {
+            write["meta"] = json!({"idempotency_key":"create"});
+        }
+        set_commit_fault(&store, fault);
+        let Err(error) = board.dispatch(request(write)?, &actor).await else {
+            return Err("expected an error reply".into());
+        };
+        let reply = serde_json::to_value(board_protocol::Response::Err(error))?;
+        assert_eq!(reply["error"]["code"], "unavailable");
+        assert_eq!(reply["error"]["details"]["outcome"] == "unknown", unknown);
+        assert_eq!(reply["error"]["retryable"], keyed || !unknown);
+        assert_eq!(store.head().await?, baseline);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_create_reply_permits_retry_only_with_an_idempotency_key() -> TestResult {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("board.db");

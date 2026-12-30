@@ -4514,16 +4514,16 @@ One database file `$BOARD_HOME/board.db`.
   as a copy already delivered (§5 "Comment deletes"). A backend test pauses
   the writer to queue an edit and a delete into one window and checks the cut
   (`a_comment_delete_never_shares_a_writer_batch_with_an_edit`).
-- A failed `COMMIT` reports `WriteOutcomeUnknown` to each job if
-  `ROLLBACK` leaves the transaction open, or if `COMMIT` reports
-  `SQLITE_IOERR` or `SQLITE_FULL`. If the transaction stays open, the writer
-  exits and closes the connection. No more jobs run on that connection.
+- A failed `COMMIT` reports `WriteOutcomeUnknown` to each job by default.
+  The reply is retryable `unavailable` if `COMMIT` reports `SQLITE_BUSY` or
+  `SQLITE_CONSTRAINT_FOREIGNKEY` with an active transaction and `ROLLBACK`
+  ends it. If the transaction stays open, the writer exits and closes the
+  connection. No more jobs run on that connection.
   The store signals boardd through `Store`. boardd drains briefly and exits
-  with code 1. Affected writes are retryable only with an idempotency key.
-  Other commit failures with a confirmed rollback are retryable
-  `unavailable`. For an unknown outcome, the writer requests replay on both
-  feeds before it replies. Subscribers read from their last cursors to get
-  any events and inbox notices that the database stored.
+  with code 1. A write with an unknown outcome is retryable only with an
+  idempotency key. For an unknown outcome, the writer requests replay on
+  both feeds before it replies. Subscribers read from their last cursors
+  to get any events and inbox notices that the database stored.
 - The same stop applies if a rollback during pruning or savepoint cleanup
   leaves the transaction open. A writer panic also stops writes.
   The panic guard settles the redaction generation and ends pending read
