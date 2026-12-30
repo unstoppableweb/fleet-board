@@ -683,8 +683,15 @@ enum FleetExit5Refusal {
 /// Read fleet's machine-readable refusal before consulting its bounded text.
 /// Under `--json`, fleet (PR #58 onwards) writes one JSON object to stderr:
 /// `{"code":"unsupported_feature","message":…,"details":{"feature":…}}`.
+/// Progress lines can precede the object.
 fn fleet_exit5_json(stderr: &[u8]) -> Option<FleetExit5Refusal> {
-    let value = serde_json::from_slice::<serde_json::Value>(stderr).ok()?;
+    let last = stderr
+        .trim_ascii_end()
+        .rsplit(|&byte| byte == b'\n')
+        .next()?;
+    let value = serde_json::from_slice::<serde_json::Value>(stderr)
+        .or_else(|_| serde_json::from_slice(last))
+        .ok()?;
     if value.get("code")?.as_str()? != "unsupported_feature" {
         return None;
     }

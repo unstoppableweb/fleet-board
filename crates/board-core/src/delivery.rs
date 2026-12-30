@@ -844,12 +844,21 @@ impl DeliveryFailure {
         const TAIL: &str = ": this would act with more autonomy than this caller has. \
                             Ask the person to do it themselves (in their own terminal or in \
                             the fleet app); do not try to work around this.";
-        if !valid_fleet_session(session) || stderr.len() > FLEET_REFUSAL_MAX_BYTES {
+        if !valid_fleet_session(session) {
             return None;
         }
         let text = std::str::from_utf8(stderr).ok()?;
-        let line = text.strip_suffix('\n').unwrap_or(text);
-        let words = fleet_error_words(line, "unauthorized")?;
+        let body = text.strip_suffix('\n').unwrap_or(text);
+        let refusal = if body.starts_with("fleet: ") {
+            body
+        } else {
+            body.rsplit('\n').next()?
+        };
+        let newline_bytes = text.len() - body.len();
+        if refusal.len() + newline_bytes > FLEET_REFUSAL_MAX_BYTES {
+            return None;
+        }
+        let words = fleet_error_words(body, "unauthorized")?;
         let rest = words.strip_prefix(PREFIX)?.strip_prefix(session)?;
         let rest = rest.strip_prefix(" (target mode ")?;
         let (target, rest) = rest.split_once(", caller floor ")?;
@@ -869,7 +878,7 @@ impl DeliveryFailure {
 /// fleet's autonomy modes, the only values a refusal detail can carry.
 const FLEET_MODES: &[&str] = &["plan", "ask", "accept_edits", "full_access"];
 
-/// The longest stderr that can be fleet's refusal (it is about 550 bytes).
+/// The maximum size of a Fleet refusal line, including its newline.
 const FLEET_REFUSAL_MAX_BYTES: usize = 1024;
 
 /// The words of a fleet error, without `fleet: `, from stderr without its last
@@ -1720,6 +1729,12 @@ mod failure_detail_tests {
         // Progress and warning lines can come before the object.
         let warned = format!("warning: swordfish\n{}", json("unauthorized", message));
         assert_eq!(detail(&warned), detail(&line));
+        let long_warning = format!("warning: {}\n", "x".repeat(1024));
+        let warned = format!("{long_warning}{}", json("unauthorized", message));
+        assert_eq!(detail(&warned), detail(&line));
+        let long_message = format!("{message} Reason: {}", "x".repeat(1024));
+        assert_eq!(detail(&json("unauthorized", &long_message)), None);
+        assert_eq!(detail(&format!("fleet: {long_message}\n")), None);
         for stderr in [
             format!("warning: swordfish\n{line}"),
             // A text error of more than one line that ends with the object.

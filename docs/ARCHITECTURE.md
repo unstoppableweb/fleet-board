@@ -7849,15 +7849,15 @@ pending | retrying → cancelled
   line of stderr is one JSON object with `code` `unauthorized` and with that
   text, without `fleet: `, as `message` (other lines may come before it, none
   starting with `fleet: `, and other keys are ignored). Fleet's sentence is complete and exact; only
-  ` Reason: …` may follow it, which is not stored. Stderr is at most 1 KiB of
-  valid UTF-8, with S
-  equal to the channel's own session in fleet's id format (`ses_` and 26
-  lowercase base32hex characters) and M, F from fleet's mode names (`plan`,
-  `ask`, `accept_edits`, `full_access`). So the detail holds no byte of
+  ` Reason: …` may follow it, which is not stored. Stderr must be valid UTF-8.
+  The 1 KiB cap applies to the refusal line, including its newline.
+  S must equal the channel's own session in fleet's id format (`ses_` and 26
+  lowercase base32hex characters). M and F must be fleet mode names
+  (`plan`, `ask`, `accept_edits`, `full_access`). So the detail holds no byte of
   stderr. Any other failure (another code, a quoted refusal, another session,
-  extra words, long or binary output) keeps its exit status and stores no
-  detail. A webhook response body is never kept. The store keeps it as the
-  channel's `last_error`, written in the transaction that finishes the batch
+  extra words, an oversized refusal, or binary output) keeps its exit status
+  and stores no detail. A webhook response body is never kept. The store
+  writes the channel's `last_error` in the transaction that finishes the batch
   (or, for a probe, `delivery_probe_failed`): the same failure again keeps
   its first `at` and writes nothing, a change writes `agent_updated`, and a
   delivery or a successful probe clears it. A probe failure never changes
