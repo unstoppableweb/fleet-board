@@ -1,6 +1,7 @@
 use super::{
     BodyExt, Bytes, Full, Harness, StatusCode, TestResult, Value, at_guard, create_item,
-    download_request, fixture_id, json, reader_grant, start_hosted_guard, upload_request, within,
+    download_request, fixture_id, json, mcp_call, reader_grant, start_hosted_guard, upload_request,
+    wiki_write, within,
 };
 use board_core::{EventBody, ItemId, Seq, Timestamp};
 use board_protocol::ErrorCode;
@@ -358,6 +359,85 @@ fn assert_hosted_unknown_writes(replies: &[(StatusCode, Value)]) {
 
 fn report_hosted_unknown_commit(h: &Harness) {
     test_support::set_commit_fault(&h.sqlite, CommitFault::IoAfterCommit);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unknown_wiki_write_reports_outcome_after_grant_removal() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let board = fixture_id(
+        &h.fixture_rpc("get_board", json!({"board":"granted"}))
+            .await?,
+        "board",
+    )?;
+    h.board.authenticate(&token).await?;
+    let mut replies = Vec::new();
+    for (keyed, path) in [(false, "first.md"), (true, "second.md")] {
+        let mut request =
+            wiki_write::create(&board, path).header("Authorization", format!("Bearer {token}"));
+        if keyed {
+            request = request.header("X-Board-Idempotency-Key", "wiki-key");
+        }
+        let request = request.body(Full::new(Bytes::from_static(b"Page")))?;
+        report_hosted_unknown_commit(&h);
+        let (reply, changed) =
+            at_guard(&h, &gate, h.uds(request), reader_grant("remove_member")).await?;
+        assert_eq!(changed, StatusCode::OK);
+        let status = reply.status();
+        let body = reply.into_body().collect().await?.to_bytes();
+        replies.push((status, serde_json::from_slice(&body)?));
+        h.fixture_admin(reader_grant("add_member")).await?;
+    }
+    h.finish().await?;
+    assert_hosted_unknown_writes(&replies);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unknown_mcp_write_reports_outcome_after_redaction() -> TestResult {
+    let (h, _, token) = start_hosted_guard().await?;
+    let mut replies = Vec::new();
+    for (keyed, id) in [(false, 1), (true, 2)] {
+        let add = json!({"method":"add_comment","params":{"item":"granted#1","body":"Note"}});
+        let comment = fixture_id(&h.fixture_ok(Some(&token), add).await?, "comment")?;
+        let mut arguments = json!({"comment":comment});
+        if keyed {
+            arguments["idempotency_key"] = json!("mcp-key");
+        }
+        let call = mcp_call(id, "board_comment_delete", &arguments);
+        let before = h.sqlite.redaction_generation().finished;
+        report_hosted_unknown_commit(&h);
+        let reply = h.mcp(true, Some(&token), &call).await?;
+        assert!(!reply.headers.contains_key("www-authenticate"));
+        replies.push((reply.status, reply.body));
+        assert!(h.sqlite.redaction_generation().committed_since(before));
+    }
+    h.finish().await?;
+    assert_hosted_unknown_writes(&replies);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_unknown_rpc_write_reports_outcome_without_visibility_watch() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.board.authenticate(&token).await?;
+    let mark = json!({"method":"mark_read","params":{"all":true}});
+    // Remove the release check to test the error kind of this unscoped write.
+    gate.drop_next_check();
+    report_hosted_unknown_commit(&h);
+    let reply = h.rpc_as(true, Some(&token), mark).await?;
+    h.finish().await?;
+    assert_eq!(
+        error_fields(&reply),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("unavailable"),
+            Some("unknown"),
+            Some(false)
+        )
+    );
+    assert_eq!(reply.1["error"]["details"], json!({"outcome":"unknown"}));
+    assert!(reply.1.get("result").is_none());
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
