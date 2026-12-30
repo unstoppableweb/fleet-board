@@ -8,11 +8,36 @@ use board_core::BoardRef;
 use board_core::filter::{self, Condition, FilterExpr, PredicateClass, Term};
 use board_protocol::{
     ApiError,
-    rpc::{ParseFilterMethod, ParseFilterParams, ParseFilterResult},
+    rpc::{Method, ParseFilterMethod, ParseFilterParams, ParseFilterResult},
 };
+use serde_json::{Map, Value};
 
 use crate::App;
 use crate::args::Filter;
+use crate::output::safe_text;
+
+struct ExplainMethod;
+
+impl Method for ExplainMethod {
+    const NAME: &'static str = ParseFilterMethod::NAME;
+    const MUTATES: bool = ParseFilterMethod::MUTATES;
+    type Params = ParseFilterParams;
+    type Result = ExplainResult;
+}
+
+/// Keep the daemon's terms for JSON even if this CLI cannot render them.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum ExplainResult {
+    Known(ParseFilterResult),
+    Future {
+        canonical: String,
+        filter: Map<String, Value>,
+        classes: Vec<PredicateClass>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved: Option<Map<String, Value>>,
+    },
+}
 
 pub(crate) async fn run(app: &App, client: &Client, command: Filter) -> Result<u8> {
     let Filter::Parse { filter, all_boards } = command;
@@ -53,7 +78,7 @@ pub(crate) async fn explain(
     };
     let scoped = all_boards || !boards.is_empty();
     let result = client
-        .call::<ParseFilterMethod>(ParseFilterParams {
+        .call::<ExplainMethod>(ParseFilterParams {
             text,
             boards,
             all_boards,
@@ -62,15 +87,20 @@ pub(crate) async fn explain(
     if app.json {
         println!("{}", serde_json::to_string(&result)?);
     } else {
-        render(&result, scoped, all_boards);
+        match result {
+            ExplainResult::Known(result) => render(&result),
+            ExplainResult::Future { canonical, .. } => {
+                println!("filter: {}", safe_text(&canonical));
+            }
+        }
+        render_scope(scoped, all_boards);
     }
     Ok(0)
 }
 
 /// Prints the filter for a terminal: the filter text (from stdin too) can
 /// hold terminal and direction controls, so it goes through `safe_text`.
-fn render(result: &ParseFilterResult, scoped: bool, all_boards: bool) {
-    use crate::output::safe_text;
+fn render(result: &ParseFilterResult) {
     if result.filter.all.is_empty() {
         println!("filter: (no conditions)");
     } else {
@@ -97,6 +127,9 @@ fn render(result: &ParseFilterResult, scoped: bool, all_boards: bool) {
             }
         }
     }
+}
+
+fn render_scope(scoped: bool, all_boards: bool) {
     println!(
         "scope: {}",
         match (scoped, all_boards) {

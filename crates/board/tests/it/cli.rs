@@ -10540,6 +10540,27 @@ fn task_query_json_golden_list_parity_and_exit_codes() -> Result<()> {
             "{plain}"
         );
         let future_filter = format!("label:bug{FUTURE_TERM}");
+        for args in [
+            &["-b", "web", "filter", "parse", &future_filter][..],
+            &["-b", "web", "task", "query", &future_filter, "--explain"],
+        ] {
+            let parsed = board.json(args)?;
+            assert_eq!(parsed["canonical"], future_filter);
+            assert_eq!(
+                parsed["filter"]["all"][1],
+                json!({"field": "future", "op": "is", "values": ["x"]})
+            );
+            assert!(parsed["resolved"].is_object(), "{parsed}");
+            let text = human(args)?;
+            assert!(
+                text.contains(&format!("filter: {future_filter}\n")),
+                "{text}"
+            );
+            assert!(
+                text.contains("scope: names resolved on the given boards"),
+                "{text}"
+            );
+        }
         let future = board.json(&["-b", "web", "task", "query", &future_filter])?;
         assert_eq!(ids(&future), ids(&bug), "{future}");
         assert_eq!(future["filter"]["canonical"], future_filter, "{future}");
@@ -10620,6 +10641,8 @@ fn task_query_json_golden_list_parity_and_exit_codes() -> Result<()> {
         let future_filter = format!("label:bug{FUTURE_TERM}");
         for args in [
             vec!["-b", "web", "task", "query", future_filter.as_str()],
+            vec!["-b", "web", "filter", "parse", &future_filter],
+            vec!["-b", "web", "task", "query", &future_filter, "--explain"],
             vec![
                 "-b",
                 "web",
