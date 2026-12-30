@@ -879,7 +879,7 @@ export class ItemController {
    * Reads one attachment by id (a link to one beyond the loaded pages, or a
    * replayed upload) and
    * adds it when it belongs to this item and was not removed. Never
-   * rejects. Only a not_found on the same timeline confirms a missing file.
+   * rejects. A missing file or malformed id on the same timeline returns "missing".
    */
   async fetchAttachment(attachment: string): Promise<boolean | "missing"> {
     const set = this.store.attachments;
@@ -896,7 +896,9 @@ export class ItemController {
       this.store.touch();
       return true;
     } catch (error) {
-      return epoch === this.epoch && errorCode(error) === "not_found" ? "missing" : false;
+      if (epoch !== this.epoch) return false;
+      const code = errorCode(error);
+      return code === "not_found" || code === "invalid_request" ? "missing" : false;
     }
   }
 
