@@ -2038,8 +2038,17 @@ async fn exit_five_prefers_json_unsupported_feature_over_stderr_text() -> TestRe
     let dir = tempfile::tempdir()?;
     let fleet = fake_fleet(dir.path()).await?;
     tokio::fs::write(
+        dir.path().join("legacy"),
+        "error: unexpected argument '--no-start' found\n",
+    )
+    .await?;
+    tokio::fs::write(
         dir.path().join("refusal"),
-        r#"{"code":"unsupported_feature","message":"send_turn.options","details":{"feature":"steer_mid_turn"}}"#,
+        concat!(
+            "fleetd is starting…\n",
+            r#"{"code":"unsupported_feature","message":"send_turn.options","details":{"feature":"steer_mid_turn"}}"#,
+            "\n",
+        ),
     )
     .await?;
     let (result, args, sent) =
