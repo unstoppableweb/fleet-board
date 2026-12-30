@@ -556,7 +556,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         </Show>
       </>
     );
-    const error = () => <p class="notice error" role="alert">Could not load favorites. <Button variant="link" onClick={() => pages.invalidate()}>Retry</Button></p>;
+    const error = () => <p class="notice error" role="alert">Could not load favorites. <Button variant="link" onClick={() => pages.retry()}>Retry</Button></p>;
     const loadingNotice = () => <p class="muted unified-loading" role="status">Loading…</p>;
     const truncated = () => <p class="notice" role="status">Some groups are not shown. Select fewer boards.</p>;
     const empty = () => (

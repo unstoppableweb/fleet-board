@@ -302,6 +302,83 @@ describe("favorite pages", () => {
     view.pages.dispose();
   });
 
+  it.each(["unchanged", "expired", "covered event", "newer event"])("retries a failed refill (%s)", async (scenario) => {
+    const view = listing();
+    await view.answer(page([item], "old-one"));
+    view.pages.more("active");
+    await view.answer({ cursor: "board.9", items: [card("old-two")], next: "old-two" });
+    view.pages.more("active");
+    await view.answer({ cursor: "board.9", items: [card("old-three")] });
+
+    view.pages.invalidate();
+    await view.answer(page(["new-one"], "new-two"));
+    await view.answer({ cursor: "board.9", items: [card("new-two")], next: "new-three" });
+    const failed = await view.next();
+    failed.reply.reject(Error("refill failed"));
+    await failed.reply.promise.catch(() => undefined);
+    expect(view.pages.failed).toBe(true);
+    expect(view.ids()).toEqual([item, "old-two", "old-three"]);
+
+    const moved = { ...update("new-two"), kind: "item_moved" };
+    if (scenario === "covered event") view.pages.applyBoardEvent({ ...moved, cursor: "board.9", seq: 9 });
+    if (scenario === "newer event") view.pages.applyBoardEvent(moved);
+    const newer = scenario === "newer event";
+    view.pages.retry();
+    let retry = await view.next();
+    expect(retry.params).toEqual(newer ? query : { ...query, group: "active", after: "new-three" });
+    if (scenario === "expired") {
+      retry.reply.reject({ code: "snapshot_required" });
+      retry = await view.next();
+      expect(retry.params).toEqual(query);
+    }
+    const fresh = newer || scenario === "expired";
+    if (fresh) {
+      expect(view.ids()).toEqual([item, "old-two", "old-three"]);
+      const result = { ...page(["fresh-one", "fresh-two", "fresh-three"]), cursor: "board.10" };
+      if (newer) result.groups.push({ key: "done", items: [card("new-two")], total: 1, next: undefined });
+      retry.reply.resolve(result);
+    } else {
+      retry.reply.resolve({ cursor: "board.9", items: [card("new-three")] });
+    }
+    await retry.reply.promise;
+    expect(view.ids()).toEqual(fresh ? ["fresh-one", "fresh-two", "fresh-three"] : ["new-one", "new-two", "new-three"]);
+    if (newer) expect(view.pages.groups.get("done")?.rows).toEqual(["new-two"]);
+    else expect(view.merged.filter((id) => id === "new-one" || id === "new-two")).toEqual(["new-one", "new-two"]);
+    expect(view.pages.failed).toBe(false);
+    view.pages.dispose();
+  });
+
+  it("resets the restart budget when retrying a failed refill by hand", async () => {
+    const view = listing();
+    await view.answer(page([item, "tsk_kept"]));
+    view.pages.invalidate();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await view.answer(page([item], "tail"));
+      const tail = await view.next();
+      view.pages.applyBoardEvent(update(item));
+      tail.reply.resolve({ cursor: "board.10", items: [card("obsolete")] });
+      await tail.reply.promise;
+    }
+    await view.answer(page([item], "tail"));
+    const failed = await view.next();
+    failed.reply.reject(Error("refill failed"));
+    await failed.reply.promise.catch(() => undefined);
+
+    view.pages.retry();
+    const retry = await view.next();
+    expect(retry.params).toMatchObject({ after: "tail" });
+    view.pages.applyBoardEvent(update(item));
+    retry.reply.resolve({ cursor: "board.10", items: [card("obsolete")] });
+    await retry.reply.promise;
+    expect(view.ids()).toEqual([item, "tsk_kept"]);
+    const fresh = await view.next();
+    expect(fresh.params).toEqual(query);
+    fresh.reply.resolve({ ...page(["tsk_kept"]), cursor: "board.10" });
+    await fresh.reply.promise;
+    expect(view.ids()).toEqual(["tsk_kept"]);
+    view.pages.dispose();
+  });
+
   it("refills 250 favorites after a move but yields to Load more after two interrupted restarts", async () => {
     const view = listing();
     const ids = Array.from({ length: 250 }, (_, index) => `tsk_${index}`);
