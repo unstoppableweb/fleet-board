@@ -686,7 +686,7 @@ If the reply does not arrive after an upload request goes out, `attach add` exit
 The upload error has `retryable: true` only if you supplied an idempotency key.
 A batch of files exits with the code of its first failure: read each `failed[].error` before you retry.
 
-If the daemon reports `delivery probe did not finish in time`, the probe may have reached the recipient.
+If the daemon reports `delivery probe did not finish in time` or `delivery worker stopped` after a probe, the probe may have reached the recipient.
 The error has `details.outcome: "unknown"` and `retryable: false`, and the command exits **9**.
 Check the recipient before you send another probe.
 
