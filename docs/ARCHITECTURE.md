@@ -3392,9 +3392,10 @@ generation right before they send:
   is in process: the credential decision covers the return of the
   serialized response or the transfer of a chunk into its body frame.
   Every local reply keeps the immediate last check above.
-- **First-run mutation replies.** The reply of an RPC mutation or an
-  upload that commits (not a replay) gets its last check in the request
-  guard too, after the guard's awaits. The check compares `started` with
+- **First-run mutation replies.** The reply of an RPC mutation, a local
+  `/mcp` tool mutation or an upload that commits (not a replay) gets its
+  last check in the request guard too, after the guard's awaits. The check
+  compares `started` with
   the generation at the request's own commit, not with one noted before
   the dispatch: the writer reads `started` right after each batch commits
   (a redacting job runs alone in its batch, so the value is exact), and the
@@ -3445,7 +3446,7 @@ generation right before they send:
   `register_agent` and `rotate_agent_token` (a withheld new token would
   lock the agent out), `update_agent`, `disable_agent`,
   `repoint_fleet_channel`, `set_settings`, `mark_read` and
-  `ack_inbox_hook`. Local first-run `/mcp` tool replies are also exempt.
+  `ack_inbox_hook`.
 - **`/mcp` JSON reply.** Each backend read notes `finished` before it runs,
   and the reply keeps the oldest note of the reads that hold its data. A
   reply that holds no stored data (a wait's timeout result, `tools/list`, a
@@ -3484,10 +3485,12 @@ generation right before they send:
   Discovery and early errors need only the credential decision. HTTP 401
   includes the bearer challenge.
   Locally, every JSON reply (a `tools/call` or `events/poll` result, a
-  tool error, `tools/list`) gets the last check, except a
-  reply whose call ran a first-run mutation or a mutation that failed (a
-  failed mutation can follow its commit), which gets no last check: a
-  committed write does not get a retryable error (the open paths below).
+  tool error, `tools/list`) gets the last check, except
+  a reply whose call ran a mutation that failed (a failed mutation can follow
+  its commit) or an unchecked first-run write (above), which gets no last
+  check: a committed write does not get a retryable error (the open paths
+  below). A call with a committed first-run write gets the first-run mutation
+  check (above).
   The request guard runs it after its own awaits (the unread count),
   with no await after it and no wait at the credential lock: it checks the
   unknown count, the revocation flag, the credential's expiry and
@@ -3623,9 +3626,8 @@ starts after a delete commits holds no removed text. Each write or frame
 starts only after a passing check; the next check applies to the later
 bytes. A follow-up change closes these open paths:
 
-- **First-run local `/mcp` mutation replies.** The reply of a local `/mcp`
-  `tools/call` whose call ran a first-run mutation has no last check (the
-  RPC and upload replies have one, above).
+- **Failed local `/mcp` mutation replies.** The reply of a local `/mcp`
+  `tools/call` whose mutation failed has no last check.
 - **An open local download after a revocation.** A local download body that already
   streams checks only `started` at each chunk: a revocation of the
   caller's credential does not end it. An attachment delete without a
@@ -7319,9 +7321,9 @@ its 250 ms budget is left out of that reply).
   at the reply's last check; a change pending at that local check is
   HTTP 503, retryable, after an expiry or a confirmed revocation (401) and
   after the read-first answer of a keyed replay whose stored result a
-  delete removed (§5); a local first-run write has no last check, so its
+  delete removed (§5); a local write that fails has no last check, so its
   transaction's refusal of a revoked token stays an `unauthorized` tool
-  error at HTTP 200, an open path of §5; a hosted first-run write that
+  error at HTTP 200; a hosted first-run write that
   returns board data gets the release decision of §5. A confirmed
   revocation or expiry is HTTP 401 first. Otherwise a decision that fails
   is the read-first answer, and for a first run of `board_inbox_read` the
@@ -7398,9 +7400,9 @@ its 250 ms budget is left out of that reply).
   retryable: see §5, "Comment deletes", the HTTP RPC reply). Hosted
   replies use the bounded decision in §5. Locally, a read is
   re-checked with `still_valid` before it is answered, as RPC reads are,
-  and every JSON reply that ran no first-run write gets the request
-  guard's last check, which never waits for a credential change (§5, the
-  `/mcp` JSON reply). A `notifications/cancelled` answers `202` when
+  and every JSON reply, except that of a failed or unchecked write, gets the
+  request guard's last check, which never waits for a credential change (§5,
+  the `/mcp` JSON reply). A `notifications/cancelled` answers `202` when
   the daemon accepts it; during a credential change it answers the retryable
   `unavailable` (HTTP 503) at once unless a higher answer applies, and it
   waits at most 100 ms
