@@ -3160,6 +3160,46 @@ pub fn lock_check_requires_the_backend_start(new: NewFixture<'_>) -> TestResult 
     Ok(())
 }
 
+/// The writer check counts a lock only in the database of the writer.
+pub fn lock_check_ignores_a_lock_in_another_database(new: NewFixture<'_>) -> TestResult {
+    use crate::{TlsMode, connect::Connector, lock::WorkspaceLock};
+
+    let workspace = new()?;
+    let name = format!("{}_db", workspace.schema);
+    let mut admin = workspace.admin.connect(NoTls)?;
+    admin.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))?;
+    let mut other = workspace.runtime.clone();
+    other.dbname(&name);
+    let connector = Connector::new(TlsMode::Disable, None)?;
+    let lock = WorkspaceLock::take(
+        &other,
+        &connector,
+        &workspace.schema,
+        Duration::from_secs(60),
+        None,
+    )?;
+    let store = PgStore::open_with_fence(
+        &workspace.runtime,
+        NoTls,
+        &workspace.schema,
+        None,
+        lock.fence().clone(),
+    )?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(register_typed(&store, "other-database"));
+    assert!(
+        matches!(&result, Err(StoreError::Unavailable(text)) if text == FENCED),
+        "expected FENCED, got {result:?}"
+    );
+    assert_eq!(agent_count(&workspace)?, 0, "the write committed");
+    drop(store);
+    rt.block_on(lock.release());
+    admin.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))?;
+    Ok(())
+}
+
 /// A lock check that fails with a database error trips the fence and
 /// returns `FENCED`, which no retry runs again. The write rolls back,
 /// the arm gets one message and the next write is refused with no wait.
@@ -3171,8 +3211,25 @@ pub fn lock_check_error_trips_fence_and_refuses_next_write(new: NewFixture<'_>) 
     s.lock.attach_arm(arm_tx);
     let fence = s.store.test_fence();
     fence.arm_probe_failure();
+    // While the discovery guard is held, the trip of the writer waits.
+    let discovery = s.lock.discovery_guard();
+    let held = discovery
+        .lock()
+        .map_err(|_| "the discovery guard is poisoned")?;
+    let store_th = Arc::clone(&s.store);
+    let mut write =
+        s.rt.spawn(async move { register_typed(&*store_th, "probe-err").await });
+    let early =
+        s.rt.block_on(async { tokio::time::timeout(Duration::from_millis(500), &mut write).await });
+    assert!(
+        early.is_err(),
+        "the write did not wait for the discovery guard"
+    );
+    assert!(!fence.is_tripped(), "the fence tripped under a held guard");
+    drop(held);
     let err =
-        s.rt.block_on(register_typed(&*s.store, "probe-err"))
+        s.rt.block_on(write)
+            .map_err(|_| "writer task panicked")?
             .err()
             .ok_or("the write should fail")?;
     assert!(
