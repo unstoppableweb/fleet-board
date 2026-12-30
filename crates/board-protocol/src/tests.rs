@@ -4773,6 +4773,7 @@ fn request_mutation_classification_is_consistent() {
         "create_item",
         "favorite",
         "unfavorite",
+        "set_board_order",
         "update_item",
         "move_item",
         "move_item_board",
