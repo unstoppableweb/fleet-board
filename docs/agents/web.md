@@ -3363,8 +3363,9 @@ decisions:
   collapsed category groups are saved separately in `localStorage`
   (`board.view.unified`). Route, filters, server paging (`Load more` / `Retry`
   per category group) and the item opener stay outside the layout switch; an
-  open peek stays open across layout switches, and closing a peek reveals or
-  restores focus to the matching row or to the active layout control. List rows
+  open peek stays open across layout switches. On close, focus stays on another
+  control if it is still on the page. Otherwise Unified reveals or restores
+  focus to the matching row or to the active layout control. List rows
   show the board chip, owning-board labels and owning status note when it
   differs from the category title (kept visible and truncated below 768 px),
   filter their links through `egressText`, and disable drag.

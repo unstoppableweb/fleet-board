@@ -203,7 +203,9 @@ view.
 ## Item panel
 
 The panel opens beside the columns and keeps them visible. Esc, Close or
-Back closes it and puts focus back on the card. Order, top to bottom:
+Back closes it. Focus stays on a control outside the panel while that
+control is still on the page. Otherwise focus returns to the card. Order,
+top to bottom:
 
 1. **Header**: the ref in mono, the title (`--text-xl`, 450, wraps in
    full), the panel's actions at the end ([buttons](buttons.md)), Close
