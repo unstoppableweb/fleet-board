@@ -295,6 +295,14 @@ pub(super) fn mark(
         .map(|row| decode::<Message>(col(row, 0)?))
         .collect::<Result<Vec<_>>>()?
     };
+    mark_messages(m, agent, messages)
+}
+
+fn mark_messages(
+    m: &mut Mutation<'_, '_>,
+    agent: AgentId,
+    messages: Vec<Message>,
+) -> Result<Vec<MessageId>> {
     let mut changed = Vec::new();
     for mut message in messages {
         if message.read_at.is_some() {

@@ -467,6 +467,14 @@ pub(crate) fn mark(m: &mut Mutation<'_>, ids: Option<Vec<MessageId>>) -> Result<
             vec![agent.to_string().into()],
         )?
     };
+    mark_messages(m, agent, messages)
+}
+
+fn mark_messages(
+    m: &mut Mutation<'_>,
+    agent: AgentId,
+    messages: Vec<Message>,
+) -> Result<Vec<MessageId>> {
     let mut changed = Vec::new();
     for mut message in messages {
         if message.read_at.is_some() {
@@ -483,6 +491,9 @@ pub(crate) fn mark(m: &mut Mutation<'_>, ids: Option<Vec<MessageId>>) -> Result<
             clear_overflow(m.conn, agent)?;
         }
         changed.push(message.id);
+    }
+    if changed.is_empty() {
+        return Ok(changed);
     }
     m.conn
         .execute(
