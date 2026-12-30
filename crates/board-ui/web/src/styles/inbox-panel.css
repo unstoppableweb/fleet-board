@@ -93,7 +93,7 @@
 .inbox-subject-ref > .entity-icon { margin-right: var(--space-tight); }
 
 .inbox-subject-ref > span {
-  max-width: 8ch;
+  max-width: 14ch;
 }
 
 .inbox-subject-ref > span,
