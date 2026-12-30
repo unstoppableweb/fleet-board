@@ -592,9 +592,10 @@ check finds a schema or permission error, boardd reports that error.
 To upgrade, stop boardd and run `boardd migrate` as the owner. Apply the
 [runtime table grants](#runtime-table-grants) as the owner, then start the
 new boardd. Boardd exits with code 4 if the schema is at a different version.
-Never migrate down. On Linux, a PostgreSQL start disables core dumps and
-blocks same-user debugger attachment before it checks for session variables.
-`exec` resets the flag. Boardd sets it again at entry to `main`. macOS has no such switch.
+Never migrate down. On Linux, a PostgreSQL start and `boardd migrate` make the
+process non-dumpable as their first step: it writes no core dump, and another
+process of the same user gets no debugger access to it. `exec` resets this flag.
+Boardd sets it again at entry to `main`. macOS has no such switch.
 Use the URL file on both systems. On macOS, keep the URL out of the plist
 (see [`macos-launchd.md`](macos-launchd.md)).
 

@@ -1276,7 +1276,7 @@ async fn postgres_is_non_dumpable_at_the_restart() -> TestResult {
     // through the exit code, before Linux resets it for the new image.
     std::fs::write(
         &source,
-        r#"
+        "
 #include <sys/prctl.h>
 #include <unistd.h>
 
@@ -1285,7 +1285,7 @@ int execvp(const char *file, char *const argv[]) {
     (void)argv;
     _exit(40 + prctl(PR_GET_DUMPABLE, 0L, 0L, 0L, 0L));
 }
-"#,
+",
     )?;
     let mut compiler = Command::new("cc");
     compiler
@@ -1307,17 +1307,16 @@ int execvp(const char *file, char *const argv[]) {
         let mut command = migrate_command(home.path());
         command
             .args(args)
-            .args([
-                "--http-addr",
-                "127.0.0.1:0",
-                "--database-schema",
-                "workspace",
-            ])
+            .args(["--database-schema", "workspace"])
             .env("BOARD_STORE", store)
             .env("BOARD_DATABASE_URL", "sentinel-url")
             .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
             .env("FLEET_RESTART_TEST", "sentinel-session")
             .env("LD_PRELOAD", &library);
+        // `migrate` has no HTTP option.
+        if args != ["migrate"] {
+            command.args(["--http-addr", "127.0.0.1:0"]);
+        }
         assert_eq!(finished(command).await?.0, Some(code), "case {row}");
     }
     Ok(())
