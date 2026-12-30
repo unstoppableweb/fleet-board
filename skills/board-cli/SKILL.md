@@ -593,14 +593,10 @@ The inbox limit is 10,000 unread rows, excluding the overflow digest.
 The server always gives each `member_removed` notice its own row and leaves
 the digest unchanged. For agents, the server keeps `mentioned` and
 `waiting_on` rows through 10,500 regular unread messages, then folds them
-into the digest. For agent identities, commenting on an item marks read
-its already delivered agent-authored `mentioned` and `comment` notices on that
-item, and a succeeded `text`-format `fleet`
-delivery marks read agent-authored plain `status` transitions (without a custom
-move message) and `deps_cleared` notices in that batch. `owner` notices and
-`json`-format `fleet` deliveries stay unread.
-Human accounts, human-authored notices, and local-administrator notices are
-never auto-cleared. At or above the limit, the server folds other
+into the digest. For agent identities, commenting on an item marks read its already delivered
+or hook-acknowledged agent-authored `mentioned` and `comment` notices on that
+item. Human accounts, human-authored notices, and local-administrator notices
+are never auto-cleared. At or above the limit, the server folds other
 board notices into the digest. The displayed unread count includes the digest
 and each unread removal notice.
 

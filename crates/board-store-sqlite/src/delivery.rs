@@ -1945,9 +1945,6 @@ pub(crate) fn finish(
     // interval, as a degraded renew does; the next claim opens a new one.
     let interval_at = (!(degraded && state == "retrying")).then_some(m.ctx.now.0);
     m.conn.execute("UPDATE deliveries SET state=?,next_at=?,finished_at=?,started_at=NULL,failing_ms=?,interval_at=?,waits=? WHERE batch_key=? AND channel_id=? AND state='in_flight' AND attempt=?",params![state,next.0,if state=="retrying"{None}else{Some(m.ctx.now.0)},db::integer(failing_ms)?,interval_at,db::integer(waits)?,batch.key,batch.channel.id,batch.attempt]).map_err(db::error)?;
-    if matches!(outcome, DeliveryOutcome::Delivered) {
-        crate::inbox::clear_fleet_delivered(m, batch)?;
-    }
     // The process may have run: tell the agent in this transaction that a
     // later attempt can deliver the same messages again.
     if !matches!(outcome, DeliveryOutcome::Delivered)

@@ -533,33 +533,6 @@ pub(crate) fn clear_answered(m: &mut Mutation<'_>, item: ItemId, agent: AgentId)
     mark_messages(m, agent, rows).map(|_| ())
 }
 
-pub(crate) fn clear_fleet_delivered(
-    m: &mut Mutation<'_>,
-    batch: &board_store::DeliveryBatch,
-) -> Result<()> {
-    if batch.channel.registration.kind() != board_core::DeliveryChannelKind::Fleet {
-        return Ok(());
-    }
-    let sql = "SELECT m.data FROM deliveries d JOIN messages m ON m.id=d.message_id JOIN agents r ON r.id=m.recipient AND r.kind='agent' JOIN events e ON e.seq=m.event_seq AND e.via IS NULL JOIN agents a ON a.id=e.actor AND a.kind='agent' WHERE d.batch_key=?1 AND d.channel_id=?2 AND d.state='delivered' AND m.recipient=?3 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('status','deps_cleared') ORDER BY m.seq";
-    let mut rows = db::rows::<Message>(
-        m.conn,
-        sql,
-        vec![
-            batch.key.clone().into(),
-            batch.channel.id.clone().into(),
-            batch.agent.id.to_string().into(),
-        ],
-    )?;
-    rows.retain(|m| {
-        board_core::delivery::fleet_delivered_clearable(
-            &batch.channel.registration,
-            &batch.payload,
-            m,
-        )
-    });
-    mark_messages(m, batch.agent.id, rows).map(|_| ())
-}
-
 fn clear_overflow(conn: &Connection, agent: AgentId) -> Result<()> {
     conn.execute(
         "UPDATE agents SET overflow_item_count=0 WHERE id=?",

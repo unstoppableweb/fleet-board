@@ -1500,14 +1500,7 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   (push delivery succeeded or hook acknowledged) before the comment. Notices by
   a human, notices from local-administrator actions (including
   `via=local_admin`), undelivered notices, and failed or unknown deliveries
-  stay unread. Likewise,
-  a succeeded `fleet` channel delivery in `text` format marks read
-  agent-authored plain `status` notices (when the rendered line carries the
-  item reference and transition with no custom move message) and `deps_cleared`
-  notices (when the line carries the item reference and title). `owner`
-  notices, custom-message `status` notices, `json`-format `fleet` deliveries,
-  direct messages, mentions, comments, waits, removals, human-authored
-  notices, and local-administrator notices stay unread.
+  stay unread.
 - **Retention.** Read messages are deleted once they have been read for
   longer than `inbox.read_retention`: default 7 days, configurable with
   `set_settings` (daemon-wide; 1 hour to 365 days, carried on the wire as
@@ -7407,17 +7400,13 @@ almost everywhere, but they only fire while the agent is working. So
 delivery is layered, and every layer is optional except the first.
 
 **1. The inbox is the source of truth.** A message is durable and stays
-unread until read, with two automatic-read cases for `agent` identities
-(§3, "Read state"): commenting on an item (`add_comment` or `answer_wait`)
-marks read already shown agent-authored `mentioned` and `comment` notices on
-that item, and a succeeded `text`-format `fleet` delivery marks read
-agent-authored plain `status` transitions (without a custom move message) and
-`deps_cleared` notices whose rendered line carries the change. Human accounts,
+unread until read, except when an `agent` comments on an item (`add_comment` or
+`answer_wait`), which marks read already shown agent-authored `mentioned` and
+`comment` notices on that item (section 3, "Read state"). Human accounts,
 human-authored notices, local-administrator notices (`via=local_admin`),
-`owner` notices, custom-message `status` notices, `json`-format `fleet`
-deliveries, direct messages, waits, removals, and failed or unknown deliveries
-stay unread. Delivery is at least once, receivers deduplicate by message id,
-and a failed delivery never loses a message.
+undelivered notices, and failed or unknown deliveries stay unread. Delivery
+only *notifies* about unread messages, at least once, receivers deduplicate by
+message id, and a failed delivery never loses a message.
 
 **2. Baseline, always on:**
 - the private inbox stream (§5): `board inbox watch` (SSE, resumable), whose
