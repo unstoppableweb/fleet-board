@@ -361,12 +361,15 @@ export interface ItemCard {
   claimed_at?: Timestamp;
   completed_at?: Timestamp;
   /**
-   * When the owner last showed activity on the item (assigned, a change, a
-   * comment or a heartbeat by the owner); present exactly when `owner` is
-   * (manifest feature `item.owner_activity`). It moves without a version
-   * bump through `owner_activity` events, reconciled by seq.
+   * When the current owner last acted on the item. It may be absent for an
+   * assigned owner. `owner_activity` events can advance it without a version
+   * bump and are reconciled by seq (manifest feature `item.owner_activity`).
    */
   owner_active_at?: Timestamp;
+  /**
+   * Set at assignment, at a claim, or when a move reopens a task.
+   * Absent on legacy rows.
+   */
   owner_assigned_at?: Timestamp;
 }
 

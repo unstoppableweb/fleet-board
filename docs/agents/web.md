@@ -348,8 +348,8 @@ unified view (`UnifiedView.tsx` with `store/unified.ts`, loaded on
 `#/unified`; the switcher's entry, the route and the card's board chip and
 status note stay in the entry), the
 create form (`CreateItemForm.tsx`, loaded on "New task"/"New project", a
-column's "+" or `c`; the buttons, the shortcut and the controller's
-`createItem` stay in the entry), the
+column's "+" or `c`; the buttons and shortcut stay in the entry, and the
+form loads `createItem` from `store/boardWrites.ts`), the
 board activity panel
 (`BoardActivity.tsx` with `store/activity.ts`), the description revision
 diff (`RevisionDiff.tsx` with `diff.ts`), the "Waiting on you" list
@@ -2595,7 +2595,8 @@ left and one section at a time, each with its own address.
   links to General from another view. The picker and its CSS load when it
   opens. General shows the board mark beside the picker. A valid pick
   previews the draft there and in the header. The mark in General has a
-  "Not saved" label during the draft. Cancel restores the saved appearance.
+  "Not saved" label during the draft. "Discard icon and color edits" restores
+  the saved appearance.
   Escape and outside presses close the picker and keep the draft.
   General's Save and leave check handle saving and discarding. Save checks
   the daemon's manifest before sending the changed fields with `if_appearance` through
