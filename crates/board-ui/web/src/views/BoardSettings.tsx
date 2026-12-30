@@ -196,6 +196,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   const [anchor, setAnchor] = createSignal<HTMLElement>();
   const [hexError, setHexError] = createSignal(false);
   let appearanceTrigger: HTMLButtonElement;
+  let saveButton: HTMLButtonElement;
   const offered = canSetAppearance(props.client.manifest?.features);
   const { store } = ctx;
   const readyToSave = () => {
@@ -242,7 +243,8 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     // The picker is portaled outside the settings form's edit listeners.
     noteEdit();
     setSaved(false);
-    setDraft(sameAppearance(current, { ...current, ...next }) ? undefined : { base: edit?.base ?? current, patch: next });
+    const preview = setDraft(sameAppearance(current, { ...current, ...next }) ? undefined : { base: edit?.base ?? current, patch: next });
+    return () => { if (draft() === preview && !ctx.lost()) setDraft(edit); };
   };
   const held = (): "any" | "owner" => (props.board().move_policy === "owner" ? "owner" : "any");
   const heldScale = (): Scale => scaleOf(props.board().estimate_scale) as Scale;
@@ -409,6 +411,12 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
                 {(opener) => {
                   const events = new AbortController();
                   const { signal } = events;
+                  document.addEventListener("pointerdown", (event) => {
+                    if (saveButton?.disabled && event.target instanceof Node && saveButton.contains(event.target)) {
+                      event.preventDefault();
+                      event.stopImmediatePropagation();
+                    }
+                  }, { capture: true, signal });
                   document.addEventListener("focusin", ({ target }) => {
                     if (target instanceof Element && target !== opener && !target.closest(".appearance-picker,.lazy-error")) closePicker();
                   }, { signal });
@@ -441,16 +449,21 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
             <span class="spacer" />
             <Show when={!conflict()} fallback={<>
               <Button size="sm" disabled={busy()} onClick={discardAppearance}>Use current</Button>
-              <Button variant="primary" size="sm" disabled={!canOpen()} onClick={() => save(true)}>Save mine</Button>
+              <Button ref={(el) => { saveButton = el; }} variant="primary" size="sm" disabled={hexError() || !canOpen()} onClick={() => save(true)}>Save mine</Button>
             </>}>
               <Show when={draft()}>
                 <Button size="sm" disabled={busy()} onClick={() => { discardAppearance(); appearanceTrigger?.focus(); }}>Cancel</Button>
               </Show>
-              <Button variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || hexError() || !readyToSave() || !dirty()}>
+              <Button ref={(el) => { saveButton = el; }} variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || hexError() || !readyToSave() || !dirty()}>
                 {busy() ? "Saving…" : "Save"}
               </Button>
             </Show>
           </div>
+        </Show>
+        <Show when={error() !== null && !confirming()}>
+          <p class="notice error" role="alert" data-testid="general-error">
+            {redactText(error() ?? "")}
+          </p>
         </Show>
       </form>
       <div class="settings-group" data-testid="general-slug">
@@ -472,11 +485,6 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
           </Show>
         </div>
       </div>
-      <Show when={error() !== null && !confirming()}>
-        <p class="notice error" role="alert" data-testid="general-error">
-          {redactText(error() ?? "")}
-        </p>
-      </Show>
       <Show when={confirming()}>
         <Confirm
           title={`Rename the slug to “${newSlug()}”?`}

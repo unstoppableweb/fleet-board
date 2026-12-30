@@ -15,7 +15,7 @@ interface Props {
   placement?: PopoverProps["placement"];
   fallback: string;
   busy: boolean;
-  onPick(patch: Appearance): void;
+  onPick(patch: Appearance): (() => void) | undefined;
   onClose(): void;
   onInvalid(bad: boolean): void;
 }
@@ -74,12 +74,14 @@ export default function IconColorPicker(props: Props): JSX.Element {
   createEffect(() => { props.onInvalid(custom() && invalid()); onCleanup(() => props.onInvalid(false)); });
   const hsv = () => plane() ?? toHSV(color() ?? fallbackColor);
 
+  let undoHex: (() => void) | undefined;
   const selectColor = (text?: string) => {
+    undoHex = undefined;
     setHex(text);
     const color = parseHex(text ?? "");
     if (text !== undefined && !color) return;
     setPlane(undefined);
-    props.onPick(text === undefined ? { icon: undefined, color } : { color });
+    return props.onPick(text === undefined ? { icon: undefined, color } : { color });
   };
   const selectHSV = (value: HSV) => {
     if (props.busy) return;
@@ -155,7 +157,13 @@ export default function IconColorPicker(props: Props): JSX.Element {
             onInput={(event) => selectHSV([event.currentTarget.valueAsNumber, hsv()[1], hsv()[2]])} /></label>
           <label>Hex
             <input class="editor" value={hex() ?? color() ?? fallbackColor} readOnly={props.busy} aria-invalid={invalid()} aria-describedby={invalid() ? "appearance-invalid" : undefined}
-              onInput={(event) => { const v = event.currentTarget.value; v.trim().length === 7 ? selectColor(v) : setHex(v); }} onChange={(event) => selectColor(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") selectColor(event.currentTarget.value); }} />
+              onInput={(event) => {
+                const value = event.currentTarget.value;
+                undoHex?.();
+                undoHex = undefined;
+                if (value.trim().length === 7) undoHex = selectColor(value);
+                else setHex(value);
+              }} onChange={(event) => selectColor(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") selectColor(event.currentTarget.value); }} />
           </label>
           <Show when={invalid()}><p id="appearance-invalid" class="notice error" role="alert">Enter a color like #3976cb.</p></Show>
         </div>
