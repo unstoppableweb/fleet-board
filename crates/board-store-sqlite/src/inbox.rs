@@ -549,7 +549,7 @@ fn mark_messages(
 }
 
 pub(crate) fn clear_answered(m: &mut Mutation<'_>, item: ItemId, agent: AgentId) -> Result<()> {
-    let sql = "SELECT m.data FROM messages m JOIN agents r ON r.id=m.recipient AND r.kind='agent' AND r.unread_count>0 JOIN events e ON e.seq=m.event_seq JOIN agents a ON a.id=e.actor AND a.kind='agent' WHERE m.recipient=?1 AND m.item=?2 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('mentioned','comment') AND (EXISTS(SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.state='delivered') OR EXISTS(SELECT 1 FROM hook_cursors h WHERE h.agent=m.recipient AND m.inbox_seq>0 AND h.seq>=m.inbox_seq)) ORDER BY m.seq";
+    let sql = "SELECT m.data FROM messages m JOIN agents r ON r.id=m.recipient AND r.kind='agent' AND r.unread_count>0 JOIN events e ON e.seq=m.event_seq AND e.via IS NULL JOIN agents a ON a.id=e.actor AND a.kind='agent' WHERE m.recipient=?1 AND m.item=?2 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('mentioned','comment') AND (EXISTS(SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.state='delivered') OR EXISTS(SELECT 1 FROM hook_cursors h WHERE h.agent=m.recipient AND m.inbox_seq>0 AND h.seq>=m.inbox_seq)) ORDER BY m.seq";
     let rows = db::rows::<Message>(
         m.conn,
         sql,
@@ -832,16 +832,18 @@ pub(crate) fn prune(
         deleted_board_grants: Vec::new(),
         blocker_boards: BTreeMap::new(),
     };
+    let day_start = now.0 - now.0.rem_euclid(86_400_000);
     loop {
         let mut statement = conn
             .prepare(
-                "SELECT recipient,id FROM messages WHERE read_at<? ORDER BY read_at LIMIT 1000",
+                "SELECT recipient,id FROM messages WHERE read_at<?1 AND (read_at<?2 OR json_extract(data,'$.cleared_by_answer') IS NOT 1) ORDER BY read_at LIMIT 1000",
             )
             .map_err(db::error)?;
         let rows = statement
-            .query_map([now.0.saturating_sub(retention_ms)], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map(
+                params![now.0.saturating_sub(retention_ms), day_start],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
             .map_err(db::error)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db::error)?;

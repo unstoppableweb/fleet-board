@@ -8642,8 +8642,7 @@ pub async fn wait_target_expired_delivery_contract(store: Arc<dyn Store>) -> Cas
     Ok(())
 }
 
-/// Auto-read on answering comments (and, in the next commit, succeeded fleet
-/// deliveries), including the race where a mention arrives between delivery and comment.
+/// Answered comments and succeeded fleet deliveries clear eligible notices.
 pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
     use crate::{ChannelExclusion, DeliveryOutcome as Out};
     use board_core::{
@@ -8729,10 +8728,24 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     drain(20, Out::Delivered, None).await?;
 
-    // Rule 1 + Race: delivered agent comment/mention clear on answer; mention arriving
-    // between last delivery and comment stays unread; human mention never auto-clears.
+    // Rule 1: delivered agent comment/mention clear on answer; mention arriving
+    // between last delivery and comment stays unread; human and local_admin stay unread.
     say(&peer, t1.id, "progress").await?;
     say(&peer, t1.id, "hey @worker-agent").await?;
+    let on_behalf = WriteCtx {
+        actor: ActorRef::LocalAdminOnBehalfOf {
+            agent: peer
+                .actor
+                .as_agent()
+                .cloned()
+                .ok_or_else(|| StoreError::Internal("no peer".into()))?,
+        },
+        now: Timestamp(25),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    say(&on_behalf, t1.id, "admin-attr @worker-agent").await?;
     assert!(drain(30, Out::Delivered, None).await? >= 1);
     let peer2 = context_as(store.as_ref(), "peer-two", 31).await?;
     store.join_board(&peer2, board.board.id).await?;
@@ -8767,8 +8780,12 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
     };
     say(&w60, t1.id, "answering again").await?;
     assert_eq!(
-        (clr(w_id).await?, cnt(w_id, Topic::Mentioned).await?),
-        (3, 1)
+        (
+            clr(w_id).await?,
+            cnt(w_id, Topic::Mentioned).await?,
+            cnt(w_id, Topic::Comment).await?,
+        ),
+        (3, 1, 1)
     );
 
     // Rule 1: failed/unknown delivery clears nothing; unacked hook stays; acked hook clears.
@@ -8888,5 +8905,21 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
     mv(&peer, t3.id, active).await?;
     assert!(drain(300, Out::Dead, None).await? >= 1);
     assert_eq!(cnt(w_id, Topic::Status).await?, 1);
+    // Rule 1 retention: 1h prune keeps answered-today rows until UTC day ends.
+    let mut sp = board_core::SettingsPatch::default();
+    sp.inbox.read_retention = Some(3600);
+    store.set_settings(&admin, sp).await?;
+    let w_later = WriteCtx {
+        now: Timestamp(4_000_000),
+        ..worker.clone()
+    };
+    store.mark_read(&w_later, None).await?;
+    assert_eq!(clr(w_id).await?, before);
+    let w_next = WriteCtx {
+        now: Timestamp(90_000_000),
+        ..worker.clone()
+    };
+    store.mark_read(&w_next, None).await?;
+    assert_eq!(clr(w_id).await?, 0);
     Ok(())
 }

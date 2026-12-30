@@ -344,7 +344,7 @@ fn mark_messages(
 }
 
 pub(super) fn clear_answered(m: &mut Mutation<'_, '_>, item: ItemId, agent: AgentId) -> Result<()> {
-    let sql = "SELECT m.data FROM @.messages m JOIN @.agents r ON r.id=m.recipient AND r.kind='agent' AND r.unread_count>0 JOIN @.events e ON e.seq=m.event_seq JOIN @.agents a ON a.id=e.actor AND a.kind='agent' WHERE m.recipient=$1 AND m.item=$2 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('mentioned','comment') AND (EXISTS(SELECT 1 FROM @.deliveries d WHERE d.message_id=m.id AND d.state='delivered') OR EXISTS(SELECT 1 FROM @.hook_cursors h WHERE h.agent=m.recipient AND m.inbox_seq>0 AND h.seq>=m.inbox_seq)) ORDER BY m.seq";
+    let sql = "SELECT m.data FROM @.messages m JOIN @.agents r ON r.id=m.recipient AND r.kind='agent' AND r.unread_count>0 JOIN @.events e ON e.seq=m.event_seq AND e.via IS NULL JOIN @.agents a ON a.id=e.actor AND a.kind='agent' WHERE m.recipient=$1 AND m.item=$2 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('mentioned','comment') AND (EXISTS(SELECT 1 FROM @.deliveries d WHERE d.message_id=m.id AND d.state='delivered') OR EXISTS(SELECT 1 FROM @.hook_cursors h WHERE h.agent=m.recipient AND m.inbox_seq>0 AND h.seq>=m.inbox_seq)) ORDER BY m.seq";
     let rows =
         m.c.datas::<Message>(sql, &[&agent.to_string(), &item.to_string()])?;
     mark_messages(m, agent, rows, true).map(|_| ())
@@ -783,12 +783,14 @@ pub(super) fn prune(m: &mut Mutation<'_, '_>) -> Result<()> {
         .saturating_mul(1000);
     let ts = m.ctx.now.0;
     let horizon = ts.saturating_sub(retention_ms);
+    let day_start = ts - ts.rem_euclid(86_400_000);
     loop {
         let select_rows = m.c.rows(
             "SELECT id FROM @.messages \
              WHERE read_at IS NOT NULL AND read_at < $1 \
+             AND (read_at < $2 OR (data::jsonb->>'cleared_by_answer') IS DISTINCT FROM 'true') \
              ORDER BY read_at, id LIMIT 1000",
-            &[&horizon],
+            &[&horizon, &day_start],
         )?;
         if select_rows.is_empty() {
             break;

@@ -600,7 +600,8 @@ its already delivered agent-authored `mentioned` and `comment` notices on that
 item (`board inbox list` prints `cleared by answer today` when non-zero and
 `cleared_by_answer_today` in `--json`), and a succeeded `fleet` delivery marks
 read agent-authored `status`, `owner` and `deps_cleared` notices in that batch.
-Human accounts and human-authored notices are never auto-cleared. At or above the limit, the server folds other
+Human accounts, human-authored notices, and local-administrator notices are
+never auto-cleared. At or above the limit, the server folds other
 board notices into the digest. The displayed unread count includes the digest
 and each unread removal notice.
 
