@@ -43,6 +43,18 @@ describe("board filters", () => {
     expect(sortByActivity([acted.id, legacy.id], (id) => id === acted.id ? acted : legacy)).toEqual([legacy.id, acted.id]);
   });
 
+  it("uses the renewed assignment of a reopened card for stale and activity sort", () => {
+    const owner = { id: "agt_h", name: "human" };
+    const before = card({ owner, owner_assigned_at: 10, owner_active_at: 20, status_category: "done" });
+    const reopened = card({ ...before, owner_assigned_at: 40, status_category: "active" });
+    const other = card({ id: "tsk_2", owner, owner_active_at: 30 });
+    expect(isStale(before, 10, 50)).toBe(true);
+    expect(isStale(reopened, 10, 50)).toBe(false);
+    const order = (shown: ItemCard) => sortByActivity([shown.id, other.id], (id) => id === shown.id ? shown : other);
+    expect(order(before)).toEqual([before.id, other.id]);
+    expect(order(reopened)).toEqual([other.id, reopened.id]);
+  });
+
   it("combines the PR filter with the label and project filters", () => {
     const repo = parsePrFilter("acme/api");
     expect(matchesFilters(api7, { label: "lbl_bug", project: "prj_1", pr: repo })).toBe(true);

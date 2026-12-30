@@ -97,7 +97,7 @@ where
     Fut: Future<Output = Result<(), StoreError>>,
 {
     let (_workspace, store) = workspace(new)?;
-    run(async move { Ok(case(Arc::new(store)).await?) })
+    run(async move { Ok(case(Arc::new(store.with_conformance_page_budget())).await?) })
 }
 
 pub fn board_status_contract(new: NewFixture<'_>) -> TestResult {

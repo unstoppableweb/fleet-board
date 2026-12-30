@@ -108,7 +108,8 @@ mod items {
         run: impl FnOnce(Arc<dyn Store>) -> Fut,
     ) -> TestResult {
         let workspace = workspace()?;
-        let store = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?;
+        let store = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?
+            .with_conformance_page_budget();
         let store = Arc::new(store);
         let runtime = runtime()?;
         runtime.block_on(run(store.clone()))?;
@@ -2291,7 +2292,12 @@ mod comments {
     fn member_mention_reads_have_the_page_budget() -> TestResult {
         use std::time::{Duration, Instant};
         let workspace = workspace()?;
-        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let store: Arc<dyn board_store::Store> = Arc::new(board_store_postgres::PgStore::open(
+            &workspace.runtime_config(),
+            postgres::NoTls,
+            &workspace.schema,
+            None,
+        )?);
         let runtime = runtime()?;
         let reader = runtime.block_on(async {
             let (owner, reader) = (agent(&store, "budget-owner", 105).await?, agent(&store, "budget-reader", 106).await?);

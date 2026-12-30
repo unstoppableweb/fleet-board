@@ -739,6 +739,9 @@ fn relocate(
         if let Some(parent) = t.card.parent_id {
             m.counter(parent, 0, delta)?;
         }
+        if delta == 1 && t.card.kind == ItemKind::Task {
+            t.card.owner_assigned_at = t.card.owner.as_ref().map(|_| m.ctx.now);
+        }
         t.card.status_id = status.id;
         t.card.status_changed_at = m.ctx.now;
         t.card.completed_at = if status.category == StatusCategory::Done {
@@ -3266,6 +3269,7 @@ fn move_item_board(
     };
     // A task that leaves the done category loses its duplicate relation.
     let unlinked = if !old_open && new_open {
+        detail.card.owner_assigned_at = detail.card.owner.as_ref().map(|_| m.ctx.now);
         clear_duplicate_relation(m, &mut detail, RelationChangeReason::Reopened)?
     } else {
         None
@@ -6399,6 +6403,9 @@ impl Store for SqliteStore {
                     let cleared = if s.category == StatusCategory::Done
                         && dest.category != StatusCategory::Done
                     {
+                        if t.card.kind == ItemKind::Task {
+                            refresh_owner_activity_for_actor(m, &mut t.card);
+                        }
                         clear_duplicate_relation(m, &mut t, RelationChangeReason::Reopened)?
                     } else {
                         None

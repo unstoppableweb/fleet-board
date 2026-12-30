@@ -1872,7 +1872,10 @@ fn event_envelopes() -> Vec<EventEnvelope> {
             dependency_recount_boards: Vec::new(),
         },
         EventBody::ItemMoved {
-            item: card.clone(),
+            item: ItemCard {
+                owner_assigned_at: card.claimed_at,
+                ..card.clone()
+            },
             from_status: queued_status_id(),
             reason: MoveReason::Move,
             message: Some("PR opened".parse().unwrap()),
@@ -4321,14 +4324,19 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         .as_object_mut()
         .unwrap()
         .remove("duplicate_of");
+    historical["data"]["item"]
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_assigned_at");
     let historical: EventEnvelope = serde_json::from_value(historical).unwrap();
     assert!(matches!(
         historical.body().unwrap(),
         Some(EventBody::ItemMoved {
+            item,
             reason: MoveReason::Move,
             cleared_relation: None,
             ..
-        })
+        }) if item.owner_assigned_at.is_none()
     ));
 
     let mut error_values = [

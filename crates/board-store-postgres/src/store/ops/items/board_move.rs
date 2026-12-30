@@ -345,6 +345,7 @@ pub(in crate::store) fn move_item_board(
     };
     // A task that leaves the done category loses its duplicate relation.
     let unlinked = if new_open && !old_open {
+        detail.card.owner_assigned_at = detail.card.owner.as_ref().map(|_| m.ctx.now);
         super::relations::clear_duplicate(m, &mut detail)?
     } else {
         None

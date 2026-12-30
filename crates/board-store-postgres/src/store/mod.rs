@@ -204,6 +204,8 @@ pub struct PgStore {
     readers: Arc<Pool>,
     permits: Arc<Semaphore>,
     query_permits: Arc<Semaphore>,
+    #[cfg(feature = "pg-tests")]
+    test_page_budget: Option<Duration>,
     /// Hosted mode (`Store::set_admin_grants_only`), read by each write job.
     admin_grants_only: Arc<AtomicBool>,
     /// Set on lock loss: the writer runs no more jobs.
@@ -524,6 +526,8 @@ impl PgStore {
             })),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
+            #[cfg(feature = "pg-tests")]
+            test_page_budget: None,
             admin_grants_only: Arc::new(AtomicBool::new(false)),
             fence,
             test_clock: Arc::new(AtomicI64::new(i64::MIN)),
@@ -533,6 +537,21 @@ impl PgStore {
             read_watches,
             redaction,
         })
+    }
+
+    #[cfg_attr(
+        not(feature = "pg-tests"),
+        expect(
+            clippy::unused_self,
+            reason = "Only the test build reads a per-store budget."
+        )
+    )]
+    fn page_budget(&self) -> Duration {
+        #[cfg(feature = "pg-tests")]
+        if let Some(budget) = self.test_page_budget {
+            return budget;
+        }
+        Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS)
     }
 
     /// Runs `f` in one read-only `REPEATABLE READ` transaction on a pooled
@@ -1018,6 +1037,13 @@ impl PgStore {
 
 #[cfg(feature = "pg-tests")]
 impl PgStore {
+    /// Uses the same page budget as the SQLite conformance fixture.
+    #[must_use]
+    pub fn with_conformance_page_budget(mut self) -> Self {
+        self.test_page_budget = Some(Duration::from_secs(60));
+        self
+    }
+
     /// Empties every reader slot, so the next read opens a session (tests
     /// only; call it off the runtime: a client blocks when it closes).
     pub(crate) fn forget_readers(&self) -> Result<()> {

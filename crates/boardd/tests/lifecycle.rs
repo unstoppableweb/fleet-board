@@ -1305,7 +1305,8 @@ int execvp(const char *file, char *const argv[]) {
         (&["--store=postgres"][..], "sqlite", 40),
         (&[][..], "postgres", 40),
         (&["migrate"][..], "sqlite", 40),
-        (&["--store=sqlite"][..], "sqlite", 41),
+        (&["--store=sqlite"][..], "sqlite", 40),
+        (&["--store=sqlite"][..], "no-url", 41),
     ]
     .into_iter()
     .enumerate()
@@ -1319,6 +1320,12 @@ int execvp(const char *file, char *const argv[]) {
             .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
             .env("FLEET_RESTART_TEST", "sentinel-session")
             .env("LD_PRELOAD", &library);
+        // The last row has no database URL: the flag stays unset.
+        if store == "no-url" {
+            command
+                .env("BOARD_STORE", "sqlite")
+                .env_remove("BOARD_DATABASE_URL");
+        }
         // `migrate` has no HTTP option.
         if args != ["migrate"] {
             command.args(["--http-addr", "127.0.0.1:0"]);
