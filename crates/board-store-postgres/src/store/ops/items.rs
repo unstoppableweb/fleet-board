@@ -957,6 +957,9 @@ fn relocate(
         let open = i64::from(status.category != StatusCategory::Done)
             - i64::from(is_open(&mut m.c, t.card.status_id)?);
         counters(m, &t.card, 0, open)?;
+        if open == 1 && t.card.kind == board_core::ItemKind::Task {
+            t.card.owner_assigned_at = t.card.owner.as_ref().map(|_| m.ctx.now);
+        }
         t.card.status_id = status.id;
         t.card.status_changed_at = m.ctx.now;
         t.card.completed_at = (status.category == StatusCategory::Done).then_some(m.ctx.now);
@@ -1113,6 +1116,7 @@ pub(super) fn write_rows(c: &mut Conn<'_, '_>, items: &[ItemDetail]) -> Result<(
         (vec![], vec![], vec![], vec![], vec![]);
     let (mut versions, mut updated, mut changed, mut completed) = (vec![], vec![], vec![], vec![]);
     let (mut open, mut count, mut counters) = (vec![], vec![], vec![]);
+    let (mut assigned, mut liveness) = (vec![], vec![]);
     for t in items {
         let (card, data) = stored(t)?;
         let k = &t.card;
@@ -1125,6 +1129,8 @@ pub(super) fn write_rows(c: &mut Conn<'_, '_>, items: &[ItemDetail]) -> Result<(
         updated.push(k.updated_at.0);
         changed.push(k.status_changed_at.0);
         completed.push(k.completed_at.map(|at| at.0));
+        assigned.push(k.owner_assigned_at.map(|at| at.0));
+        liveness.push(k.owner_liveness_at().map(|at| at.0));
         open.push(integer(k.open_deps.unwrap_or(0))?);
         count.push(integer(k.dep_count.unwrap_or(0))?);
         let opt = |v: Option<u64>| v.map(integer).transpose();
@@ -1142,15 +1148,16 @@ pub(super) fn write_rows(c: &mut Conn<'_, '_>, items: &[ItemDetail]) -> Result<(
     #[rustfmt::skip]
     let params: crate::store::db::Params<'_> = &[
         &ids, &statuses, &ranks, &cards, &datas, &versions, &updated, &changed, &completed, &open, &count,
-        &children, &open_children, &tasks, &open_tasks,
+        &children, &open_children, &tasks, &open_tasks, &assigned, &liveness,
     ];
     c.exec(
         "UPDATE @.items i SET status_id=u.s,rank=u.r,card=u.c,data=u.d,version=u.v,updated_at=u.u,\
          status_changed_at=u.t,completed_at=u.f,open_deps=u.o,dep_count=u.n,child_count=u.cc,\
-         open_child_count=u.oc,task_count=u.tc,open_task_count=u.ot FROM unnest($1::text[],$2::text[],\
+         open_child_count=u.oc,task_count=u.tc,open_task_count=u.ot,owner_assigned_at=u.a,\
+         owner_active_at=u.l FROM unnest($1::text[],$2::text[],\
          $3::text[],$4::text[],$5::text[],$6::int8[],$7::int8[],$8::int8[],$9::int8[],$10::int8[],\
-         $11::int8[],$12::int8[],$13::int8[],$14::int8[],$15::int8[]) \
-         AS u(id,s,r,c,d,v,u,t,f,o,n,cc,oc,tc,ot) WHERE i.id=u.id",
+         $11::int8[],$12::int8[],$13::int8[],$14::int8[],$15::int8[],$16::int8[],$17::int8[]) \
+         AS u(id,s,r,c,d,v,u,t,f,o,n,cc,oc,tc,ot,a,l) WHERE i.id=u.id",
         params,
     )?;
     Ok(())
@@ -1319,6 +1326,10 @@ pub(in crate::store) fn evacuate(
             None
         };
         if flips && t.card.kind == board_core::ItemKind::Task {
+            if reopens {
+                t.card.owner_assigned_at = t.card.owner.as_ref().map(|_| now);
+                refresh_activity(m, &mut t.card);
+            }
             sources.push((t.card.id, cleared.clone()));
         }
         bump(m, &mut t);

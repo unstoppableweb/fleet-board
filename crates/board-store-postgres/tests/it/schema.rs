@@ -1740,9 +1740,33 @@ fn owner_assignment_upgrade_preserves_legacy_activity() -> TestResult {
     drop(store);
     let mut migrator = workspace.migrator()?;
     let before = meta(&mut migrator, schema)?;
+    let step = include_str!("../../../../docs/postgres.md")
+        .split_once("### Downgrade from version 16 to version 15")
+        .and_then(|(_, after)| after.split_once("```sql\n"))
+        .and_then(|(_, after)| after.split_once("```"))
+        .ok_or("documented downgrade 16 to 15 SQL")?
+        .0
+        .replace("__workspace__", schema);
+    let body = step.trim_start().strip_prefix("BEGIN;").ok_or("BEGIN")?;
+    let set_marker = format!("UPDATE {schema}.meta SET value=$1 WHERE key=$2");
+    for (key, version) in [("postgres_schema", "17"), ("sqlite_schema", "54")] {
+        let mut tx = migrator.transaction().map_err(safe("begin marker check"))?;
+        tx.execute(&set_marker, &[&version, &key])
+            .map_err(safe("set newer marker"))?;
+        let error = tx
+            .batch_execute(body)
+            .err()
+            .ok_or("downgrade accepted a newer marker")?;
+        assert_eq!(
+            error.as_db_error().map(postgres::error::DbError::message),
+            Some("this step needs postgres_schema 16 and sqlite_schema 53")
+        );
+        tx.rollback().map_err(safe("roll back refused downgrade"))?;
+    }
+    assert_eq!(meta(&mut migrator, schema)?, before);
     migrator
-        .batch_execute(&version_fifteen_fixture_sql(schema))
-        .map_err(safe("make v15 fixture"))?;
+        .batch_execute(&step)
+        .map_err(safe("downgrade to version 15"))?;
     let upgraded = migrate(&workspace.migrator_config(), NoTls, schema)?;
     assert_eq!(upgraded.from_version, 15);
     assert_eq!(meta(&mut migrator, schema)?, before);
