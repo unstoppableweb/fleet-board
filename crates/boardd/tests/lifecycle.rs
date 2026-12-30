@@ -2311,6 +2311,227 @@ fn postgres_command(home: &Path, schema: &str, url_file: &Path) -> Command {
     command
 }
 
+fn migrate_live_workspace(
+    workspace: &mut LiveWorkspace,
+    home: &Path,
+    runtime: &tokio::runtime::Runtime,
+) -> TestResult<PathBuf> {
+    let owner_file = home.join("owner.url");
+    let runtime_file = home.join("runtime.url");
+    write_private(&owner_file, workspace.url.as_bytes())?;
+    write_private(&runtime_file, workspace.runtime_url.as_bytes())?;
+    let mut command = migrate_command(home);
+    command
+        .args(["migrate", "--database-schema", &workspace.schema])
+        .args(["--database-sslmode", "disable"])
+        .env("BOARD_DATABASE_OWNER_URL_FILE", &owner_file);
+    assert_eq!(runtime.block_on(finished(command))?.0, Some(0));
+    workspace.grant_runtime()?;
+    Ok(runtime_file)
+}
+
+#[test]
+#[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
+fn boardd_reports_postgres_start_refusals() -> TestResult {
+    let server = std::env::var("BOARD_TEST_POSTGRES_URL")
+        .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
+    let mut workspace = LiveWorkspace::new(&server)?;
+    let home = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let runtime_file = migrate_live_workspace(&mut workspace, home.path(), &runtime)?;
+    let schema = workspace.schema.as_str();
+    let start = |schema: &str, file: &Path| {
+        let mut command = postgres_command(home.path(), schema, file);
+        command.args(["--log", "info"]);
+        runtime.block_on(finished(command))
+    };
+    let check = |case, (code, stdout, stderr): (Option<i32>, String, String), expected, line| {
+        assert_eq!(code, Some(expected), "{case}: exit code");
+        assert!(stdout.is_empty(), "{case}: standard output");
+        assert!(has_line(&stderr, line), "{case}: refusal text");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains("phase=\"store_open\"")),
+            "{case}: no store open phase"
+        );
+        assert!(
+            !home.path().join("run/starting").exists(),
+            "{case}: startup record"
+        );
+        assert!(
+            !home.path().join("run/daemon.json").exists(),
+            "{case}: discovery record"
+        );
+    };
+
+    check(
+        "missing schema",
+        start(&format!("{schema}_missing"), &runtime_file)?,
+        4,
+        "boardd: the workspace schema does not exist; check --database-schema, or create it as in docs/postgres.md",
+    );
+
+    // The encoding check runs when the store opens. The lock session
+    // accepts this database.
+    let latin_file = home.path().join("latin.url");
+    let (server_url, _) = workspace
+        .runtime_url
+        .rsplit_once('/')
+        .ok_or("no database in URL")?;
+    write_private(&latin_file, format!("{server_url}/{schema}").as_bytes())?;
+    workspace.admin.batch_execute(&format!(
+        "CREATE DATABASE {schema} TEMPLATE template0 ENCODING 'LATIN1' \
+         LC_COLLATE 'C' LC_CTYPE 'C' LOCALE_PROVIDER libc"
+    ))?;
+    let result = start(schema, &latin_file);
+    workspace
+        .admin
+        .batch_execute(&format!("DROP DATABASE {schema}"))?;
+    check(
+        "database encoding",
+        result?,
+        1,
+        "boardd: the database encoding must be UTF8",
+    );
+
+    let mut blocker = workspace.admin.transaction()?;
+    blocker.batch_execute(&format!(
+        "LOCK TABLE {schema}.meta IN ACCESS EXCLUSIVE MODE"
+    ))?;
+    let result = start(schema, &runtime_file);
+    blocker.rollback()?;
+    check(
+        "lock timeout",
+        result?,
+        1,
+        "boardd: a lock wait timed out (a migration may be running); start boardd again",
+    );
+
+    workspace.admin.batch_execute(&format!(
+        "REVOKE SELECT ON {schema}.meta FROM {}",
+        workspace.runtime
+    ))?;
+    check(
+        "missing table privilege",
+        start(schema, &runtime_file)?,
+        4,
+        "boardd: the runtime role has no access to the workspace; see the grants in docs/postgres.md",
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
+fn boardd_exits_1_at_the_postgres_close_deadline() -> TestResult {
+    use std::io::Write as _;
+    use tokio::io::AsyncBufReadExt as _;
+
+    let server = std::env::var("BOARD_TEST_POSTGRES_URL")
+        .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
+    let mut workspace = LiveWorkspace::new(&server)?;
+    let home = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let runtime_file = migrate_live_workspace(&mut workspace, home.path(), &runtime)?;
+    let (mut child, mut logs, info, token) = runtime.block_on(async {
+        let mut command = postgres_command(home.path(), &workspace.schema, &runtime_file);
+        command.args(["--log", "info"]).stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let stderr = child.stderr.take().ok_or("no daemon log")?;
+        let mut logs = tokio::io::BufReader::new(stderr).lines();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(line) = logs.next_line().await? {
+                if line.contains("daemon.ready") {
+                    return Ok(());
+                }
+            }
+            Err(std::io::Error::other("no readiness line"))
+        })
+        .await??;
+        let info: DaemonInfo =
+            serde_json::from_slice(&std::fs::read(home.path().join("run/daemon.json"))?)?;
+        let agent = rpc(
+            &info.socket,
+            json!({"method":"register_agent","params":{"name":"reader","kind":"human"}}),
+        )
+        .await?;
+        let token = agent["result"]["token"].as_str().ok_or("no agent token")?;
+        TestResult::Ok((child, logs, info, token.to_owned()))
+    })?;
+
+    // The table lock blocks the read after authentication.
+    let mut blocker = checked_destination(&server)?.connect(postgres::NoTls)?;
+    let mut lock = blocker.transaction()?;
+    lock.batch_execute(&format!(
+        "LOCK TABLE {}.boards IN ACCESS EXCLUSIVE MODE",
+        workspace.schema
+    ))?;
+    let blocker_pid: i32 = lock.query_one("SELECT pg_backend_pid()", &[])?.try_get(0)?;
+    let mut stream = std::os::unix::net::UnixStream::connect(&info.socket)?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let body = r#"{"method":"list_boards","params":{}}"#;
+    write!(
+        stream,
+        "POST /api/v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )?;
+    let mut sessions = |closed: bool| -> TestResult {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let row = workspace.admin.query_one(
+                "SELECT count(*) FILTER (WHERE blocked), count(*) FILTER (WHERE NOT blocked)
+                 FROM (SELECT $1 = ANY(pg_blocking_pids(pid)) AS blocked
+                       FROM pg_stat_activity WHERE usename = $2) AS sessions",
+                &[&blocker_pid, &workspace.runtime],
+            )?;
+            let waiting: i64 = row.try_get(0)?;
+            let other: i64 = row.try_get(1)?;
+            if waiting == 1 && (!closed || other == 1) {
+                return Ok(());
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sessions: {waiting} blocked, {other} other"
+            );
+        }
+    };
+    sessions(false)?;
+
+    // The disconnected request leaves a read in PostgreSQL. On SIGTERM,
+    // close ends the other store sessions and waits for that read.
+    drop(stream);
+    runtime.block_on(async {
+        assert!(
+            Command::new("kill")
+                .arg("-TERM")
+                .arg(signal_target(&child, &info)?)
+                .status()
+                .await?
+                .success()
+        );
+        TestResult::Ok(())
+    })?;
+    sessions(true)?;
+    runtime.block_on(async {
+        assert_eq!(exited(&mut child).await?.code(), Some(1));
+        let mut close_failed = false;
+        while let Some(line) = logs.next_line().await? {
+            close_failed |= line.ends_with(
+                "daemon.close_failed: the store did not close in time; exiting with the workspace lock kept",
+            );
+        }
+        assert!(close_failed, "no close deadline line");
+        TestResult::Ok(())
+    })?;
+    lock.rollback()?;
+    Ok(())
+}
+
 /// A live `boardd --store postgres` against a disposable PostgreSQL
 /// server (the `postgres` CI job runs it with `--ignored`). The
 /// runtime and owner roles and their grants come from the SQL of
