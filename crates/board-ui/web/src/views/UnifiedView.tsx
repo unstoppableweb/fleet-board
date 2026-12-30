@@ -1561,26 +1561,34 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               const cat = categoryByName.get(group.id as Category);
               const col = () => source?.group(group.id) ?? cat?.server();
               const filterFailed = (): boolean => (cat?.filterError() ?? null) !== null || cat?.filterGroupError() !== undefined;
+              const hasMore = () => source ? !!col()?.next : cat?.hasMore();
               const colFailed = (): boolean => col()?.failed ?? false;
+              const bindPager = (button: HTMLButtonElement): void => {
+                onCleanup(() => {
+                  if (document.activeElement === button && !hasMore()) {
+                    button.closest(".grouped")?.querySelector<HTMLElement>(".grouped-toggle")?.focus({ preventScroll: !button.matches(":focus-visible") });
+                  }
+                });
+              };
               return (
                 <>
-                  <Show when={cat?.filterActive() && cat?.hasMore()}>
+                  <Show when={cat?.filterActive() && hasMore()}>
                     <Show when={filterFailed()}>
                       <span class="column-error" role="alert" data-testid="page-error">
                         Could not load more tasks.
                       </span>
                     </Show>
-                    <Button size="sm" variant="ghost" class="list-more" busy={cat!.filterPaging()} onClick={() => cat!.loadMoreFilter(filterFailed())}>
+                    <Button ref={bindPager} size="sm" variant="ghost" class="list-more" busy={cat!.filterPaging()} onClick={() => cat!.loadMoreFilter(filterFailed())}>
                       {cat!.filterPaging() ? "Loading…" : filterFailed() ? "Retry" : "Load more"}
                     </Button>
                   </Show>
-                  <Show when={source ? !!col()?.next : !cat?.filterActive() && !!col() && cat?.hasMore()}>
+                  <Show when={hasMore() && (source || (!cat?.filterActive() && col()))}>
                     <Show when={colFailed()}>
                       <span class="column-error" role="alert" data-testid="page-error">
                         Could not load more {kind}s.
                       </span>
                     </Show>
-                    <Button size="sm" variant="ghost" class="list-more" busy={col()?.loading} onClick={() => source ? source.pages.more(group.id) : loadServerPage(group.id as Category, true)}>
+                    <Button ref={bindPager} size="sm" variant="ghost" class="list-more" busy={col()?.loading} onClick={() => source ? source.pages.more(group.id) : loadServerPage(group.id as Category, true)}>
                       {col()?.loading ? "Loading…" : colFailed() ? "Retry" : "Load more"}
                     </Button>
                   </Show>
