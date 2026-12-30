@@ -86,7 +86,7 @@ pub(super) fn hidden(error: StoreError) -> StoreError {
 }
 
 /// Display fields for a resolved reference: board, slug, number, kind,
-/// title and status category. Returns `None` when the item is absent or
+/// title, status category and role. Returns `None` when the item is absent or
 /// the member's board grant does not cover it.
 fn ref_display(
     c: &mut Conn<'_, '_>,
@@ -95,7 +95,8 @@ fn ref_display(
 ) -> Result<Option<board_core::RefItem>> {
     let row = c.opt(
         "SELECT i.board_id,b.slug,i.number,i.kind,i.title,s.category, \
-                jsonb_build_object('icon',i.card::jsonb->'icon','color',i.card::jsonb->'color')::text \
+                jsonb_build_object('icon',i.card::jsonb->'icon','color',i.card::jsonb->'color')::text, \
+                COALESCE(to_json(s.role)::text, 'null') \
          FROM @.items i \
          JOIN @.statuses s ON s.id=i.status_id \
          JOIN @.boards b ON b.id=i.board_id \
@@ -121,6 +122,7 @@ fn ref_display(
         title: ItemTitle::parse(col::<&str>(&row, 4)?).map_err(invalid)?,
         status_category: serde_json::from_value(serde_json::Value::String(col(&row, 5)?))
             .map_err(json_error)?,
+        status_role: crate::store::db::decode(col(&row, 7)?)?,
     }))
 }
 

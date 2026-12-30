@@ -2055,8 +2055,10 @@ forms `get_item` takes (item id, `<board>#<number>`, `<board>/<key>`, former
 board slugs, a moved item's former number or key). Zero refs or over 100 is
 `invalid_request`. The result `{ items: [{ ref, item }], cursor }` comes from
 one read snapshot, in request order: `ref` is the string as sent, and `item`
-is `{ id, board_id, board_slug, number, kind, title, status_category }`, the
-item's current data. A ref that does not parse, names no item, names a deleted
+is `{ id, board_id, board_slug, number, kind, title, status_category, status_role? }`,
+the item's current data. Both stores read the optional `status_role` from the
+current status in the same snapshot. Clients can use `status_category` alone
+when the role is absent. A ref that does not parse, names no item, names a deleted
 item, or names a board the caller cannot read is left out, with no error and
 no reason, and so is a repeated ref. Access follows `get_item`: any registered
 agent reads all boards in local mode, and with hosted read scoping enabled

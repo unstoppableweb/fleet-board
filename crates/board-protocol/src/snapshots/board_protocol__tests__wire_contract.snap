@@ -8193,6 +8193,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
               "kind": "task",
               "number": 9,
               "status_category": "done",
+              "status_role": "duplicate",
               "title": "Moved task"
             },
             "ref": "old-web#7"
