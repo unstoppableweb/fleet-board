@@ -10,6 +10,7 @@ import { taskRefPass } from "../taskRefPass";
 import { COMMENT_PAGE, HISTORY_PAGE, ItemController, MAX_PENDING, PROJECT_COMMENT_PAGE, PROJECT_HISTORY_PAGE, ReloadPendingError, type AttachmentTransport } from "./itemController";
 import { DraftKey } from "../draftKey";
 import { askQuestion, blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
+import { waitClearAction, type ClearWaitTarget } from "./clearWait";
 import { replyDrafts } from "../views/waitingState";
 import type { ThreadEnv } from "../views/threadRoot";
 import { BoardController } from "./controller";
@@ -1389,6 +1390,40 @@ describe("ItemController", () => {
     controller.store.applyWritten(card(9, { ...two, wait_id: "wqt_replacement" }));
     await controller.clearWaiting({ wait: "wqt_rendered", version: 7 });
     expect(fake.calls.filter((call) => call.method === "clear_waiting").at(-1)?.params).toEqual({ item: itemId, wait: "wqt_rendered", if_version: 7 });
+  });
+
+  it.each([
+    ["recipient", "agt_me", "Clear", true],
+    ["asker", "agt_h", "Withdraw", true],
+    ["third party", "agt_other", "Clear…", true],
+    ["third party without wait.guard", "agt_other", undefined, false],
+  ] as const)("chooses the wait clear action for the %s", async (_role, self, label, guarded) => {
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(7, "", asked), cursor: cursor(5) }),
+      clear_waiting: () => ({ item: card(8), cursor: cursor(6), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const clear = vi.fn((target: ClearWaitTarget) => controller.clearWaiting(target));
+    const confirm = vi.fn<(apply: () => void) => void>();
+    const features = guarded ? ["wait.identity", "wait.guard"] : ["wait.identity"];
+    const wait = "wqt_rendered";
+    const action = waitClearAction(card(7, { ...asked, wait_id: wait }), self, features, clear, confirm);
+    expect(action?.label).toBe(label);
+    action?.run();
+    if (label === "Clear…") {
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(fake.calls.filter((call) => call.method === "clear_waiting")).toEqual([]);
+      confirm.mock.calls[0]?.[0]();
+    } else {
+      expect(confirm).not.toHaveBeenCalled();
+    }
+    await clear.mock.results[0]?.value;
+    const writes = fake.calls.filter((call) => call.method === "clear_waiting");
+    expect(writes.map(({ params }) => params)).toEqual(label ? [{
+      item: itemId, wait, if_version: 7, force: label === "Clear…" ? true : undefined,
+    }] : []);
   });
 
   it("keeps Clear for a plain wait without a wait id, with the version only", async () => {

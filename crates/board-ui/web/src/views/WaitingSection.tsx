@@ -9,9 +9,11 @@
 import { batch, createEffect, createMemo, createSignal, For, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { countEdits, registerDraft } from "../navGuard";
 import { Button } from "../ui/Button";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { errorCode } from "../api/client";
 import { MAX_WAITING_QUESTION, recipientIds, type Agent, type ItemCard, type Rpc, type WaitQuestion } from "../api/types";
 import { agentLabel } from "../store/agents";
+import { waitClearAction, type ClearWaitTarget } from "../store/clearWait";
 import type { ItemController } from "../store/itemController";
 import { askQuestion, blankAfterSave, editReplyDraft, quickReplyReadOnly, saveReplyDraft, sendQuickReply, waitIdentity, type BlankText, type ReplyDraft } from "../store/quickReply";
 import { questionCount, withWait } from "../store/selectedWait";
@@ -81,6 +83,7 @@ export type WaitingProps = {
 export function WaitingSection(props: { panel: WaitingProps; startAsking: boolean }): JSX.Element {
   const p = props.panel;
   const [busy, setBusy] = createSignal(false);
+  const [clearConfirm, setClearConfirm] = createSignal<{ name: string; apply: () => void }>();
   const [asking, setAsking] = createSignal(props.startAsking);
   const [replaceWait, setReplaceWait] = createSignal<string>();
   const multi = p.features?.includes("wait.multi");
@@ -175,10 +178,9 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       setAsking(false);
     });
   };
-  /** Clears the rendered wait: its id (`wait.identity`) and the version at the press; a replacement question is refused. */
-  const clear = (wait: string | undefined): void => {
+  const clear = (target: ClearWaitTarget): void => {
+    if (busy() || readOnly()) return;
     resetConfirmation();
-    const target = { wait: multi || p.features?.includes("wait.identity") ? wait : undefined, version: item()?.version };
     void p.write("clear the question", setBusy, () => p.controller.clearWaiting(target));
   };
   const readOnly = (): boolean => p.readOnly === true || p.account !== "signed-in" || p.self === null;
@@ -272,6 +274,14 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
           </Button>
         </Show>
       </div>
+      <ConfirmDialog open={!!clearConfirm()} title={redactText(`Clear the question to @${clearConfirm()?.name}?`)} action="Clear"
+        onCancel={() => setClearConfirm(undefined)} onConfirm={() => {
+          const pending = clearConfirm();
+          setClearConfirm(undefined);
+          pending?.apply();
+        }}>
+        The question will stop waiting for a reply.
+      </ConfirmDialog>
       {/* Not waiting: the heading and "Ask…" alone, one quiet line. */}
       <For each={rows().map(waitIdentity)}>
         {(key) => {
@@ -280,6 +290,8 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
           const questions = () => row()?.waiting_questions;
           const count = () => row()?.question_count ?? questions()?.length ?? 0;
           const mine = () => on()?.id === p.self;
+          const clearAction = () => waitClearAction(row(), p.self, p.features, clear,
+            (apply) => setClearConfirm({ name: on()?.name ?? "", apply }));
           return (
           <div class="waiting-block" data-testid="waiting-block" data-agent={on()?.id} data-wait={row()?.wait_id}>
             <p class="waiting-who">
@@ -334,8 +346,11 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
                 <Show when={multi && p.features?.includes("wait.guard") && !asking() && own().length === 1 && own()[0] === row()}>
                   <Button size="sm" testid="waiting-redirect" disabled={busy() || frozen()} onClick={() => begin(key)}>Redirect…</Button>
                 </Show>
-                <Show when={(mine() || row()?.waiting_by?.id === p.self) && (!multi || row()?.wait_id)}>
-                  <Button variant="secondary" size="sm" testid="waiting-clear" aria-label={redactText(`Clear the question to @${on()?.name}`)} disabled={busy() || frozen()} onClick={() => clear(row()?.wait_id)}>Clear</Button>
+                <Show when={clearAction()}>
+                  {(action) => <Button variant="secondary" size="sm" testid="waiting-clear" disabled={busy() || frozen()}
+                    aria-haspopup={action().label === "Clear…" ? "dialog" : undefined}
+                    aria-label={redactText(`${action().label === "Withdraw" ? "Withdraw" : "Clear"} the question to @${on()?.name}${action().label === "Clear…" ? "…" : ""}`)}
+                    onClick={() => action().run()}>{action().label}</Button>}
                 </Show>
               </div>
             </Show>

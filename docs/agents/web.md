@@ -2476,18 +2476,19 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   filters and board move previews include every recipient.
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
   kinds): show each open question by ID, who asked whom and when.
-  Clear appears only for the asker and recipient
-  (`clear_waiting` with the shown wait's id under `wait.identity` and the item
-  version at the press; the button belongs to the shown question, so a press
-  begun before a replacement clears nothing); "Ask…" (an agent picker
-  without the signed-in human, a question, `set_waiting`). With `wait.multi`,
+  The recipient sees Clear and the asker sees Withdraw. Other members see
+  Clear… for a named wait with `wait.guard` and must confirm before the web
+  sends `force: true`. Each `clear_waiting` uses the shown wait's ID when
+  supported and the item version at the press. A replacement invalidates
+  that target. "Ask…" opens an agent picker and a question field
+  (`set_waiting`). The picker leaves out the signed-in human. With `wait.multi`,
   Ask adds a recipient. Confirm rewriting your question for the same
   recipient. Only Redirect sends `replace`, for your sole question.
   Check the ID and start time for both: a restored question keeps its ID.
   Guard both with `if_version`. Show the former recipient and the `replaced_wait` preview; keep its ID in `data-wait`.
   Show the count while loading choices. Offer Try again only when the latest
   read for that activation ends without choices. Keep the panel and drafts.
-  Never send `force`. Older daemons keep the single-question flow. A question
+  Older daemons keep the single-question flow. A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other
   failures as the panel's notice; the panel's write rules apply. Answering

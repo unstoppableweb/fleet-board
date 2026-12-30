@@ -681,9 +681,9 @@ that duplicate's board.
     administrators, must send both `wait` and `force: true`
     (`forbidden/wait_clear_requires_force` otherwise). With `wait.guard`,
     the CLI sends both only for `--clear --wait ID --force`. MCP requires
-    `wait` with explicit `force: true` for the same action. The web never sends
-    `force`. The event records the actor and, for a third party,
-    `forced: true` and `clear_kind: "forced"`. A local administrator without an agent
+    `wait` with explicit `force: true` for the same action. The web sends both
+    for a third-party clear only after confirmation. The event records the actor
+    and, for a third party, `forced: true` and `clear_kind: "forced"`. A local administrator without an agent
     cannot clear and restores by ID only via local RPC/HTTP, not CLI or MCP.
     In hosted mode nobody can restore a wait that ended on another board.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
