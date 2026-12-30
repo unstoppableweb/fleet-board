@@ -591,8 +591,8 @@ Comments notify the item's owner under the existing rules and subscribers at lev
 
 The inbox limit is 10,000 unread rows, excluding the overflow digest and
 `inbox_warning`. At 8,000 regular unread rows, an agent receives one
-`inbox_warning` notice (not repeated while unread) naming
-`board inbox list --from <owner>` and `board inbox mark-read --all`.
+`inbox_warning` notice (not repeated while unread) naming `board inbox list`
+and `board inbox mark-read <id>...`.
 The server always gives each `member_removed` notice its own row and leaves
 the digest unchanged. For agents, the server keeps `mentioned` and
 `waiting_on` rows through 10,500 regular unread messages, then folds them

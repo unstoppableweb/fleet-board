@@ -370,18 +370,18 @@ fn regular_unread(conn: &Connection, agent: AgentId) -> Result<u64> {
 fn maybe_warn(m: &mut Mutation<'_>, agent: AgentId) -> Result<()> {
     let limit = board_core::limits::INBOX_WARNING_THRESHOLD;
     let sql = "SELECT kind='agent' AND unread_count>=?2 AND NOT EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND topic='inbox_warning' AND read_at IS NULL) FROM agents WHERE id=?1";
-    let eligible: bool = m
+    let p = params![agent.to_string(), db::integer(limit)?];
+    let eligible = m
         .conn
-        .query_row(sql, params![agent.to_string(), db::integer(limit)?], |r| {
-            r.get(0)
-        })
+        .query_row(sql, p, |r| r.get(0))
         .optional()
         .map_err(db::error)?
         .unwrap_or(false);
     if eligible && regular_unread(m.conn, agent)? >= limit {
-        let owner = settings(m.conn)?.delivery.escalate_to;
-        let mut msg = board_core::inbox::inbox_warning_message(agent, owner.as_ref(), m.ctx.now);
-        insert(m, &mut msg)?;
+        insert(
+            m,
+            &mut board_core::inbox::inbox_warning_message(agent, m.ctx.now),
+        )?;
     }
     Ok(())
 }

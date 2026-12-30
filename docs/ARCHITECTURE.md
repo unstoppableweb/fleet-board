@@ -1527,8 +1527,8 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   rows per agent. Only the overflow digest and the 80% warning (`inbox_warning`) are exempt from this count.
   - When an `agent`'s regular unread count reaches 8,000 (80%), the store
     inserts one `inbox_warning` (`immediate`) notification naming
-    `board inbox list --from <owner>` and `board inbox mark-read --all`; it is
-    not repeated while one is unread.
+    `board inbox list` and `board inbox mark-read <id>...`; it is not repeated
+    while one is unread.
   - At or above the limit, the store refuses **direct messages** with
     `conflict/inbox_full`.
   - The store always inserts a **removal notice** (`member_removed`) as its

@@ -7975,22 +7975,17 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     assert_eq!(accepted, 10_000);
     // Rule 3: one warning at 8,000 unread, not repeated while unread.
-    let warn_filter = InboxFilter {
-        topic: Some(Topic::InboxWarning),
-        unread_only: true,
-        ..Default::default()
-    };
+    let mut wf = InboxFilter::default();
+    (wf.topic, wf.unread_only) = (Some(Topic::InboxWarning), true);
     let warnings = store
-        .list_inbox(recipient, warn_filter, PageRequest::first())
+        .list_inbox(recipient, wf, PageRequest::first())
         .await?
         .items;
-    assert_eq!(warnings.len(), 1);
-    let warn_body = warnings[0].body.as_str();
-    assert!(
-        warn_body.contains("board inbox list --from")
-            && warn_body.contains("board inbox mark-read --all")
-    );
+    let w = warnings[0].body.as_str();
+    assert!(warnings.len() == 1 && w.contains("board inbox list") && !w.contains("--from"));
+    assert!(w.contains("board inbox mark-read") && !w.contains("mark-read --all"));
     assert_eq!(store.unread_count(recipient).await?, 10_001);
+    assert_eq!(store.unread_count(human).await?, 10_000);
     let mut send = direct(other)?;
     send.recipients.push(recipient);
     assert!(matches!(store.send_message(&a, send).await,

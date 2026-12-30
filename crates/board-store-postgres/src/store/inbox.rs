@@ -598,22 +598,17 @@ pub(super) fn insert(m: &mut Mutation<'_, '_>, mut messages: &mut [Message]) -> 
         messages = rest;
     }
     let limit = board_core::limits::INBOX_WARNING_THRESHOLD;
-    let warn_for: Vec<_> = inboxes
+    let warnings: Vec<_> = inboxes
         .iter_mut()
         .filter(|(id, i)| {
             admitted.contains(id) && i.is_agent && !i.has_warning && i.regular >= limit
         })
         .map(|(&id, i)| {
             i.has_warning = true;
-            id
+            board_core::inbox::inbox_warning_message(id, m.ctx.now)
         })
         .collect();
-    if !warn_for.is_empty() {
-        let owner = super::db::settings(&mut m.c)?.delivery.escalate_to;
-        let warnings: Vec<_> = warn_for
-            .into_iter()
-            .map(|id| board_core::inbox::inbox_warning_message(id, owner.as_ref(), m.ctx.now))
-            .collect();
+    if !warnings.is_empty() {
         insert_rows(&mut m.c, &warnings)?;
         receive(m, &warnings, &mut inboxes)?;
         super::delivery::enqueue(m, &warnings, false)?;
