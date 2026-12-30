@@ -244,21 +244,22 @@ pub(crate) fn report(
     })
 }
 
-fn event_row(conn: &Connection, seq: Seq) -> Result<Option<(String, String)>> {
-    conn.query_row(
-        "SELECT kind,data FROM events WHERE seq=?",
-        [db::integer(seq.0)?],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
+fn event_row(conn: &Connection, seq: i64) -> rusqlite::Result<Option<(String, String)>> {
+    conn.query_row("SELECT kind,data FROM events WHERE seq=?", [seq], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
     .optional()
-    .map_err(db::error)
 }
 
-fn event_transition(conn: &Connection, seq: Seq) -> Result<Option<(String, String)>> {
-    let Some((kind, data)) = event_row(conn, seq)? else {
+fn event_transition(
+    conn: &Connection,
+    seq: Seq,
+) -> std::result::Result<Option<(String, String)>, HeadFailure> {
+    let Some((kind, data)) = event_row(conn, db::integer(seq.0)?).map_err(record_read)? else {
         return Ok(None);
     };
-    let Some(body) = EventBody::decode(&kind, db::decode(&data)?).map_err(db::json_error)? else {
+    let data = db::decode(&data).map_err(|_| HeadFailure::Record)?;
+    let Some(body) = EventBody::decode(&kind, data).map_err(|_| HeadFailure::Record)? else {
         return Ok(None);
     };
     let (changes, status_ids) = match &body {
@@ -339,7 +340,7 @@ fn resolve_wait_target(conn: &Connection, notice: &Message) -> Result<Option<Age
     if !board_exists {
         return Ok(None);
     }
-    let Some((kind, data)) = event_row(conn, seq)? else {
+    let Some((kind, data)) = event_row(conn, db::integer(seq.0)?).map_err(db::error)? else {
         return Ok(None);
     };
     let Ok(data) = db::decode(&data) else {
@@ -738,7 +739,7 @@ fn enrich_payload(
     conn: &Connection,
     payload: &mut DeliveryPayload,
     notices: &[Message],
-) -> Result<()> {
+) -> std::result::Result<(), HeadFailure> {
     for (message, notice) in payload.messages.iter_mut().zip(notices) {
         if message.sender_name.is_none() {
             message.sender_name = Some(match message.sender {

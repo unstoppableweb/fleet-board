@@ -1358,6 +1358,7 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
         "hosted scope summary message decode",
         "hosted scope item decode",
         "hosted scope wait event json",
+        "hosted scope status event decode",
     ]
     .into_iter()
     .enumerate()
@@ -1386,7 +1387,9 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
             )?;
         } else if matches!(
             name,
-            "hosted scope item decode" | "hosted scope wait event json"
+            "hosted scope item decode"
+                | "hosted scope wait event json"
+                | "hosted scope status event decode"
         ) {
             let admin = WriteCtx {
                 actor: test_actor(&store).await?,
@@ -1413,14 +1416,19 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
                     params![item.value.item.id.to_string()],
                 )?;
             } else {
-                batch.payload.messages[0].topic = Some(board_core::Topic::WaitingOn);
+                let (topic, kind, data) = if name == "hosted scope status event decode" {
+                    (board_core::Topic::Status, "item_moved", "{}")
+                } else {
+                    (board_core::Topic::WaitingOn, "item_updated", "{not json")
+                };
+                batch.payload.messages[0].topic = Some(topic);
                 conn.execute(
                     "INSERT INTO board_members(board_id,agent_id,joined_at) VALUES(?,?,12)",
                     params![board.to_string(), bad.agent.to_string()],
                 )?;
                 conn.execute(
-                    "UPDATE events SET kind='item_updated',data='{not json' WHERE seq=?",
-                    params![i64::try_from(item.cursor.seq.0)?],
+                    "UPDATE events SET kind=?,data=? WHERE seq=?",
+                    params![kind, data, i64::try_from(item.cursor.seq.0)?],
                 )?;
             }
             conn.execute(
@@ -1703,6 +1711,27 @@ async fn a_claim_skips_a_fresh_head_whose_channel_or_agent_record_is_damaged() -
         assert_eq!(states, vec![("pending".to_owned(), None)], "{name}");
         store.close().await?;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_skips_a_channel_with_an_unreadable_status_event() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("status-delivery.db");
+    let store = SqliteStore::open(&path)?;
+    board_store::conformance::status_delivery_skips_unreadable_source(&store, |seq| {
+        let conn = Connection::open(&path)
+            .map_err(|_| StoreError::Internal("open SQLite fixture".into()))?;
+        let seq = i64::try_from(seq.0)
+            .map_err(|_| StoreError::Internal("status event sequence out of range".into()))?;
+        let rows = conn
+            .execute("UPDATE events SET data='{' WHERE seq=?", [seq])
+            .map_err(|_| StoreError::Internal("set status event data".into()))?;
+        assert_eq!(rows, 1);
+        Ok(())
+    })
+    .await?;
+    store.close().await?;
     Ok(())
 }
 

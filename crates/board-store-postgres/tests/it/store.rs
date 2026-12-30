@@ -6930,13 +6930,42 @@ mod delivery_r2 {
 
     #[test]
     fn fresh_claim_serves_the_next_due_channel_after_an_unreadable_event() -> TestResult {
-        claim_with_unreadable_source(false, "{")
+        claim_with_unreadable_wait_source("{")
     }
 
     #[test]
     fn fresh_claim_serves_the_next_due_channel_after_an_unreadable_status_source() -> TestResult {
-        claim_with_unreadable_source(true, "{")?;
-        claim_with_unreadable_source(true, "{}")
+        let rt = runtime()?;
+        for data in ["{", "{}"] {
+            let workspace = workspace()?;
+            let store = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?;
+            let mut db = workspace.admin()?;
+            let update = format!(
+                "UPDATE {}.events SET data=$2 WHERE seq=$1",
+                workspace.schema
+            );
+            rt.block_on(
+                board_store::conformance::status_delivery_skips_unreadable_source(&store, |seq| {
+                    let seq = i64::try_from(seq.0).map_err(|_| {
+                        StoreError::Internal("status event sequence out of range".into())
+                    })?;
+                    let rows = tokio::task::block_in_place(|| db.execute(&update, &[&seq, &data]))
+                        .map_err(|_| StoreError::Internal("set status event data".into()))?;
+                    assert_eq!(rows, 1);
+                    Ok(())
+                }),
+            )?;
+            let kept: bool = db
+                .query_one(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {}.events WHERE kind='item_moved' AND data=$1)", workspace.schema),
+                    &[&data],
+                )
+                .and_then(|row| row.try_get(0))
+                .map_err(safe("check source event"))?;
+            assert!(kept, "the claim keeps source data");
+            rt.block_on(store.close())?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -7141,7 +7170,7 @@ mod delivery_r2 {
         })
     }
 
-    fn claim_with_unreadable_source(status: bool, data: &str) -> TestResult {
+    fn claim_with_unreadable_wait_source(data: &str) -> TestResult {
         let workspace = workspace()?;
         let store: Arc<dyn Store> = Arc::new(PgStore::open(
             &workspace.runtime_config(),
@@ -7174,46 +7203,14 @@ mod delivery_r2 {
                     )
                     .await?;
             }
-            let (events, is_source): (_, fn(&EventBody) -> bool) = if status {
-                store
-                    .add_subscribers(
-                        &sender,
-                        item,
-                        vec![target_id],
-                        Some(board_core::SubscriptionLevel::All),
-                        Precondition::default(),
-                    )
-                    .await?;
-                let current = store.get_item(item).await?.value.card.status_id;
-                let next = store
-                    .list_statuses(board, board_core::ItemKind::Task)
-                    .await?
-                    .value
-                    .into_iter()
-                    .find(|status| status.id != current)
-                    .ok_or("a destination status is required")?;
-                let to = board_core::input::MoveTo {
-                    status: next.id,
-                    position: board_core::input::Position::Bottom,
-                };
-                let change = store
-                    .move_item(&sender, item, to, None, Precondition::default())
-                    .await?;
-                (change.events, |body| {
-                    matches!(body, EventBody::ItemMoved { .. })
-                })
-            } else {
-                let wait = input(serde_json::json!({"agent": target_id, "question": "Ready?"}))?;
-                let change = store
-                    .set_waiting(&sender, item, wait, Precondition::default())
-                    .await?;
-                (change.events, |body| {
-                    matches!(body, EventBody::ItemUpdated { .. })
-                })
-            };
-            let seq = events
+            let wait = input(serde_json::json!({"agent": target_id, "question": "Ready?"}))?;
+            let change = store
+                .set_waiting(&sender, item, wait, Precondition::default())
+                .await?;
+            let seq = change
+                .events
                 .iter()
-                .find(|event| is_source(&event.body))
+                .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
                 .ok_or("source event required")?
                 .seq;
             store
