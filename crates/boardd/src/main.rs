@@ -238,13 +238,16 @@ fn main() -> ExitCode {
     serve()
 }
 
-/// Whether the arguments or `BOARD_STORE` name PostgreSQL, or the command is
-/// `migrate`. A wrong yes only makes this process non-dumpable.
+/// Whether the arguments or `BOARD_STORE` name PostgreSQL, the command is
+/// `migrate`, or a database URL variable is set. A wrong yes only makes this
+/// process non-dumpable.
 #[cfg(target_os = "linux")]
 fn names_postgres() -> bool {
     std::env::args_os()
         .any(|arg| arg == "postgres" || arg == "--store=postgres" || arg == "migrate")
         || std::env::var_os("BOARD_STORE").is_some_and(|value| value == "postgres")
+        || std::env::var_os("BOARD_DATABASE_URL").is_some()
+        || std::env::var_os("BOARD_DATABASE_OWNER_URL").is_some()
 }
 
 /// Starts the runtime without client credentials. Only fleet and Claude

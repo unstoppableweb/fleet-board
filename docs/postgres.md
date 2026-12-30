@@ -650,7 +650,9 @@ new boardd. Boardd exits with code 4 if the schema is at a different version.
 Never migrate down. On Linux, a PostgreSQL start and `boardd migrate` make the
 process non-dumpable as their first step: it writes no core dump, and another
 process of the same user gets no debugger access to it. `exec` resets this flag.
-Boardd sets it again at entry to `main`. macOS has no such switch.
+Boardd sets it again at entry to `main`. It does the same for a start of any
+store with `BOARD_DATABASE_URL` or `BOARD_DATABASE_OWNER_URL` set. macOS has no
+such switch.
 Use the URL file on both systems. On macOS, keep the URL out of the plist
 (see [`macos-launchd.md`](macos-launchd.md)).
 
