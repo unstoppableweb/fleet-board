@@ -5206,6 +5206,8 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
     for (name, key, bytes) in [
         ("a.txt", None, b"alpha".as_slice()),
         ("b.txt", Some("upload-key"), b"beta".as_slice()),
+        ("empty-keyed.txt", Some("empty-upload-key"), b"".as_slice()),
+        ("empty.txt", None, b"".as_slice()),
     ] {
         let source = files.path().join(name);
         fs::write(&source, bytes)?;
@@ -5216,13 +5218,16 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
         }
         let proxy = TestProxy::start(board.home.path(), ProxyMode::UploadWithoutReply)?;
         let out = board.cli().run(&args)?;
-        assert_eq!(out.status.code(), Some(9));
         assert_eq!(proxy.uploaded_bytes(), bytes.len());
         drop(proxy);
         let result = serde_json::from_slice::<Value>(&out.stdout)?;
         let error = &result["failed"][0]["error"];
+        assert_eq!(
+            (out.status.code(), &error["retryable"]),
+            (Some(9), &json!(key.is_some())),
+            "{name}: {error}"
+        );
         assert_eq!(error["code"], "timeout");
-        assert_eq!(error["retryable"], key.is_some());
         assert_eq!(error["details"]["outcome"], "unknown");
 
         let listed = board.json(&["-b", "web", "attach", "list", item_id])?;
@@ -9116,7 +9121,8 @@ impl TestProxy {
         } else {
             None
         };
-        let uploaded = Arc::new(AtomicUsize::new(0));
+        // Zero bytes also indicate a completed upload.
+        let uploaded = Arc::new(AtomicUsize::new(usize::MAX));
         let stop = Arc::new(AtomicBool::new(false));
         let accept = thread::spawn({
             let stop = Arc::clone(&stop);
