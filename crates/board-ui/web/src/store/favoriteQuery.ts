@@ -33,7 +33,7 @@ export class FavoriteQuery {
   #recheck = false;
   #settle?: ReturnType<typeof setTimeout>;
   #abort?: AbortController;
-  #resume?: () => void;
+  #resume?: { cursor: Cursor; run: () => void };
   #discovery?: AbortSignal;
   #ready = true;
   #disposed = false;
@@ -79,7 +79,7 @@ export class FavoriteQuery {
     this.#resume = undefined;
     this.#events = new Map();
     this.failed = false;
-    resume();
+    resume.run();
     this.changed();
   }
 
@@ -154,7 +154,8 @@ export class FavoriteQuery {
   }
 
   applyBoardEvent(event: EventEnvelope): void {
-    const { board, kind, data } = event;
+    const { board, kind, data, cursor, seq = Infinity } = event;
+    if (this.#resume && seq > snapshotSeq(this.#resume.cursor, cursor && cursorStoreId(cursor))) this.#resume = undefined;
     const params = this.#params;
     if (!params || (board && params.boards && !params.boards.includes(board))) return;
     const body = data as { fields?: string[]; item_id?: string; item?: ItemCard; from_status?: string } | null;
@@ -255,7 +256,10 @@ export class FavoriteQuery {
             return;
           }
           const checkpoint = checkpointOf();
-          if (checkpoint && !this.failed) this.#resume = () => this.#request(params, signal, restarts, group, 0, checkpoint);
+          if (checkpoint && !this.failed) this.#resume = {
+            cursor: checkpoint.page.cursor,
+            run: () => this.#request(params, signal, 0, group, 0, checkpoint),
+          };
           const target = group ?? this;
           target.loading = false;
           target.failed = true;
