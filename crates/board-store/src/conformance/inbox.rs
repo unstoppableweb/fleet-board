@@ -8856,6 +8856,32 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
         async move { st.move_item(&ctx, id, to, None, pre).await }
     };
     mv(&peer, t3.id, active).await?;
+    let status_ids = |ag| {
+        let st = Arc::clone(&store);
+        let f = InboxFilter {
+            topic: Some(Topic::Status),
+            unread_only: true,
+            ..Default::default()
+        };
+        async move {
+            Ok::<_, StoreError>(
+                st.list_inbox(ag, f, PageRequest::first())
+                    .await?
+                    .items
+                    .into_iter()
+                    .map(|m| m.id)
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+    let o_msg = *status_ids(o_id)
+        .await?
+        .first()
+        .ok_or_else(|| StoreError::Internal("missing human status notice".into()))?;
+    let e_msg = *status_ids(e_id)
+        .await?
+        .first()
+        .ok_or_else(|| StoreError::Internal("missing exec status notice".into()))?;
     mv(&on_behalf, t3.id, done).await?;
     let own = board_core::SetOwner {
         owner: Some(peer_id),
@@ -8883,7 +8909,8 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
         ),
         (before, 1, 0, 2, 1, 5)
     );
-    assert!(cnt(o_id, Topic::Status).await? >= 1 && cnt(e_id, Topic::Status).await? >= 1);
+    assert!(status_ids(o_id).await?.contains(&o_msg));
+    assert!(status_ids(e_id).await?.contains(&e_msg));
     store.mark_read(&worker, None).await?;
     // Fleet JSON notice strips status values; summary mode keeps owner unread.
     set_ch(w_id, fleet("notice", "json")).await?;
