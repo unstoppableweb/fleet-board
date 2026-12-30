@@ -1306,6 +1306,39 @@ impl DeliveryPayload {
     }
 }
 
+/// Reports whether a delivered Fleet text line carries the full change of `msg`.
+#[must_use]
+pub fn fleet_delivered_clearable(
+    reg: &DeliveryChannelRegistration,
+    payload: &DeliveryPayload,
+    msg: &Message,
+) -> bool {
+    if !matches!(
+        reg,
+        DeliveryChannelRegistration::Fleet {
+            format_json: false,
+            ..
+        }
+    ) {
+        return false;
+    }
+    let Some(dm) = payload.messages.iter().find(|m| m.id == msg.id) else {
+        return false;
+    };
+    if dm.item_ref.is_none() {
+        return false;
+    }
+    match msg.topic {
+        Some(Topic::Status) => matches!(
+            (&dm.status_from, &dm.status_to),
+            (Some(f), Some(t)) if f.len() <= 48 && t.len() <= 48
+                && msg.body.as_str() == format!("Status changed from {f} to {t}.")
+        ),
+        Some(Topic::DepsCleared) => dm.item_title.is_some(),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

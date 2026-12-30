@@ -1500,10 +1500,14 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   (push delivery succeeded or hook acknowledged) before the comment. Notices by
   a human, notices from local-administrator actions (including
   `via=local_admin`), undelivered notices, and failed or unknown deliveries
-  stay unread. `list_inbox` reports `cleared_by_answer_today` (UTC). Likewise, a succeeded
-  `fleet` channel delivery marks read the agent-authored `status`, `owner` and
-  `deps_cleared` notices in that delivered batch (direct messages, mentions,
-  comments, waits, removals and human-authored notices stay unread).
+  stay unread. `list_inbox` reports `cleared_by_answer_today` (UTC). Likewise,
+  a succeeded `fleet` channel delivery in `text` format marks read
+  agent-authored plain `status` notices (when the rendered line carries the
+  item reference and transition with no custom move message) and `deps_cleared`
+  notices (when the line carries the item reference and title). `owner`
+  notices, custom-message `status` notices, `json`-format `fleet` deliveries,
+  direct messages, mentions, comments, waits, removals, human-authored
+  notices, and local-administrator notices stay unread.
 - **Retention.** Read messages are deleted once they have been read for
   longer than `inbox.read_retention`: default 7 days, configurable with
   `set_settings` (daemon-wide; 1 hour to 365 days, carried on the wire as

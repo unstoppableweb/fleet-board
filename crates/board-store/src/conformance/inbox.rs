@@ -8645,10 +8645,7 @@ pub async fn wait_target_expired_delivery_contract(store: Arc<dyn Store>) -> Cas
 /// Answered comments and succeeded fleet deliveries clear eligible notices.
 pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
     use crate::{ChannelExclusion, DeliveryOutcome as Out};
-    use board_core::{
-        AgentPatch, DeliveryChannelRegistration as Reg, DeliveryContent::Notice, DeliveryFailure,
-        DeliveryFailureReason::MaybeStarted, FleetSessionState::Idle,
-    };
+    use board_core::{AgentPatch, DeliveryFailure, DeliveryFailureReason::MaybeStarted};
 
     let (peer, worker, owner) = (
         context_as(store.as_ref(), "peer-agent", 10).await?,
@@ -8667,23 +8664,20 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
         surface: None,
         client_session: None,
     };
-    let fleet = || {
-        vec![Reg::Fleet {
-            session: "ses_test".into(),
-            fleet_home: None,
-            wake: vec![Idle],
-            content: Notice,
-            format_json: false,
-            quiet_secs: 0,
-            escalate_to: None,
-        }]
+    let set_ch = |ag, v: serde_json::Value| {
+        let reg = serde_json::from_value(v).map_err(|e| StoreError::Internal(e.to_string()));
+        let (st, admin) = (Arc::clone(&store), admin.clone());
+        async move {
+            let p = AgentPatch {
+                delivery_channels: Some(vec![reg?]),
+                ..Default::default()
+            };
+            st.update_agent(&admin, ag, p).await
+        }
     };
+    let fleet = |c: &str, f: &str| serde_json::json!({"kind":"fleet","session":"ses_test","wake":["idle"],"content":c,"format":f});
     for ag in [w_id, o_id] {
-        let p = AgentPatch {
-            delivery_channels: Some(fleet()),
-            ..Default::default()
-        };
-        store.update_agent(&admin, ag, p).await?;
+        set_ch(ag, fleet("notice", "text")).await?;
     }
     let t1 = make_item(&store, board.board.id, None, "T1", 15)
         .await?
@@ -8825,19 +8819,11 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
     let exec_ag = context_as(store.as_ref(), "exec-agent", 101).await?;
     let (peer_id, e_id) = (actor_id(&peer)?, actor_id(&exec_ag)?);
     store.join_board(&exec_ag, board.board.id).await?;
-    let exec = Reg::Exec {
-        argv: vec!["/bin/true".into()],
-        cwd: None,
-        timeout_secs: 30,
-        env: vec![],
-        content: Notice,
-        escalate_to: None,
-    };
-    let ep = AgentPatch {
-        delivery_channels: Some(vec![exec]),
-        ..Default::default()
-    };
-    store.update_agent(&admin, e_id, ep).await?;
+    set_ch(
+        e_id,
+        serde_json::json!({"kind":"exec","argv":["/bin/true"]}),
+    )
+    .await?;
     let dep = make_item(&store, board.board.id, None, "Dep", 102)
         .await?
         .item;
@@ -8874,6 +8860,7 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
         async move { st.move_item(&ctx, id, to, None, pre).await }
     };
     mv(&peer, t3.id, active).await?;
+    mv(&on_behalf, t3.id, done).await?;
     let own = board_core::SetOwner {
         owner: Some(peer_id),
         ..Default::default()
@@ -8887,7 +8874,7 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
         questions: None,
     };
     store.set_waiting(&peer, t3.id, wq, pre).await?;
-    mv(&owner, t3.id, done).await?;
+    mv(&owner, t3.id, active).await?;
     assert!(drain(200, Out::Delivered, None).await? >= 1);
     assert_eq!(
         (
@@ -8898,10 +8885,17 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
             cnt(w_id, Topic::WaitingOn).await?,
             store.unread_count(w_id).await?,
         ),
-        (before, 0, 0, 1, 1, 3)
+        (before, 1, 0, 2, 1, 5)
     );
     assert!(cnt(o_id, Topic::Status).await? >= 1 && cnt(e_id, Topic::Status).await? >= 1);
     store.mark_read(&worker, None).await?;
+    // Fleet JSON notice strips status values; summary mode keeps owner unread.
+    set_ch(w_id, fleet("notice", "json")).await?;
+    mv(&peer, t3.id, done).await?;
+    assert!(drain(240, Out::Delivered, None).await? >= 1);
+    assert_eq!(cnt(w_id, Topic::Status).await?, 1);
+    store.mark_read(&worker, None).await?;
+    set_ch(w_id, fleet("notice", "text")).await?;
     mv(&peer, t3.id, active).await?;
     assert!(drain(300, Out::Dead, None).await? >= 1);
     assert_eq!(cnt(w_id, Topic::Status).await?, 1);

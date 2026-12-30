@@ -598,8 +598,10 @@ the digest unchanged, and keeps `mentioned` and `waiting_on` rows up to 500
 above the limit so comment and wait ids are not folded. For agent identities, commenting on an item marks read
 its already delivered agent-authored `mentioned` and `comment` notices on that
 item (`board inbox list` prints `cleared by answer today` when non-zero and
-`cleared_by_answer_today` in `--json`), and a succeeded `fleet` delivery marks
-read agent-authored `status`, `owner` and `deps_cleared` notices in that batch.
+`cleared_by_answer_today` in `--json`), and a succeeded `text`-format `fleet`
+delivery marks read agent-authored plain `status` transitions (without a custom
+move message) and `deps_cleared` notices in that batch. `owner` notices and
+`json`-format `fleet` deliveries stay unread.
 Human accounts, human-authored notices, and local-administrator notices are
 never auto-cleared. At or above the limit, the server folds other
 board notices into the digest. The displayed unread count includes the digest

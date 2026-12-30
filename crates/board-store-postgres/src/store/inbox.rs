@@ -357,11 +357,18 @@ pub(super) fn clear_fleet_delivered(
     if batch.channel.registration.kind() != board_core::DeliveryChannelKind::Fleet {
         return Ok(());
     }
-    let sql = "SELECT m.data FROM @.deliveries d JOIN @.messages m ON m.id=d.message_id JOIN @.agents r ON r.id=m.recipient AND r.kind='agent' JOIN @.events e ON e.seq=m.event_seq JOIN @.agents a ON a.id=e.actor AND a.kind='agent' WHERE d.batch_key=$1 AND d.channel_id=$2 AND d.state='delivered' AND m.recipient=$3 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('status','owner','deps_cleared') ORDER BY m.seq";
-    let rows = m.c.datas::<Message>(
+    let sql = "SELECT m.data FROM @.deliveries d JOIN @.messages m ON m.id=d.message_id JOIN @.agents r ON r.id=m.recipient AND r.kind='agent' JOIN @.events e ON e.seq=m.event_seq AND e.via IS NULL JOIN @.agents a ON a.id=e.actor AND a.kind='agent' WHERE d.batch_key=$1 AND d.channel_id=$2 AND d.state='delivered' AND m.recipient=$3 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('status','deps_cleared') ORDER BY m.seq";
+    let mut rows = m.c.datas::<Message>(
         sql,
         &[&batch.key, &batch.channel.id, &batch.agent.id.to_string()],
     )?;
+    rows.retain(|m| {
+        board_core::delivery::fleet_delivered_clearable(
+            &batch.channel.registration,
+            &batch.payload,
+            m,
+        )
+    });
     mark_messages(m, batch.agent.id, rows, false).map(|_| ())
 }
 
