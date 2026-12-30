@@ -441,7 +441,7 @@ pub(crate) fn backend(
 /// can not read its `/proc` files. Other systems have no such
 /// switch.
 #[cfg(target_os = "linux")]
-fn set_not_dumpable() -> Result<(), Refused> {
+pub(crate) fn set_not_dumpable() -> Result<(), Refused> {
     nix::sys::prctl::set_dumpable(false)
         .map_err(|_| Refused::new(1, "could not make the process non-dumpable"))
 }

@@ -647,9 +647,12 @@ check finds a schema or permission error, boardd reports that error.
 To upgrade, stop boardd and run `boardd migrate` as the owner. Apply the
 [runtime table grants](#runtime-table-grants) as the owner, then start the
 new boardd. Boardd exits with code 4 if the schema is at a different version.
-Never migrate down. On Linux, boardd sets the process non-dumpable before it
-reads the URL. macOS has no such switch: use the URL file and never the
-plist (see [`macos-launchd.md`](macos-launchd.md)).
+Never migrate down. On Linux, a PostgreSQL start and `boardd migrate` make the
+process non-dumpable as their first step: it writes no core dump, and another
+process of the same user gets no debugger access to it. `exec` resets this flag.
+Boardd sets it again at entry to `main`. macOS has no such switch.
+Use the URL file on both systems. On macOS, keep the URL out of the plist
+(see [`macos-launchd.md`](macos-launchd.md)).
 
 ## The database URL
 
@@ -684,9 +687,9 @@ from an argument. An argument is shown by `ps`, shell history and usage errors.
     and then run `chmod`.
 - **Named pipes:** a named pipe (or a link to one) is refused with no
   wait, as a URL file or a CA file.
-- **`ps` and `/proc`:** a URL in `BOARD_DATABASE_OWNER_URL` is in the process
-  environment. The same user (and root) can read it with `ps eww` on macOS or
-  `/proc/<pid>/environ` on Linux. Use the `_FILE` variable.
+- **`ps` and `/proc`:** the same user can read a URL in the environment with
+  `ps eww` on macOS or through `/proc/<pid>/environ` on Linux before the
+  flag is set. Root can read the environment. Use the `_FILE` variable.
 - `boardd` does not pass `BOARD_DATABASE_*` variables to a delivery process.
   An exec channel that names one is refused.
 - `boardd` logs no part of the URL. The driver and TLS log targets are
