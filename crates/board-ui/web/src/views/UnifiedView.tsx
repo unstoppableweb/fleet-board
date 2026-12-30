@@ -1566,7 +1566,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               const bindPager = (button: HTMLButtonElement): void => {
                 onCleanup(() => {
                   if (document.activeElement === button && !hasMore()) {
-                    button.closest(".grouped")?.querySelector<HTMLElement>(".grouped-toggle")?.focus();
+                    button.closest(".grouped")?.querySelector<HTMLElement>(".grouped-toggle")?.focus({ preventScroll: !button.matches(":focus-visible") });
                   }
                 });
               };
