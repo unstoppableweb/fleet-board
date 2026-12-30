@@ -5,6 +5,8 @@ mod process;
 #[cfg(test)]
 mod tests;
 
+use crate::board::is_stopped_write;
+
 pub use channels::{Attempt, DeliveryChannel, ExecChannel, FleetChannel, WebhookChannel};
 
 use board_core::{
@@ -17,7 +19,7 @@ use board_protocol::{
 };
 use board_store::{
     BATCH_FAILING_LIMIT_MS, ChannelProbe, DeliveryBatch, DeliveryOutcome, ItemVisibility, Store,
-    StoreError, VisibilityScope, WAIT_BACKOFF_CAP_MS,
+    VisibilityScope, WAIT_BACKOFF_CAP_MS,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -967,10 +969,10 @@ async fn finish_batch(store: &dyn Store, batch: &DeliveryBatch, result: Attempt)
             }
         }
     };
-    if store
+    if let Err(error) = store
         .finish_delivery_with_failure(batch, outcome, failure, now)
         .await
-        .is_err()
+        && !is_stopped_write(store, &error)
     {
         // The durable in-flight lease is reclaimed later or on restart. Do not
         // log store error text, which can contain registration parameters.
@@ -1174,8 +1176,10 @@ async fn settle_pending_repoint(
     let settled = match settled {
         Ok(true) => true,
         Ok(false) => false,
-        Err(_) => {
-            tracing::error!(channel = channel.id, "delivery.repoint.settle.failed");
+        Err(error) => {
+            if !is_stopped_write(store, &error) {
+                tracing::error!(channel = channel.id, "delivery.repoint.settle.failed");
+            }
             false
         }
     };
@@ -1398,7 +1402,7 @@ async fn deliver_probe(
     };
     let failure = transport.as_ref().and_then(Attempt::failure).cloned();
     if let Some(failure) = &failure
-        && store
+        && let Err(error) = store
             .delivery_probe_failed(
                 probe.agent.id,
                 &probe.channel.id,
@@ -1406,7 +1410,7 @@ async fn deliver_probe(
                 Timestamp::now(),
             )
             .await
-            .is_err()
+        && !is_stopped_write(store.as_ref(), &error)
     {
         tracing::error!(channel = probe.channel.id, "delivery.record.failed");
     }
@@ -1559,13 +1563,6 @@ const MAX_AGENT_CHANNELS: u32 = 64;
 
 /// How many due channels one scheduled claim leases into the queue.
 const RECOVERY_BATCH: u32 = 16;
-
-fn is_stopped_write(store: &dyn Store, error: &StoreError) -> bool {
-    matches!(
-        error,
-        StoreError::Unavailable(_) | StoreError::WriteOutcomeUnknown
-    ) && crate::board::writer_stopped(store)
-}
 
 /// Leases degraded channels for recovery probes into the queue: up to
 /// `RECOVERY_BATCH` due ones (`agent: None`), or every degraded channel of a

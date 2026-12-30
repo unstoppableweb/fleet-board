@@ -3879,6 +3879,7 @@ async fn a_writer_panic_reports_the_outcome_of_the_active_batch() -> TestResult 
         task::Poll,
         time::Duration,
     };
+    use test_support::CommitFault;
 
     for (after_commit, first_replied) in [(false, false), (true, false), (true, true)] {
         let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
@@ -3891,16 +3892,14 @@ async fn a_writer_panic_reports_the_outcome_of_the_active_batch() -> TestResult 
         let cursor = store.head().await?;
         let mut feed = store.feed();
         let mut inbox = store.inbox_feed();
-        if first_replied {
-            test_support::set_commit_fault(&store, test_support::CommitFault::PanicBetweenReplies);
+        let fault = if first_replied {
+            CommitFault::PanicBetweenReplies
         } else if after_commit {
-            test_support::set_commit_probe(
-                &store,
-                Some(Arc::new(|_, _| panic!("stop after the commit"))),
-            );
+            CommitFault::PanicAfterCommit
         } else {
-            test_support::set_commit_fault(&store, test_support::CommitFault::PanicBeforeCommit);
-        }
+            CommitFault::PanicBeforeCommit
+        };
+        test_support::set_commit_fault(&store, fault);
         let (release, reached) = test_support::hold_next_batch(&store);
         let mut first = pin!(store.create_item(&admin, task_input(board, "First item")?, None));
         let mut second = pin!(store.create_item(&admin, task_input(board, "Second item")?, None));
@@ -3935,31 +3934,34 @@ async fn a_writer_panic_reports_the_outcome_of_the_active_batch() -> TestResult 
             assert!(matches!(second, Err(StoreError::Unavailable(_))));
         }
         assert!(matches!(alone, Err(StoreError::Unavailable(_))));
+        poll_fn(|cx| {
+            let board = pin!(feed.recv()).poll(cx);
+            let private = pin!(inbox.recv()).poll(cx);
+            let expected = if after_commit {
+                matches!(
+                    (&board, &private),
+                    (
+                        Poll::Ready(Err(FeedError::Lagged(0))),
+                        Poll::Ready(Err(FeedError::Lagged(0)))
+                    )
+                )
+            } else {
+                board.is_pending() && private.is_pending()
+            };
+            assert!(
+                expected,
+                "{fault:?}: board feed {board:?}, inbox feed {private:?}"
+            );
+            Poll::Ready(())
+        })
+        .await;
         let conn = rusqlite::Connection::open(dir.path().join("board.db"))?;
         let count: i64 = conn.query_row("SELECT count(*) FROM items", [], |row| row.get(0))?;
         assert_eq!(count, if after_commit { 3 } else { 1 });
-        if first_replied {
-            let replay = store
-                .events_after(&cursor, &EventFilter::default(), 10)
-                .await?;
-            assert_eq!(replay.len(), 2);
-            poll_fn(|cx| {
-                let board = pin!(feed.recv()).poll(cx);
-                let private = pin!(inbox.recv()).poll(cx);
-                assert!(
-                    matches!(
-                        (&board, &private),
-                        (
-                            Poll::Ready(Err(FeedError::Lagged(0))),
-                            Poll::Ready(Err(FeedError::Lagged(0)))
-                        )
-                    ),
-                    "expected replay requests on both feeds, got {board:?} and {private:?}"
-                );
-                Poll::Ready(())
-            })
-            .await;
-        }
+        let replay = store
+            .events_after(&cursor, &EventFilter::default(), 10)
+            .await?;
+        assert_eq!(replay.len(), if after_commit { 2 } else { 0 });
     }
     Ok(())
 }

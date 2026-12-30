@@ -4507,9 +4507,13 @@ One database file `$BOARD_HOME/board.db`.
   feeds before it replies. Subscribers read from their last cursors to get
   any events and inbox notices that the database stored.
 - The same stop applies if a rollback during pruning or savepoint cleanup
-  leaves the transaction open, or if the writer panics.
-  If a panic interrupts replies after a successful `COMMIT`, each write in
-  that transaction with no reply reports `WriteOutcomeUnknown`.
+  leaves the transaction open. A writer panic also stops writes.
+  The panic guard settles the redaction generation and ends pending read
+  watches without an event number. If a batch committed or its commit outcome
+  is unknown, the guard requests replay on both feeds when replies remain.
+  It requests replay before it signals the stop. Writes with those pending
+  replies report `WriteOutcomeUnknown`. Other interrupted writes report
+  `unavailable`. A panic before `COMMIT` sends no replay request.
 - **Reads** run on a small pool of read-only connections (default 5) via
   `spawn_blocking`; each snapshot read is one read transaction (consistent
   with the cursor it returns).
