@@ -1649,8 +1649,12 @@ impl Board {
                     match board.expire_due_agents(128).await {
                         Ok(expired) if !expired.is_empty() => {}
                         Ok(_) => break,
-                        Err(_) => {
-                            tracing::error!("agent.expiry_sweep.failed");
+                        Err(error) => {
+                            if error.code != board_protocol::ErrorCode::Unavailable
+                                || !writer_stopped(board.store.as_ref())
+                            {
+                                tracing::error!("agent.expiry_sweep.failed");
+                            }
                             failed = true;
                             break;
                         }
@@ -6764,6 +6768,11 @@ pub fn map_store_error(error: StoreError) -> ApiError {
             ApiError::internal("internal store error")
         }
     }
+}
+
+/// The store logs a permanent writer failure before it sends this signal.
+pub(crate) fn writer_stopped(store: &dyn Store) -> bool {
+    store.writer_stop().is_some_and(|stop| *stop.borrow())
 }
 
 /// Reports a stopped store. An answer about a committed delete and a
