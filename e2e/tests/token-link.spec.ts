@@ -773,12 +773,10 @@ const topmostIsSwitch = (page: Page): Promise<boolean> =>
     const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
     return hit?.closest('[data-testid="token-switch"]') !== null && hit !== null;
   });
-const focusInSwitch = (page: Page): Promise<boolean> => page.evaluate(() => document.activeElement?.closest('[data-testid="token-switch"]') != null);
-
 // Review run 3 on PR #80: the question opened over an attachment preview is
 // drawn on top and takes the keys first: focus in it, Tab kept in it, and
 // Escape answers it (Stay) while the preview stays open.
-for (const start of ["tab", "guest"]) test(`the switch question over an open attachment preview is on top and owns Escape and Tab (${start})`, async ({ page }) => {
+for (const start of ["tab", "report", "guest"]) test(`the switch question over an open attachment preview is on top and owns Escape and Tab (${start})`, async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "over-preview");
   const other = await newAgent(state, "over-preview-b", "human");
@@ -793,8 +791,10 @@ for (const start of ["tab", "guest"]) test(`the switch question over an open att
   await preview.getByRole("button", { name: "Check for HTML" }).click();
   await expect(preview.getByTestId("report")).toHaveAttribute("data-state", "loaded");
   const tab = preview.getByRole("tab", { selected: true });
-  const opener = start === "tab" ? tab : preview.frameLocator("iframe").frameLocator("iframe").getByRole("button", { name: "Plan" });
-  const target = start === "tab" ? tab : preview.locator("iframe");
+  const opener = start === "guest"
+    ? preview.frameLocator("iframe").frameLocator("iframe").getByRole("button", { name: "Plan" })
+    : start === "report" ? preview.getByRole("button", { name: "Source", exact: true }) : tab;
+  const target = start === "guest" ? preview.locator("iframe") : opener;
   await opener.focus();
   await expect(opener).toBeFocused();
   await expect(target).toBeFocused();
@@ -803,13 +803,15 @@ for (const start of ["tab", "guest"]) test(`the switch question over an open att
   await page.evaluate((v) => (location.hash = `#token=${encodeURIComponent(v)}`), other.token);
   await expect(switchDialog(page)).toBeVisible();
   expect(await topmostIsSwitch(page), "the question is drawn above the preview").toBe(true);
-  await expect.poll(() => focusInSwitch(page)).toBe(true);
-  for (let i = 0; i < 3; i++) {
-    await page.keyboard.press("Tab");
-    expect(await focusInSwitch(page), `focus stays in the question after Tab ${i + 1}`).toBe(true);
-  }
+  const stay = page.getByTestId("token-switch-stay");
+  const confirm = page.getByTestId("token-switch-confirm");
+  await expect(stay).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(stay).toBeFocused();
   await page.keyboard.press("Shift+Tab");
-  expect(await focusInSwitch(page)).toBe(true);
+  await expect(confirm).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(switchDialog(page)).toHaveCount(0);
   await expect(preview, "Escape answered the question, not the preview").toBeVisible();
@@ -819,7 +821,7 @@ for (const start of ["tab", "guest"]) test(`the switch question over an open att
   await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${state.agent.name} `));
   expect(await storedIs(page, other.token)).toBe(false);
   // The next Escape closes the preview.
-  if (start === "guest") await tab.focus();
+  if (start !== "tab") await tab.focus();
   await page.keyboard.press("Escape");
   await expect(preview).toHaveCount(0);
 });
