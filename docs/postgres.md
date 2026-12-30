@@ -16,7 +16,8 @@ lock row, and in about 14 seconds at most when two checks fail (an
 estimate: see "The workspace lock"). A store that is paired with the
 lock also checks `pg_catalog.pg_locks` on its own transaction
 connection in each write, right before COMMIT (matching the lock
-session's backend PID, current database OID, and advisory lock key).
+session's backend PID and start time, current database OID, and advisory
+lock key).
 Boardd stops without a drain of queued writes. At commit:
 
 - A missing lock row, or a failed check, trips the shared `WriteFence`,
@@ -454,12 +455,12 @@ direct SQL.
   watchdog directly on a dedicated OS thread, with no wait on Tokio.
 - **Pre-commit lock check:** the store writer uses a separate session
   paired with `WorkspaceLock`'s shared `WriteFence` (which carries the
-  lock session's backend PID and advisory key). Every write path checks
-  `WriteFence` at submission (biased `select!` when waiting for queue
+  lock session's backend PID, start time, and advisory key). Every write
+  path checks `WriteFence` at submission (biased `select!` when waiting for queue
   capacity), before each attempt, across reconnect failures, and before
   `db::commit`. Right before sending COMMIT, `db::commit` queries
   `pg_catalog.pg_locks` on the write connection for the lock session's
-  exact PID, current database OID, and advisory key. A missing row
+  PID and start time, current database OID, and advisory key. A missing row
   (even if a successor boardd took the same key on another PID), a
   query error and an unreadable result each trip `WriteFence`, arm the
   exit watchdog, and roll back the transaction. The write returns the
@@ -469,6 +470,8 @@ direct SQL.
   write of a successor by `settings.postgres_write_lock`. A COMMIT
   with a disrupted reply leaves the caller without a result. The
   check applies to stores that are paired with a `WorkspaceLock`.
+  If the writer trips the fence first, boardd logs
+  `daemon.workspace_lock_check_failed` and starts shutdown.
   `boardd migrate` keeps its lock watched, checks the lock before it
   connects and right before its COMMIT, and cancels the running
   statement when the lock ends (exiting with code 1 and printing

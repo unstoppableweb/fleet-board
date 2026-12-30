@@ -3121,11 +3121,51 @@ async fn register_typed(store: &dyn Store, name: &str) -> Result<(), StoreError>
         })
 }
 
+/// The writer needs the backend start time as well as the lock row.
+pub fn lock_check_requires_the_backend_start(new: NewFixture<'_>) -> TestResult {
+    use crate::lock::{LockIdentity, WriteFence};
+    use std::time::SystemTime;
+
+    let s = locked(new)?;
+    let fence = s.lock.fence();
+    let pid = fence.lock_pid().ok_or("the fence has no PID")?;
+    let mut other = s.workspace.migrator.connect(NoTls)?;
+    let start: Option<SystemTime> = other
+        .query_one(
+            "SELECT backend_start FROM pg_catalog.pg_stat_get_activity($1)",
+            &[&pid],
+        )?
+        .try_get(0)?;
+    assert!(start.is_none(), "the other role can read the backend start");
+    let identity = fence.identity().ok_or("the fence has no lock identity")?;
+    let other_start = WriteFence::with_identity(
+        Some(LockIdentity {
+            backend_start: SystemTime::UNIX_EPOCH,
+            ..*identity
+        }),
+        std::sync::Weak::new(),
+    );
+    for (config, fence, name) in [
+        (&s.workspace.migrator, fence.clone(), "unreadable-start"),
+        (&s.workspace.runtime, other_start, "different-start"),
+    ] {
+        let store = PgStore::open_with_fence(config, NoTls, &s.workspace.schema, None, fence)?;
+        let result = s.rt.block_on(register_typed(&store, name));
+        assert!(
+            matches!(&result, Err(StoreError::Unavailable(text)) if text == FENCED),
+            "the write must require a matching backend start for {name}: {result:?}"
+        );
+    }
+    assert_eq!(agent_count(&s.workspace)?, 1);
+    Ok(())
+}
+
 /// A lock check that fails with a database error trips the fence and
 /// returns `FENCED`, which no retry runs again. The write rolls back,
 /// the arm gets one message and the next write is refused with no wait.
 pub fn lock_check_error_trips_fence_and_refuses_next_write(new: NewFixture<'_>) -> TestResult {
     let s = locked(new)?;
+    let mut watch = s.lock.lost();
     let head_before = s.rt.block_on(s.store.head())?;
     let (arm_tx, arm_rx) = mpsc::channel();
     s.lock.attach_arm(arm_tx);
@@ -3141,6 +3181,14 @@ pub fn lock_check_error_trips_fence_and_refuses_next_write(new: NewFixture<'_>) 
     );
     assert!(!fence.take_probe_failure(), "the fault was not consumed");
     assert!(fence.is_tripped(), "the fence was not tripped");
+    let signal = s.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), watch.wait_for(|ended| *ended)).await
+    });
+    assert!(matches!(signal, Ok(Ok(_))), "the lock watch did not signal");
+    assert!(
+        fence.write_check_failed(),
+        "the fence did not report the writer check"
+    );
     assert_eq!(agent_count(&s.workspace)?, 1, "the write committed");
     assert_eq!(s.rt.block_on(s.store.head())?, head_before);
     assert!(
@@ -3255,6 +3303,7 @@ pub fn lock_loss_at_commit_trips_fence_and_rolls_back(new: NewFixture<'_>) -> Te
         "event head moved after failed pre-commit lock check"
     );
     assert!(store.test_fence().is_tripped(), "the fence was not tripped");
+    assert!(*lock.lost().borrow(), "the lock watch did not signal");
     // trip() sends the arm message before it returns, outside the state
     // mutex; the 60-second tick keeps the lock monitor from tripping
     // first.

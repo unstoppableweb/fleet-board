@@ -6313,13 +6313,16 @@ daemon the lock thread detects a missing lock row in about 5 seconds
 (one check), or in about 14 seconds at most when two checks fail. A
 store that is paired with the lock also checks `pg_catalog.pg_locks`
 on the transaction connection of each write, right before COMMIT
-(matching the lock session's exact backend PID, current database OID,
-and advisory lock key). At commit:
+(matching the lock session's backend PID and start time, current
+database OID, and advisory lock key). At commit:
 
 - A missing row, a failed query or an unreadable result trips the
   shared `WriteFence` (waking waiters and arming the exit watchdog)
   and rolls back with no COMMIT sent. The write returns the fixed
   fence text, which is not the retry text, so no retry runs it again.
+  The writer trips the fence under the discovery guard and signals
+  the daemon monitor. The monitor logs `daemon.workspace_lock_check_failed`
+  and starts shutdown when the writer trips the fence first.
 - A fence trip that the local `db::unfenced` check after the
   `pg_locks` check sees rolls back with no COMMIT sent.
 - A loss after the last check, and before the server ends COMMIT, can

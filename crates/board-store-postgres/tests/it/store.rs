@@ -68,6 +68,7 @@ cases! {
     reconnect_failure_during_loss_returns_fenced,
     lock_loss_at_commit_trips_fence_and_rolls_back,
     lock_check_error_trips_fence_and_refuses_next_write,
+    lock_check_requires_the_backend_start,
     fence_trip_after_lock_check_sends_no_commit,
     close_ends_after_a_panicking_reconnect, host_lists_follow_the_driver_rules,
     queued_delegate_write_checks_expiry, queued_demotion_checks_backup_admin_expiry, queued_removal_keeps_expired_sole_admin, queued_add_and_registration_check_expiry, refused_writes_release_the_write_lock, failed_writer_checks_close_the_session,

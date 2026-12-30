@@ -649,6 +649,34 @@ fn an_invalid_schema_name_is_refused_before_connecting() {
 }
 
 #[test]
+fn the_same_schema_name_has_a_lock_in_each_database() -> TestResult {
+    use crate::connect::url_of;
+    use board_store_postgres::{Endpoint, TlsMode};
+
+    let workspace = Workspace::new()?;
+    let mut admin = workspace.admin()?;
+    let name = format!("{}_db", workspace.schema);
+    admin
+        .batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+        .map_err(safe("create the second test database"))?;
+    let mut database = TemporaryDatabase { admin, name };
+    let config = workspace.runtime_config();
+    let mut other_config = config.clone();
+    other_config.dbname(&database.name);
+    let first = Endpoint::new(&url_of(&config)?, TlsMode::Disable, None)?
+        .lock_workspace(&workspace.schema)?;
+    let second = Endpoint::new(&url_of(&other_config)?, TlsMode::Disable, None)?
+        .lock_workspace(&workspace.schema)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let ended = rt.block_on(async { (first.release().await, second.release().await) });
+    assert_eq!(ended, (false, false));
+    database.remove()?;
+    Ok(())
+}
+
+#[test]
 fn a_non_utf8_database_is_refused_before_creating_tables() -> TestResult {
     let mut config = server_config()?;
     let mut admin = connect(&config, "connect to create a LATIN1 database")?;

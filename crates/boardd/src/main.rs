@@ -556,18 +556,21 @@ impl KeptLock {
         let (stopped, stop) = tokio::sync::watch::channel(false);
         let mut watch = lock.lost();
         let monitor_fence = fence.clone();
-        let monitor_guard = Arc::clone(&discovery_guard);
         let monitor = tokio::spawn(async move {
             // Also covers a lock-thread panic (sender closed).
-            let _ = watch.wait_for(|ended| *ended).await;
-            {
-                let _g = monitor_guard
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if watch.wait_for(|ended| *ended).await.is_err() {
                 monitor_fence.trip();
             }
             arm_exit_failsafe();
-            tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
+            if monitor_fence.write_check_failed() {
+                tracing::error!(
+                    "daemon.workspace_lock_check_failed: the writer failed to verify the workspace lock"
+                );
+            } else {
+                tracing::error!(
+                    "daemon.workspace_lock_lost: the workspace lock was lost; stopping"
+                );
+            }
             let _ = stopped.send(true);
         });
         Self {
