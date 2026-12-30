@@ -1632,7 +1632,17 @@ impl Board {
         let _invalidate = MutateGuard(&self.unread_cache, true);
         let expired = self.store.expire_agents(&ctx, limit).await;
         drop(guards);
-        let expired = expired.map_err(map_store_error)?.value;
+        let report = |error| {
+            tracing::error!("agent.expiry_sweep.failed");
+            error
+        };
+        let expired = expired
+            .map_err(|error| {
+                let stopped = is_stopped_write(self.store.as_ref(), &error);
+                let error = map_store_error(error);
+                if stopped { error } else { report(error) }
+            })?
+            .value;
         for agent_id in &expired {
             if !raised.contains(agent_id) {
                 self.disables.raise(*agent_id);
@@ -1643,9 +1653,10 @@ impl Board {
                 .store
                 .get_agent(&AgentLookup::Id(*agent_id))
                 .await
-                .map_err(map_store_error)?;
+                .map_err(map_store_error)
+                .map_err(report)?;
             self.presence.update_agent(&agent, Timestamp::now());
-            self.revoke_stale(*agent_id).await?;
+            self.revoke_stale(*agent_id).await.map_err(report)?;
         }
         Ok(expired)
     }
@@ -1660,12 +1671,7 @@ impl Board {
                     match board.expire_due_agents(128).await {
                         Ok(expired) if !expired.is_empty() => {}
                         Ok(_) => break,
-                        Err(error) => {
-                            if error.code != board_protocol::ErrorCode::Unavailable
-                                || !writer_stopped(board.store.as_ref())
-                            {
-                                tracing::error!("agent.expiry_sweep.failed");
-                            }
+                        Err(_) => {
                             failed = true;
                             break;
                         }
@@ -6811,9 +6817,12 @@ pub fn map_store_error(error: StoreError) -> ApiError {
     }
 }
 
-/// The store logs a permanent writer failure before it sends this signal.
-pub(crate) fn writer_stopped(store: &dyn Store) -> bool {
-    store.writer_stop().is_some_and(|stop| *stop.borrow())
+/// A write error that needs no second log after a permanent writer stop.
+pub(crate) fn is_stopped_write(store: &dyn Store, error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Unavailable(_) | StoreError::WriteOutcomeUnknown
+    ) && store.writer_stop().is_some_and(|stop| *stop.borrow())
 }
 
 /// Reports a stopped store. An answer about a committed delete and a
@@ -7990,6 +7999,54 @@ mod tests {
     use board_store_sqlite::SqliteStore;
 
     use super::*;
+
+    #[tokio::test]
+    async fn writer_stop_suppresses_only_stop_errors() {
+        use board_store_sqlite::test_support::{CommitFault, set_commit_fault};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("board.db")).unwrap();
+        let cases = [
+            (StoreError::Unauthorized, false),
+            (StoreError::NotFound { what: "agent" }, false),
+            (
+                StoreError::Conflict(board_core::ConflictReason::ItemDone),
+                false,
+            ),
+            (
+                StoreError::Forbidden(board_store::ForbiddenReason::WaitTargetOnly),
+                false,
+            ),
+            (StoreError::LocalAdminRequired, false),
+            (StoreError::Invalid(String::new()), false),
+            (StoreError::TokenInText { field: "title" }, false),
+            (StoreError::SnapshotRequired, false),
+            (StoreError::Unavailable(String::new()), true),
+            (StoreError::WriteOutcomeUnknown, true),
+            (StoreError::SchemaMismatch(String::new()), false),
+            (StoreError::Unsupported("operation"), false),
+            (StoreError::QueryBudget(String::new()), false),
+            (StoreError::QueryBusy(String::new()), false),
+            (StoreError::Internal(String::new()), false),
+        ];
+        for stopped in [false, true] {
+            if stopped {
+                set_commit_fault(&store, CommitFault::OpenTransaction);
+                assert_eq!(
+                    store.maintain_deliveries(Timestamp::now()).await,
+                    Err(StoreError::WriteOutcomeUnknown)
+                );
+            }
+            assert_eq!(*store.writer_stop().unwrap().borrow(), stopped);
+            for (error, is_stop_error) in &cases {
+                assert_eq!(
+                    is_stopped_write(&store, error),
+                    stopped && *is_stop_error,
+                    "{error:?}, stopped={stopped}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn schema_mismatch_maps_to_non_retryable_unavailable() {

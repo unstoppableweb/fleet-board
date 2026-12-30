@@ -1201,7 +1201,8 @@ impl SqliteStore {
             .await
             .map_err(|e| StoreError::Unavailable(e.to_string()))?;
         let Ok(result) = receive.await else {
-            // A panic can drop a reply before the writer signals.
+            // A panic can drop a reply before the stop signal. Wait for
+            // the signal so the caller can identify the writer stop.
             let _ = self.writer_stop.clone().wait_for(|stopped| *stopped).await;
             return Err(StoreError::Unavailable("writer closed".into()));
         };
@@ -1625,7 +1626,8 @@ fn writer_loop(
                 )
             });
         let may_have_committed = committed.is_ok() || unknown;
-        // The panic guard reports an unknown outcome for each pending reply.
+        // On panic, these pending replies require replay on both feeds.
+        // The guard reports an unknown outcome for each reply.
         let replies = if may_have_committed {
             stop_on_panic.1.insert(replies)
         } else {
