@@ -15,6 +15,9 @@
 @media (min-width: 900px) {
   .nav-board-row:not(:hover, :focus-within) .nav-board-menu { opacity: 0; }
 }
+@media (max-width: 899px) {
+  .nav-board-menu { min-width: 44px; min-height: 44px; }
+}
 
 #nav-boards .entity-icon { margin-inline-end: var(--space-tight); }
 
