@@ -6660,10 +6660,10 @@ to `53`. Both stores preserve the old clock when upgrading.
   ownership for themselves, owner edits and comments, and `heartbeat_item`
   (owner only; anyone else gets `conflict/owner_mismatch`). A delegated hand-off
   starts without activity. A claim that reopens a done item refreshes
-  assignment time and keeps the same owner's activity time. An owner change
-  discards the former owner's clock and release clears both fields. Activity
-  moves forward within a tenure. A
-  heartbeat or an owner comment bumps no `version` and writes one
+  assignment time. It advances activity only when the resulting owner makes
+  the claim. An owner change discards the former owner's clock and release
+  clears both fields. Activity moves forward within a tenure. A heartbeat or
+  an owner comment bumps no `version` and writes one
   `owner_activity` event; a keyed retry of a heartbeat replays without a
   second event. `list_items` and `find_items` take `stale_for_secs` (owned
   and with a liveness time older than the daemon's cutoff),

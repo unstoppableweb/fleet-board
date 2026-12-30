@@ -8662,11 +8662,7 @@ fn claim_one(
     t.card.claimed_at = Some(m.ctx.now);
     t.card.reset_owner_activity(old.owner.as_ref(), m.ctx.now);
     t.card.owner_assigned_at = Some(m.ctx.now);
-    if was_done {
-        changed_without_activity(m, &mut t)?;
-    } else {
-        changed(m, &mut t)?;
-    }
+    changed(m, &mut t)?;
     let reason = if was_done {
         HandOffReason::Reopened
     } else if old.owner.is_some() {

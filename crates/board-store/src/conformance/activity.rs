@@ -429,7 +429,7 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     let reopened = store
         .claim_item(
-            &at(&owner, 24),
+            &at(&bystander, 24),
             claimed_item.id,
             ClaimItem {
                 owner: owner_id,
@@ -473,6 +473,40 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     assert_eq!(returned.value.owner_assigned_at, Some(Timestamp(26)));
     assert_eq!(returned.value.owner_active_at, None);
+
+    for (actor, new_owner, now, steal) in [
+        (&owner, owner_id, 28, false),
+        (&bystander, actor_id(&bystander)?, 30, true),
+    ] {
+        store
+            .move_item(
+                &at(&owner, now - 1),
+                claimed_item.id,
+                MoveTo {
+                    status: done,
+                    position: Position::Bottom,
+                },
+                None,
+                Precondition::default(),
+            )
+            .await?;
+        let reopened = store
+            .claim_item(
+                &at(actor, now),
+                claimed_item.id,
+                ClaimItem {
+                    owner: new_owner,
+                    to_status: None,
+                    message: None,
+                    steal,
+                    reopen: true,
+                },
+                Precondition::default(),
+            )
+            .await?;
+        assert_eq!(reopened.value.owner_assigned_at, Some(Timestamp(now)));
+        assert_eq!(reopened.value.owner_active_at, Some(Timestamp(now)));
+    }
 
     let queued_item = make_item(
         &store,

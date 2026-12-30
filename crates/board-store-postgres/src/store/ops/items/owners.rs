@@ -202,7 +202,7 @@ pub(in crate::store) fn claim_item(
     t.card
         .reset_owner_activity(before.card.owner.as_ref(), m.ctx.now);
     t.card.owner_assigned_at = Some(m.ctx.now);
-    changed(m, &before, &mut t, !was_done)?;
+    changed(m, &before, &mut t, true)?;
     let old = before.card;
     let reason = if was_done {
         HandOffReason::Reopened
