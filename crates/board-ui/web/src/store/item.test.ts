@@ -3471,12 +3471,57 @@ describe("ItemStore: task relations reconcile by seq (phase 16)", () => {
     expect(controller.relatedItem(parentId)).toBeUndefined();
     await settle();
     expect(reads).toBe(2);
-    expect(controller.relatedItem(parentId)).toBeUndefined();
+    expect(controller.relatedItem(parentId)).toBeNull();
+    expect(controller.relatedItem(parentId, 1)).toBeUndefined();
     await settle();
     expect(controller.relatedItem(parentId)?.title).toBe("Current parent");
     resolveOld(parent("Prior lookup", 6));
     await settle();
     expect(controller.relatedItem(parentId)?.title).toBe("Current parent");
+  });
+
+  it.each([["not_found", 404], ["forbidden", 403]] as const)("keeps a %s related lookup cached after reconnect", async (code, status) => {
+    const parentId = "tsk_parent";
+    const fake = fakeRpc({
+      get_item: ({ item }) => {
+        if (item === parentId) throw new ApiError({ code, message: "Unavailable", retryable: false }, status);
+        return { item: detail(1, "", { parent_id: parentId }), cursor: cursor(10) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 10),
+      item_history: () => page([], 10),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    expect(controller.relatedItem(parentId)).toBeUndefined();
+    await settle();
+    controller.store.touch();
+    expect(controller.relatedItem(parentId)).toBeNull();
+    expect(controller.relatedItem(parentId, 1)).toBeNull();
+    expect(fake.calls.filter(({ params }) => params.item === parentId)).toHaveLength(1);
+  });
+
+  it("retains the event value if a pending related lookup fails", async () => {
+    const parentId = "tsk_parent";
+    let failLookup!: (error: Error) => void;
+    const fake = fakeRpc({
+      get_item: ({ item }) => item === parentId
+        ? new Promise((_resolve, reject) => { failLookup = reject; })
+        : { item: detail(1, "", { parent_id: parentId }), cursor: cursor(10) },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 10),
+      item_history: () => page([], 10),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    expect(controller.relatedItem(parentId)).toBeUndefined();
+    controller.applyEvent(event(12, "item_updated", {
+      item: card(3, { id: parentId, title: "Latest parent" }),
+    }, { item: parentId }));
+    failLookup(new Error("Connection lost"));
+    await settle();
+    expect(controller.relatedItem(parentId, 1)?.title).toBe("Latest parent");
+    expect(fake.calls.filter(({ params }) => params.item === parentId)).toHaveLength(1);
   });
 
   it("restarts pending parent and project lookups when a reload fails", async () => {

@@ -352,7 +352,7 @@ export class ItemController {
   private readonly abort = new AbortController();
   private statusNames = new Map<string, { name: string; category: StatusCategory; role?: string }>();
   private statusRows: readonly Status[] = [];
-  private related = new Map<string, { item?: Related | null; version: number; seq: number; request?: { epoch: number } }>();
+  private related = new Map<string, { item?: Related | null; version: number; seq: number; request?: { epoch: number }; failedAt?: number }>();
   /** The epoch of the comment or history page request in flight (-1: none). */
   private commentsEpoch = -1;
   private historyEpoch = -1;
@@ -1557,9 +1557,10 @@ export class ItemController {
   }
 
   /** Another item on this board (the project or parent), kept current by stream events. */
-  relatedItem(id: string): Related | null | undefined {
+  relatedItem(id: string, liveGeneration = 0): Related | null | undefined {
     const held = this.related.get(id);
     if (held?.item !== undefined || held?.request?.epoch === this.epoch) return held.item;
+    if (held?.failedAt === liveGeneration) return null;
     if (!this.disposed && !this.unavailable && !this.reloadPending) {
       const pending = { version: -2, seq: -1, request: { epoch: this.epoch } };
       this.related.set(id, pending);
@@ -1568,7 +1569,11 @@ export class ItemController {
         if (!current()) return;
         const code = errorCode(error);
         if (code === "not_found" || code === "forbidden") this.putRelated(id, null, -1, -1);
-        else if (this.related.get(id) === pending) this.related.delete(id);
+        else if (this.related.get(id) === pending) {
+          // Use the generation at request start so a reconnect during the read still allows a retry.
+          this.related.set(id, { version: pending.version, seq: pending.seq, failedAt: liveGeneration });
+          this.store.touch();
+        }
       };
       void this.call("get_item", { item: id }).then(
         ({ item, cursor }) => this.sameStore(cursor)

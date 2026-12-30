@@ -410,11 +410,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const copyToast = createToast("status");
   onCleanup(copyToast.dispose);
   createEffect(() => { if (blocked()) copyToast.dispose(); });
+  const streamLive = createMemo(() => props.streamState?.() === "live");
+  const liveGeneration = createMemo((generation) => streamLive() ? generation + 1 : generation, 0);
   const related = (id: () => string | undefined): Accessor<Related | null | undefined> => () => {
     track();
-    props.streamState?.();
     const key = id();
-    return key ? controller.relatedItem(key) : undefined;
+    return key ? controller.relatedItem(key, liveGeneration()) : undefined;
   };
   const parentItem = related(() => card()?.parent_id);
   const projectItem = related(() => card()?.project_id);
