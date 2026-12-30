@@ -3925,7 +3925,10 @@ pub async fn board_order_contract(store: Arc<dyn Store>) -> CaseResult {
     let current = read().await?;
     assert_eq!(current.ids, [second, first]);
     assert_eq!(save(current.ids, current.revision).await?.value, 1);
-    assert!(store.get_board_order(&owner.actor).await?.ids.is_empty());
+    assert_eq!(
+        store.get_board_order(&owner.actor).await?,
+        board_core::board::BoardOrder::default()
+    );
     let admin = WriteCtx {
         actor: board_core::ActorRef::LocalAdmin,
         ..reader.clone()
