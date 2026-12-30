@@ -84,7 +84,13 @@ export type WaitingProps = {
 export function WaitingSection(props: { panel: WaitingProps; startAsking: boolean }): JSX.Element {
   const p = props.panel;
   const [busy, setBusy] = createSignal(false);
-  const [clearConfirm, setClearConfirm] = createSignal<{ key: string; asker?: string; apply: () => void }>();
+  const [clearConfirm, setClearConfirm] = createSignal<{ key: string; asker?: string; recipient?: string; apply: () => void }>();
+  const clearTitle = () => {
+    const pending = clearConfirm();
+    return redactText(pending?.asker && pending.recipient
+      ? `Clear @${pending.asker}'s question to @${pending.recipient}?`
+      : "Clear this question?");
+  };
   const [asking, setAsking] = createSignal(props.startAsking);
   const [replaceWait, setReplaceWait] = createSignal<string>();
   const multi = p.features?.includes("wait.multi");
@@ -281,7 +287,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
           </Button>
         </Show>
       </div>
-      <ConfirmDialog open={!!clearConfirm()} title={redactText(clearConfirm()?.asker ? `Clear @${clearConfirm()?.asker}’s question?` : "Clear this question?")} action="Clear"
+      <ConfirmDialog open={!!clearConfirm()} title={clearTitle()} action="Clear"
         onCancel={() => setClearConfirm(undefined)} onConfirm={() => {
           const pending = clearConfirm();
           setClearConfirm(undefined);
@@ -298,7 +304,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
           const count = () => row()?.question_count ?? questions()?.length ?? 0;
           const mine = () => on()?.id === p.self;
           const clearAction = () => waitClearAction(row(), p.self, p.features, clear,
-            p.forceClear ? (apply) => setClearConfirm({ key, asker: row()?.waiting_by?.name, apply }) : undefined);
+            p.forceClear ? (apply) => setClearConfirm({ key, asker: row()?.waiting_by?.name, recipient: on()?.name, apply }) : undefined);
           return (
           <div class="waiting-block" data-testid="waiting-block" data-agent={on()?.id} data-wait={row()?.wait_id}>
             <p class="waiting-who">
