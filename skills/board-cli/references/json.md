@@ -573,10 +573,11 @@ If that wait reaches its deadline, the client sends no command RPC and returns t
 
 If the connection closes after the transport accepts an RPC or upload, the error is `unavailable`.
 The error has `details.outcome: "unknown"` and `details.method`. This error maps to exit 9.
-For `timeout` and these disconnect errors, `retryable` is true for RPC reads and keyed requests only.
+For `timeout` and these disconnect errors of an RPC, `retryable` is true for reads and keyed requests only.
+These rules do not cover a download: its timeout is retryable with no key, and its disconnect exits 1.
 An upload requires a key for `retryable: true`. A batch shows the upload error in `failed[].error`.
 An all-channel probe shows the channel error in `errors[].error`. The first error sets the exit code.
-Check the recipient before you repeat a probe. The daemon can send a new probe if you reuse the key.
+A probe takes no idempotency key. Check the recipient before you repeat a probe.
 
 | Exit | Meaning |
 |---|---|
