@@ -6151,7 +6151,7 @@ fn pg_workspace_tables(client: &mut Client, schema: &str) -> Result<Vec<String>,
 
 #[test]
 fn project_milestones_upgrade_from_13_and_constraints() -> TestResult {
-    let workspace = version_thirteen_workspace()?;
+    let workspace = title_fold_workspace(13)?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     seed_slug_owner(&mut migrator, schema)?;
