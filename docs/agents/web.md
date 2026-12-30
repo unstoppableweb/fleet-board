@@ -3140,9 +3140,9 @@ The priority picker. No server change: `update_item` takes `priority`.
   giving focus back to the card from the keyboard or a pick; its keys never
   reach the board. `0`–`4` pick at once, on a card and in the panel's
   menu (Linear's numbers: 0 none, 1 urgent, 2 high, 3 medium, 4 low). A pick sends `update_item { priority }`
-  with a fresh idempotency key through the card's own board's
-  `BoardController.setPriority` (the unified view's card goes to its board),
-  optimistically (see "Store rules"). A refusal rolls back and shows a toast
+  with a fresh idempotency key through `setPriority` in `store/boardWrites.ts`,
+  using the card's own board controller. The pick applies optimistically
+  (see "Store rules"). A refusal rolls back and shows a toast
   ("Join this board to set the priority of demo#4." for a non-member; a 403
   gets the app's own toast). In the unified view the column reorders at once
   (its order is priority first); when that (or a rollback) moves the card
@@ -3390,7 +3390,7 @@ dialog. It asks for a title, a markdown description (with the `@`
 autocomplete), the status (the preset, else the board's first queued
 status, else its first; never the Duplicate status), a project (tasks), labels
 (one per group), and an optional owner and subscribers, and sends
-`create_item` with `position: "top"` through `BoardController.createItem`.
+`create_item` with `position: "top"` through `createItem` in `store/boardWrites.ts`.
 Its fields are the kit's (docs/design/forms.md): `TextField` and `TextArea`
 (the `MentionField` wraps the kit field and finds its textarea), `Select`
 for Status (with its glyph) and Project, `SelectMany` for Labels (led by

@@ -1937,6 +1937,10 @@ test("lazy panels load their code and stylesheet on demand, styled, with Retry o
   await openBoard(page, state, slug);
   const lazyCss = await page.evaluate(() => [...document.querySelectorAll('link[rel="stylesheet"]')].map((l) => l.getAttribute("href") ?? "").filter((h) => h.includes("panelStyles")));
   expect(lazyCss, "the panels' stylesheet is not in the first load").toEqual([]);
+  const modulePreloads = () => page.locator('link[rel="modulepreload"]').evaluateAll(
+    (links) => links.map((link) => link.getAttribute("href")),
+  );
+  const initialPreloads = await modulePreloads();
 
   await page.locator('[data-testid="inbox-toggle"]').click();
   await expect(page.getByTestId("lazy-error")).toBeVisible();
@@ -1945,7 +1949,7 @@ test("lazy panels load their code and stylesheet on demand, styled, with Retry o
   await expect(page.getByTestId("inbox-panel")).toBeVisible();
   // `.inbox-list { list-style: none }` lives only in inbox-panel.css.
   await expect(page.getByTestId("inbox-panel").locator(".inbox-list, [data-testid=inbox-empty]").first()).toBeVisible();
-  await expect(page.locator('link[rel="modulepreload"][href*="/InboxPanel-"]')).toHaveCount(0);
+  expect(await modulePreloads(), "opening Inbox adds no JavaScript dependency preload hints").toEqual(initialPreloads);
   expect(await page.evaluate(() => document.querySelector(".inbox-body")?.getBoundingClientRect().width ?? 0)).toBeGreaterThan(0);
   expect(await page.evaluate(() => getComputedStyle(document.querySelector(".inbox-body")!).paddingTop)).toBe("0px");
   await page.keyboard.press("Escape");
