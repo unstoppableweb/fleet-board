@@ -124,7 +124,7 @@ before the retry, except for a batch that a restart or an expired lease
 reclaimed, whose process was not observed), `fleet_not_found`,
 `http_status`, `network` and `refused`.
 `unauthorized_caller` means that fleetd refused boardd as an unverified
-caller: fleet exited 1 and printed exactly its refusal line (`fleet: send turn: Unauthorized: Refused to act on session …`) for this channel's session. Any other failure, one that quotes that text included, is `exit_status`. It is
+caller: fleet exited 1 and printed exactly its refusal line (`fleet: send turn: Unauthorized: Refused to act on session …`, or the same text in the JSON error object on the last stderr line) for this channel's session. Any other failure, one that quotes that text included, is `exit_status`. It is
 `dead` at once, not retried, and the channel degrades at once. Its notices
 (the refused ones too) wait, and the next successful probe re-arms them. A `hint:` line follows: run boardd under launchd, not from
 a fleet session ([launchd](../../../docs/macos-launchd.md)), then probe again. Three consecutive dead batches (or one

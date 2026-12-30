@@ -825,22 +825,23 @@ impl DeliveryFailure {
     /// fleet prints the refusal as one line and exits 1:
     /// `fleet: send turn: Unauthorized: Refused to act on session S (target
     /// mode M, caller floor F): this would act with more autonomy than this
-    /// caller has. …`. The whole of stderr must be that one line (a trailing
-    /// newline aside), in valid UTF-8, with:
+    /// caller has. …`. Stderr, in valid UTF-8, must hold it in a form that
+    /// [`fleet_error_words`] reads, with:
     /// - S equal to `session`, the channel's own target, in fleet's id format
     ///   (`ses_` and 26 lowercase base32hex characters);
     /// - M and F from fleet's mode names;
-    /// - fleet's fixed text after them, exactly, with nothing after it.
+    /// - fleet's fixed text after them, exactly, then nothing or ` Reason: …`
+    ///   (that part changes between fleet versions and is not matched).
     ///
     /// The detail is `fleet refused the caller: session S, target mode M,
     /// caller floor F`: only the channel's own session and two fixed names, so
     /// no byte of stderr is stored. Free text is never stored.
     #[must_use]
     pub fn fleet_refusal_detail(stderr: &[u8], session: &str) -> Option<DeliveryFailureDetail> {
-        const PREFIX: &str = "fleet: send turn: Unauthorized: Refused to act on session ";
-        // fleet-rs `crates/fleet-daemon/src/reach.rs` (`refusal`): the whole
-        // text after the floor mode, matched exactly.
-        const TAIL: &str = "): this would act with more autonomy than this caller has. \
+        const PREFIX: &str = "send turn: Unauthorized: Refused to act on session ";
+        // fleet-rs `crates/fleet-daemon/src/reach.rs` (`refusal`): the text
+        // after the floor mode, up to its reason, matched exactly.
+        const TAIL: &str = ": this would act with more autonomy than this caller has. \
                             Ask the person to do it themselves (in their own terminal or in \
                             the fleet app); do not try to work around this.";
         if !valid_fleet_session(session) || stderr.len() > FLEET_REFUSAL_MAX_BYTES {
@@ -848,15 +849,15 @@ impl DeliveryFailure {
         }
         let text = std::str::from_utf8(stderr).ok()?;
         let line = text.strip_suffix('\n').unwrap_or(text);
-        if line.contains(['\n', '\r']) {
-            return None;
-        }
-        let rest = line.strip_prefix(PREFIX)?.strip_prefix(session)?;
+        let words = fleet_error_words(line, "unauthorized")?;
+        let rest = words.strip_prefix(PREFIX)?.strip_prefix(session)?;
         let rest = rest.strip_prefix(" (target mode ")?;
         let (target, rest) = rest.split_once(", caller floor ")?;
         let (floor, rest) = rest.split_once(')')?;
         let modes_ok = FLEET_MODES.contains(&target) && FLEET_MODES.contains(&floor);
-        let tail_ok = format!("){rest}") == TAIL;
+        let tail_ok = rest
+            .strip_prefix(TAIL)
+            .is_some_and(|reason| reason.is_empty() || reason.starts_with(" Reason: "));
         (modes_ok && tail_ok).then(|| {
             DeliveryFailureDetail(format!(
                 "fleet refused the caller: session {session}, target mode {target}, caller floor {floor}"
@@ -868,8 +869,28 @@ impl DeliveryFailure {
 /// fleet's autonomy modes, the only values a refusal detail can carry.
 const FLEET_MODES: &[&str] = &["plan", "ask", "accept_edits", "full_access"];
 
-/// The longest stderr that can be fleet's refusal (it is about 330 bytes).
+/// The longest stderr that can be fleet's refusal (it is about 550 bytes).
 const FLEET_REFUSAL_MAX_BYTES: usize = 1024;
+
+/// The words of a fleet error, without `fleet: `, from stderr without its last
+/// newline. Fleet prints an error as text, which must be the whole of stderr,
+/// or under `--json` as one object with `code` and `message` on the last line,
+/// after any progress or warning lines; there the code must be `code`. The
+/// words are one line.
+#[must_use]
+pub fn fleet_error_words(stderr: &str, code: &str) -> Option<String> {
+    let last = stderr.rsplit('\n').next()?;
+    let words = if last.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(last).ok()?;
+        if value.get("code")?.as_str()? != code {
+            return None;
+        }
+        value.get("message")?.as_str()?.to_owned()
+    } else {
+        stderr.strip_prefix("fleet: ")?.to_owned()
+    };
+    (!words.contains(['\n', '\r'])).then_some(words)
+}
 
 /// Whether `session` has fleet's session id format: `ses_` and 26 lowercase
 /// base32hex characters (`0-9`, `a-v`).
@@ -1682,6 +1703,33 @@ mod failure_detail_tests {
     }
 
     #[test]
+    fn a_detail_is_built_from_the_json_form_of_the_refusal() {
+        let line = refusal(SES, "full_access", "plan");
+        let message = line.trim_end().strip_prefix("fleet: ").unwrap();
+        let json = |code: &str, message: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"code": code, "message": message})
+            )
+        };
+        assert_eq!(detail(&json("unauthorized", message)), detail(&line));
+        assert!(detail(&line).is_some());
+        // Progress and warning lines can come before the object.
+        let warned = format!("warning: swordfish\n{}", json("unauthorized", message));
+        assert_eq!(detail(&warned), detail(&line));
+        for stderr in [
+            format!("warning: swordfish\n{line}"),
+            json("conflict", message),
+            json("unauthorized", &format!("{message} swordfish")),
+            json("unauthorized", &format!("{message}\nswordfish")),
+            json("unauthorized", &format!("relay: {message}")),
+            format!("{}swordfish\n", json("unauthorized", message)),
+        ] {
+            assert_eq!(detail(&stderr), None, "{stderr}");
+        }
+    }
+
+    #[test]
     fn a_detail_is_built_only_from_fleets_exact_refusal() {
         assert_eq!(
             detail(&refusal(SES, "full_access", "plan")).as_deref(),
@@ -1689,6 +1737,10 @@ mod failure_detail_tests {
                 "fleet refused the caller: session ses_0abcdefghijklmnopqrstuv999, target mode full_access, caller floor plan"
             )
         );
+        // Fleet ends the sentence with a reason, which is not stored.
+        let real = refusal(SES, "full_access", "plan");
+        let reasoned = real.replace("around this.", "around this. Reason: swordfish.");
+        assert_eq!(detail(&reasoned), detail(&real));
         let other = "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa";
         let json = format!(
             r#"{{"code":"unauthorized","debug":"{}"}}"#,

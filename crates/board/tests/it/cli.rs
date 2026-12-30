@@ -8487,6 +8487,14 @@ fn delivery_failure_detail_never_holds_secrets_or_message_text() -> Result<()> {
         );
         assert!(!seen.contains("swordfish"), "{shown}:\n{seen}");
     }
+    // Fleet ends the sentence with a reason. That text is not stored.
+    fs::write(
+        &stderr_line,
+        format!("{} Reason: swordfish\n", refusal(ses)),
+    )?;
+    let seen = outputs("builder")?;
+    assert!(seen.contains("fleet refused the caller"), "{seen}");
+    assert!(!seen.contains("swordfish"), "{seen}");
     // fleet's exact refusal with an exit code other than 1 is not the refusal.
     fs::write(&exit_code, "3")?;
     fs::write(&stderr_line, refusal(ses))?;

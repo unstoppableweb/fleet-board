@@ -1556,7 +1556,12 @@ async fn only_a_complete_not_found_refuses_a_pending_session() -> TestResult {
     let missing = "fleet: get session: NotFound: ses_pending not found\n";
     let other = "fleet: get session: Internal: NotFound: no such session\n";
     let oversized = format!("{missing}{}", "x".repeat(8192));
-    for reply in ["", missing.trim_end(), other, &oversized] {
+    let json = concat!(
+        r#"{"code":"not_found","message":"get session: NotFound: ses_pending not found"}"#,
+        "\n"
+    );
+    let other_code = json.replace("\"not_found\"", "\"internal\"");
+    for reply in ["", missing.trim_end(), other, &oversized, &other_code] {
         let (args, channel) = repoint_worker_case("w", "w", "p", "p", false, Some(reply)).await?;
         assert_eq!(args.len(), 2);
         assert_eq!(channel.pending_session.as_deref(), Some("ses_pending"));
@@ -1570,6 +1575,14 @@ async fn only_a_complete_not_found_refuses_a_pending_session() -> TestResult {
         board_core::RepointRefusedReason::SessionUnknown
     );
     assert_eq!(args[2], "--json session send ses_current - --if-state idle");
+    // The JSON form of the same error, alone and after a warning line.
+    for reply in [json.to_owned(), format!("warning: x\n{json}")] {
+        let (_, channel) = repoint_worker_case("w", "w", "p", "p", false, Some(&reply)).await?;
+        assert_eq!(
+            channel.repoint_refused.map(|refused| refused.reason),
+            Some(board_core::RepointRefusedReason::SessionUnknown)
+        );
+    }
     Ok(())
 }
 

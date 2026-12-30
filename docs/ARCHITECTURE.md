@@ -7838,16 +7838,20 @@ pending | retrying → cancelled
   cannot be told apart from a secret or from message text a process echoes.
   The one detail is a template boardd writes itself for fleet's caller
   refusal: `fleet refused the caller: session S, target mode M, caller floor
-  F`. It exists only when fleet exited 1 and its whole stderr is exactly that
-  refusal's one line (`fleet: send turn: Unauthorized: Refused to act on
-  session S (target mode M, caller floor F): this would act with more
-  autonomy than this caller has. …`, the complete line and nothing more, at
-  most 1 KiB, valid UTF-8), with S
+  F`. It exists only when fleet exited 1 and printed that refusal in one of
+  two forms: the whole stderr is the one line `fleet: send turn:
+  Unauthorized: Refused to act on session S (target mode M, caller floor F):
+  this would act with more autonomy than this caller has. …`, or the last
+  line of stderr is one JSON object with `code` `unauthorized` and with that
+  text, without `fleet: `, as `message` (other lines may come before it, and
+  other keys are ignored). Fleet's sentence is complete and exact; only
+  ` Reason: …` may follow it, which is not stored. Stderr is at most 1 KiB of
+  valid UTF-8, with S
   equal to the channel's own session in fleet's id format (`ses_` and 26
   lowercase base32hex characters) and M, F from fleet's mode names (`plan`,
   `ask`, `accept_edits`, `full_access`). So the detail holds no byte of
-  stderr. Any other failure (JSON, a quoted refusal, another session, extra
-  lines, long or binary output) keeps its exit status and stores no
+  stderr. Any other failure (another code, a quoted refusal, another session,
+  extra words, long or binary output) keeps its exit status and stores no
   detail. A webhook response body is never kept. The store keeps it as the
   channel's `last_error`, written in the transaction that finishes the batch
   (or, for a probe, `delivery_probe_failed`): the same failure again keeps
