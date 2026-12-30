@@ -3121,18 +3121,115 @@ async fn register_typed(store: &dyn Store, name: &str) -> Result<(), StoreError>
         })
 }
 
+/// The writer needs the backend start time as well as the lock row.
+pub fn lock_check_requires_the_backend_start(new: NewFixture<'_>) -> TestResult {
+    use crate::lock::{LockIdentity, WriteFence};
+    use std::time::SystemTime;
+
+    let s = locked(new)?;
+    let fence = s.lock.fence();
+    let pid = fence.lock_pid().ok_or("the fence has no PID")?;
+    let mut other = s.workspace.migrator.connect(NoTls)?;
+    let start: Option<SystemTime> = other
+        .query_one(
+            "SELECT backend_start FROM pg_catalog.pg_stat_get_activity($1)",
+            &[&pid],
+        )?
+        .try_get(0)?;
+    assert!(start.is_none(), "the other role can read the backend start");
+    let identity = fence.identity().ok_or("the fence has no lock identity")?;
+    let other_start = WriteFence::with_identity(
+        Some(LockIdentity {
+            backend_start: SystemTime::UNIX_EPOCH,
+            ..*identity
+        }),
+        std::sync::Weak::new(),
+    );
+    for (config, fence, name) in [
+        (&s.workspace.migrator, fence.clone(), "unreadable-start"),
+        (&s.workspace.runtime, other_start, "different-start"),
+    ] {
+        let store = PgStore::open_with_fence(config, NoTls, &s.workspace.schema, None, fence)?;
+        let result = s.rt.block_on(register_typed(&store, name));
+        assert!(
+            matches!(&result, Err(StoreError::Unavailable(text)) if text == FENCED),
+            "the write must require a matching backend start for {name}: {result:?}"
+        );
+    }
+    assert_eq!(agent_count(&s.workspace)?, 1);
+    Ok(())
+}
+
+/// The writer check counts a lock only in the database of the writer.
+pub fn lock_check_ignores_a_lock_in_another_database(new: NewFixture<'_>) -> TestResult {
+    use crate::{TlsMode, connect::Connector, lock::WorkspaceLock};
+
+    let workspace = new()?;
+    let name = format!("{}_db", workspace.schema);
+    let mut admin = workspace.admin.connect(NoTls)?;
+    admin.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))?;
+    let mut other = workspace.runtime.clone();
+    other.dbname(&name);
+    let connector = Connector::new(TlsMode::Disable, None)?;
+    let lock = WorkspaceLock::take(
+        &other,
+        &connector,
+        &workspace.schema,
+        Duration::from_secs(60),
+        None,
+    )?;
+    let store = PgStore::open_with_fence(
+        &workspace.runtime,
+        NoTls,
+        &workspace.schema,
+        None,
+        lock.fence().clone(),
+    )?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(register_typed(&store, "other-database"));
+    assert!(
+        matches!(&result, Err(StoreError::Unavailable(text)) if text == FENCED),
+        "expected FENCED, got {result:?}"
+    );
+    assert_eq!(agent_count(&workspace)?, 0, "the write committed");
+    drop(store);
+    rt.block_on(lock.release());
+    admin.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))?;
+    Ok(())
+}
+
 /// A lock check that fails with a database error trips the fence and
 /// returns `FENCED`, which no retry runs again. The write rolls back,
 /// the arm gets one message and the next write is refused with no wait.
 pub fn lock_check_error_trips_fence_and_refuses_next_write(new: NewFixture<'_>) -> TestResult {
     let s = locked(new)?;
+    let mut watch = s.lock.lost();
     let head_before = s.rt.block_on(s.store.head())?;
     let (arm_tx, arm_rx) = mpsc::channel();
     s.lock.attach_arm(arm_tx);
     let fence = s.store.test_fence();
     fence.arm_probe_failure();
+    // While the discovery guard is held, the trip of the writer waits.
+    let discovery = s.lock.discovery_guard();
+    let held = discovery
+        .lock()
+        .map_err(|_| "the discovery guard is poisoned")?;
+    let store_th = Arc::clone(&s.store);
+    let mut write =
+        s.rt.spawn(async move { register_typed(&*store_th, "probe-err").await });
+    let early =
+        s.rt.block_on(async { tokio::time::timeout(Duration::from_millis(500), &mut write).await });
+    assert!(
+        early.is_err(),
+        "the write did not wait for the discovery guard"
+    );
+    assert!(!fence.is_tripped(), "the fence tripped under a held guard");
+    drop(held);
     let err =
-        s.rt.block_on(register_typed(&*s.store, "probe-err"))
+        s.rt.block_on(write)
+            .map_err(|_| "writer task panicked")?
             .err()
             .ok_or("the write should fail")?;
     assert!(
@@ -3141,6 +3238,14 @@ pub fn lock_check_error_trips_fence_and_refuses_next_write(new: NewFixture<'_>) 
     );
     assert!(!fence.take_probe_failure(), "the fault was not consumed");
     assert!(fence.is_tripped(), "the fence was not tripped");
+    let signal = s.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), watch.wait_for(|ended| *ended)).await
+    });
+    assert!(matches!(signal, Ok(Ok(_))), "the lock watch did not signal");
+    assert!(
+        fence.write_check_failed(),
+        "the fence did not report the writer check"
+    );
     assert_eq!(agent_count(&s.workspace)?, 1, "the write committed");
     assert_eq!(s.rt.block_on(s.store.head())?, head_before);
     assert!(
@@ -3255,6 +3360,7 @@ pub fn lock_loss_at_commit_trips_fence_and_rolls_back(new: NewFixture<'_>) -> Te
         "event head moved after failed pre-commit lock check"
     );
     assert!(store.test_fence().is_tripped(), "the fence was not tripped");
+    assert!(*lock.lost().borrow(), "the lock watch did not signal");
     // trip() sends the arm message before it returns, outside the state
     // mutex; the 60-second tick keeps the lock monitor from tripping
     // first.

@@ -569,6 +569,7 @@ fn refusal(error: &RuntimeOpenError, failure: Option<TlsFailure>) -> Refused {
         ),
         RuntimeOpenError::UnsupportedServerVersion
         | RuntimeOpenError::UnsupportedEncoding
+        | RuntimeOpenError::WorkspaceLockMismatch
         | RuntimeOpenError::AuthenticationFailed => (1, error.to_string()),
         RuntimeOpenError::Database | RuntimeOpenError::Unreachable => {
             return database_fault(error, failure);

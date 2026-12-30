@@ -282,6 +282,15 @@ impl PgStore {
         T::Stream: Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
+        if !crate::migrate::valid_schema_name(schema) {
+            return Err(RuntimeOpenError::InvalidSchemaName);
+        }
+        if fence
+            .identity()
+            .is_none_or(|id| id.key != crate::lock::lock_key(schema))
+        {
+            return Err(RuntimeOpenError::WorkspaceLockMismatch);
+        }
         Self::open_core(config, tls, schema, expected, fence, 1024)
     }
 

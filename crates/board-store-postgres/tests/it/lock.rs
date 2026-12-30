@@ -16,7 +16,8 @@ use std::{
 };
 
 use board_store_postgres::{
-    Endpoint, LockError, MigrateError, RuntimeOpenError, TlsMode, lock_key, lock_probe_sql,
+    Endpoint, LockError, MigrateError, RuntimeOpenError, TlsMode, WriteFence, lock_key,
+    lock_probe_sql,
 };
 use postgres::config::Host;
 
@@ -24,6 +25,22 @@ use crate::{connect::url_of, fixture::Workspace, harness::TestResult};
 
 fn endpoint(config: &postgres::Config) -> Result<Endpoint, Box<dyn std::error::Error>> {
     Ok(Endpoint::new(&url_of(config)?, TlsMode::Disable, None)?)
+}
+
+#[test]
+fn a_fenced_open_requires_the_workspace_key() -> TestResult {
+    let workspace = Workspace::new()?;
+    endpoint(&workspace.migrator_config())?.migrate(&workspace.schema)?;
+    workspace.grant_store_access()?;
+    let runtime = endpoint(&workspace.runtime_config())?;
+    let other = runtime.lock_workspace(&format!("{}_b", workspace.schema))?;
+    let errors = [WriteFence::new(), other.fence().clone()].map(|fence| {
+        runtime
+            .open_store_with_fence(&workspace.schema, None, fence)
+            .err()
+    });
+    assert_eq!(errors, [Some(RuntimeOpenError::WorkspaceLockMismatch); 2]);
+    Ok(())
 }
 
 #[test]

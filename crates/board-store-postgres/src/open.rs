@@ -119,6 +119,8 @@ pub enum RuntimeOpenError {
     SchemaCorrupt,
     /// The workspace has a different `store_id` than the caller expected.
     StoreIdMismatch,
+    /// The fence has no lock identity for this workspace schema.
+    WorkspaceLockMismatch,
     /// The server can log bind values: `log_parameter_max_length` (a
     /// superuser or database setting) and `log_parameter_max_length_on_error`
     /// must both be 0. Only the store's sessions check it.
@@ -156,6 +158,7 @@ impl fmt::Display for RuntimeOpenError {
             Self::StoreIdMismatch => {
                 f.write_str("the workspace store_id is not the expected store_id")
             }
+            Self::WorkspaceLockMismatch => f.write_str("the fence needs a lock for this schema"),
             Self::ParameterLogging => {
                 f.write_str("the server can log bind values; set log_parameter_max_length = 0")
             }
