@@ -15,6 +15,7 @@ use crate::{
 };
 
 const UNREAD_LIMIT: u64 = 10_000;
+const WARN_LIMIT: u64 = board_core::limits::INBOX_WARNING_THRESHOLD;
 const EVENT_RETENTION: i64 = 30 * 86_400_000;
 
 pub(crate) fn settings(conn: &Connection) -> Result<Settings> {
@@ -359,17 +360,49 @@ fn moved_to(conn: &Connection, message: &Message) -> Result<Option<board_core::S
 }
 
 fn regular_unread(conn: &Connection, agent: AgentId) -> Result<u64> {
-    let has_digest:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=? AND topic='overflow' AND read_at IS NULL)",[agent.to_string()],|r|r.get(0)).map_err(db::error)?;
-    Ok(unread(conn, agent)?.saturating_sub(u64::from(has_digest)))
+    let sql = "SELECT EXISTS(SELECT 1 FROM messages INDEXED BY messages_digest WHERE recipient=?1 AND topic='overflow' AND read_at IS NULL)+EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND topic='inbox_warning' AND read_at IS NULL)";
+    let ex = conn.query_row(sql, [agent.to_string()], |r| db::unsigned(r, 0));
+    Ok(unread(conn, agent)?.saturating_sub(ex.map_err(db::error)?))
+}
+
+fn clear_warned(conn: &Connection, agent: AgentId) -> Result<()> {
+    let (sql, key) = (
+        "UPDATE settings SET value='false' WHERE key=? AND value='true'",
+        format!("inbox.warned:{agent}"),
+    );
+    conn.execute(sql, [key]).map_err(db::error)?;
+    Ok(())
+}
+
+fn maybe_warn(m: &mut Mutation<'_>, agent: AgentId) -> Result<()> {
+    let (id, key) = (agent.to_string(), format!("inbox.warned:{agent}"));
+    let sql = "SELECT kind='agent' AND NOT EXISTS(SELECT 1 FROM settings WHERE key=?2 AND value='true') FROM agents WHERE id=?1";
+    let q = m
+        .conn
+        .query_row(sql, params![&id, &key], |r| r.get::<_, bool>(0));
+    if q.optional().map_err(db::error)?.unwrap_or(false) {
+        let up = "INSERT INTO settings(key,value) VALUES(?1,'true') ON CONFLICT(key) DO UPDATE SET value='true'";
+        m.conn.execute(up, [&key]).map_err(db::error)?;
+        supersede_unread(m, agent, "inbox_warning")?;
+        let mut msg = board_core::inbox::inbox_warning_message(agent, m.ctx.now);
+        insert(m, &mut msg)?;
+    }
+    Ok(())
 }
 
 fn insert(m: &mut Mutation<'_>, message: &mut Message) -> Result<()> {
+    let regular_before = (message.topic != Some(Topic::InboxWarning))
+        .then(|| regular_unread(m.conn, message.recipient))
+        .transpose()?;
+    if regular_before.is_some_and(|n| n < WARN_LIMIT) {
+        clear_warned(m.conn, message.recipient)?;
+    }
     // Delivery lanes: record the classifier's answer with the message; the
     // outbox row's lane comes from it and the recipient's preferences. An
     // overflow aggregate folds many actors' notices, so the last fold's
     // actor does not count.
     let human = message.kind == MessageKind::Notification
-        && message.topic != Some(Topic::Overflow)
+        && !matches!(message.topic, Some(Topic::Overflow | Topic::InboxWarning))
         && actor_is_human(m)?;
     let moved_to = moved_to(m.conn, message)?;
     message.urgency = Some(board_core::classify(
@@ -403,7 +436,12 @@ fn insert(m: &mut Mutation<'_>, message: &mut Message) -> Result<()> {
             params![db::integer(head.seq.0)?, message.id.to_string()],
         )
         .map_err(db::error)?;
-    crate::delivery::enqueue(m, message, human)
+    crate::delivery::enqueue(m, message, human)?;
+    let add = u64::from(message.topic != Some(Topic::Overflow));
+    if regular_before.is_some_and(|n| n + add >= WARN_LIMIT) {
+        maybe_warn(m, message.recipient)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn read(m: &mut Mutation<'_>, ids: Vec<MessageId>) -> Result<Vec<Message>> {
@@ -503,6 +541,9 @@ pub(crate) fn mark(m: &mut Mutation<'_>, ids: Option<Vec<MessageId>>) -> Result<
         )?;
     }
     crate::delivery::cancel_agent(m.conn, agent, m.ctx.now)?;
+    if !changed.is_empty() && regular_unread(m.conn, agent)? < WARN_LIMIT {
+        clear_warned(m.conn, agent)?;
+    }
     Ok(changed)
 }
 fn clear_overflow(conn: &Connection, agent: AgentId) -> Result<()> {
@@ -524,13 +565,32 @@ fn clear_overflow(conn: &Connection, agent: AgentId) -> Result<()> {
     Ok(())
 }
 
-/// Cancel the superseded digest in the enclosing notification transaction.
-fn cancel_superseded_digest_deliveries(
-    conn: &Connection,
-    message: MessageId,
-    now: Timestamp,
-) -> Result<()> {
-    crate::delivery::cancel_message(conn, message, now)
+/// Cancel and remove an unread singleton notice before inserting its replacement.
+fn supersede_unread(m: &mut Mutation<'_>, agent: AgentId, topic: &str) -> Result<()> {
+    let ag = agent.to_string();
+    let sql = "SELECT id FROM messages WHERE recipient=? AND topic=? AND read_at IS NULL LIMIT 1";
+    let q = m
+        .conn
+        .query_row(sql, params![&ag, topic], |r| r.get::<_, String>(0));
+    let Some(raw) = q.optional().map_err(db::error)? else {
+        return Ok(());
+    };
+    let id: MessageId = raw.parse()?;
+    crate::delivery::cancel_message(m.conn, id, m.ctx.now)?;
+    let del = "DELETE FROM messages WHERE id=?";
+    m.conn.execute(del, [&raw]).map_err(db::error)?;
+    let dec = "UPDATE agents SET unread_count=unread_count-1 WHERE id=?";
+    m.conn.execute(dec, [&ag]).map_err(db::error)?;
+    crate::delivery::cancel_agent(m.conn, agent, m.ctx.now)?;
+    let reason = board_core::MessageRemovalReason::Superseded;
+    emit(
+        m,
+        agent,
+        InboxEventBody::MessagesRemoved {
+            ids: vec![id],
+            reason,
+        },
+    )
 }
 
 fn has_notice_board_access(m: &Mutation<'_>, board: BoardId, recipient: AgentId) -> Result<bool> {
@@ -634,37 +694,7 @@ pub(crate) fn admit_notification(
                 .map_err(db::error)?;
         }
     }
-    let old: Option<String> = m
-        .conn
-        .query_row(
-            "SELECT id FROM messages WHERE recipient=? AND topic='overflow' AND read_at IS NULL",
-            [agent.to_string()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db::error)?;
-    if let Some(id) = old {
-        let id: MessageId = id.parse()?;
-        cancel_superseded_digest_deliveries(m.conn, id, m.ctx.now)?;
-        m.conn
-            .execute("DELETE FROM messages WHERE id=?", [id.to_string()])
-            .map_err(db::error)?;
-        m.conn
-            .execute(
-                "UPDATE agents SET unread_count=unread_count-1 WHERE id=?",
-                [agent.to_string()],
-            )
-            .map_err(db::error)?;
-        crate::delivery::cancel_agent(m.conn, agent, m.ctx.now)?;
-        emit(
-            m,
-            agent,
-            InboxEventBody::MessagesRemoved {
-                ids: vec![id],
-                reason: board_core::MessageRemovalReason::Superseded,
-            },
-        )?;
-    }
+    supersede_unread(m, agent, "overflow")?;
     let mut topics = m
         .conn
         .prepare("SELECT topic,count FROM inbox_overflow_topics WHERE recipient=? ORDER BY topic")

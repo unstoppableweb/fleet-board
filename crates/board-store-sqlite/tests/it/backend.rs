@@ -4679,7 +4679,7 @@ async fn deps_cleared_overflow_digest_counts_only_recipients_with_every_blocker_
     let (topics, items, messages) = digest(ids[0])?;
     assert_eq!(topics, vec![("deps_cleared".to_owned(), 1)]);
     assert_eq!(items, before.0.1 + 1, "the item is counted in the digest");
-    assert_eq!(messages, before.0.2 + 1, "one digest message");
+    assert_eq!(messages, before.0.2 + 2, "one digest and one inbox_warning");
     assert_eq!(
         digest(ids[1])?,
         before.1,
@@ -23404,7 +23404,22 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
         counted,
         ("marker-reads".to_owned(), i64::try_from(item_b.number)?, 1)
     );
+    let wt = Some(board_core::Topic::InboxWarning);
+    let w1 = inbox_of(asker_b.id, wt).await?;
+    assert_eq!(w1.len(), 1);
     drop(connection);
+    let sql = "UPDATE agents SET unread_count=8001 WHERE id=?";
+    Connection::open(&path)?.execute(sql, [asker_b.id.to_string()])?;
+    let msg = board_store::SendMessage {
+        recipients: vec![asker_b.id],
+        subject: None,
+        body: board_core::MessageBody::parse("recross")?,
+        reference: None,
+        urgent: false,
+    };
+    store.send_message(&ctx_a, msg).await?;
+    let w2 = inbox_of(asker_b.id, wt).await?;
+    assert!(w2.len() == 1 && w2[0].id != w1[0].id);
     store.close().await?;
     Ok(())
 }

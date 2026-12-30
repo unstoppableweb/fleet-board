@@ -4448,6 +4448,11 @@ expression: listed
                   "type": "string"
                 },
                 {
+                  "const": "inbox_warning",
+                  "description": "The recipient's inbox reached 80% of its unread limit.",
+                  "type": "string"
+                },
+                {
                   "const": "delivery_degraded",
                   "description": "An agent's delivery channel degraded (sent to its escalation agent).",
                   "type": "string"
@@ -4845,6 +4850,11 @@ expression: listed
                 {
                   "const": "overflow",
                   "description": "Notifications were folded into an overflow digest.",
+                  "type": "string"
+                },
+                {
+                  "const": "inbox_warning",
+                  "description": "The recipient's inbox reached 80% of its unread limit.",
                   "type": "string"
                 },
                 {
@@ -7473,6 +7483,11 @@ expression: listed
                     "type": "string"
                   },
                   {
+                    "const": "inbox_warning",
+                    "description": "The recipient's inbox reached 80% of its unread limit.",
+                    "type": "string"
+                  },
+                  {
                     "const": "delivery_degraded",
                     "description": "An agent's delivery channel degraded (sent to its escalation agent).",
                     "type": "string"
@@ -7582,6 +7597,11 @@ expression: listed
                   {
                     "const": "overflow",
                     "description": "Notifications were folded into an overflow digest.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "inbox_warning",
+                    "description": "The recipient's inbox reached 80% of its unread limit.",
                     "type": "string"
                   },
                   {
