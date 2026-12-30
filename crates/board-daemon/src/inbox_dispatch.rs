@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
+/// Reports a probe that may have sent a message.
+pub fn delivery_probe_outcome_unknown() -> ApiError {
+    unknown_probe_outcome(
+        "The delivery probe may have sent a message. Check the destination before you retry.",
+    )
+}
+
 /// The most stored rows that one `inbox_after` call reads. Rows of a kind
 /// this build does not know are skipped and do not count toward the limit,
 /// so without a cap a long run of them would

@@ -25,6 +25,7 @@ mod presence;
 pub use presence::PresenceStreamGuard;
 
 mod inbox_dispatch;
+pub use inbox_dispatch::delivery_probe_outcome_unknown;
 
 /// Durable inbox notification transports and worker configuration.
 pub mod delivery;

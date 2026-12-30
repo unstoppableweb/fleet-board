@@ -7645,6 +7645,13 @@ pending | retrying → cancelled
   requests. A pass sends at most two wake-up nudges. After shutdown is
   requested no queued or carried probe starts, and the worker closes its
   request queue.
+  After the worker answers a probe, a confirmed token refusal returns HTTP
+  401 with no probe result. A retryable credential check failure or an
+  expired hosted release deadline returns `unavailable` with
+  `details.outcome: "unknown"` and `retryable: false`. A missing worker
+  reply gives this error in local mode and for a Unix socket call from the
+  local administrator. The probe can have sent a message. Check the
+  destination before you send the probe again.
 - **Retries and waits.** Full-jitter exponential backoff (1 s base, 5 min
   cap). A batch is `dead` once it has spent one hour *failing*: each row
   keeps the time spent failing (`failing_ms`, migration `0010`), and an

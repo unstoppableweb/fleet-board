@@ -56,6 +56,7 @@ pub(super) struct LedgerGate {
     failed: AtomicBool,
     /// Fails the next attachment parent read once.
     fail_parent: AtomicBool,
+    fail_probe_cursor: AtomicBool,
 }
 
 impl GateStore {
@@ -484,6 +485,9 @@ impl Store for GateStore {
         self.inner.idempotency_method(agent, key, now).await
     }
     async fn head(&self) -> Result<Cursor, StoreError> {
+        if self.ledger.fail_probe_cursor.swap(false, Ordering::AcqRel) {
+            return Err(StoreError::Unavailable("test hook".to_owned()));
+        }
         self.inner.head().await
     }
     async fn check_cursor(&self, cursor: &Cursor) -> Result<(), StoreError> {
@@ -1374,6 +1378,53 @@ async fn unknown_create_reply_permits_retry_only_with_an_idempotency_key() -> Te
             assert_eq!(replay["replayed"], true);
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sent_probe_reply_without_a_cursor_has_unknown_outcome() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("board.db");
+    let store = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    let gate = Arc::new(GateStore::around(store));
+    let board = Board::new(gate.clone(), meta());
+    let marker = temp.path().join("probe-count");
+    let registered = board
+        .dispatch(
+            request(json!({"method":"register_agent","params":{
+                "name":"probe-agent","delivery_channels":[
+                    {"kind":"exec","argv":["sh","-c","printf x >> \"$1\"","sh",marker]}
+                ]
+            }}))?,
+            &ActorRef::LocalAdmin,
+        )
+        .await?;
+    let channel = registered["agent"]["delivery_channels"][0]["id"]
+        .as_str()
+        .ok_or("channel id")?;
+    let worker = board.start_delivery(board_daemon::delivery::DeliveryConfig {
+        home: temp.path().to_path_buf(),
+        allow_remote_https: false,
+        fleet_bin: None,
+    })?;
+    gate.ledger.fail_probe_cursor.store(true, Ordering::Release);
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        board.dispatch(
+            request(json!({"method":"test_delivery","params":{
+                "agent":"probe-agent","channel":channel
+            }}))?,
+            &ActorRef::LocalAdmin,
+        ),
+    )
+    .await?;
+    board.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(10), worker).await??;
+    assert_eq!(tokio::fs::read(marker).await?.as_slice(), b"x");
+    let error = reply.err().ok_or("expected an error reply")?;
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(!error.retryable);
+    assert!(error.outcome_is_unknown());
     Ok(())
 }
 

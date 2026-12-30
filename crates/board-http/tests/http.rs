@@ -24911,6 +24911,8 @@ async fn assert_rpc_unauthorized(reply: Response<Incoming>) -> TestResult {
     assert!(!reply.headers().contains_key("www-authenticate"));
     let body: Value = serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;
     assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(body["error"]["retryable"], false);
+    assert!(body.get("result").is_none());
     Ok(())
 }
 
@@ -24929,10 +24931,10 @@ async fn rpc_reply_with_an_expired_credential_answers_401() -> TestResult {
     finish_shared(h).await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rpc_probe_reply_after_revocation_answers_401() -> TestResult {
-    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
-    let marker = h.temp.path().join("probe-count");
+async fn start_rpc_probe(
+    h: &Harness,
+    marker: &std::path::Path,
+) -> TestResult<(JoinHandle<()>, Value)> {
     let worker = h
         .board
         .start_delivery(board_daemon::delivery::DeliveryConfig {
@@ -24953,11 +24955,19 @@ async fn rpc_probe_reply_after_revocation_answers_401() -> TestResult {
     let channel = updated["result"]["agent"]["delivery_channels"][0]["id"]
         .as_str()
         .ok_or("channel id")?;
-    let (held, release) = gate.hold_next_guard();
-    let probe = spawn_rpc_reply(
-        &h,
+    Ok((
+        worker,
         json!({"method":"test_delivery","params":{"channel":channel}}),
-    );
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_probe_reply_after_revocation_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let marker = h.temp.path().join("probe-count");
+    let (worker, request) = start_rpc_probe(&h, &marker).await?;
+    let (held, release) = gate.hold_next_guard();
+    let probe = spawn_rpc_reply(&h, request);
     tokio::time::timeout(Duration::from_secs(10), held).await??;
     rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
     release.send(()).map_err(|()| "the reply stopped waiting")?;
@@ -24971,6 +24981,98 @@ async fn rpc_probe_reply_after_revocation_answers_401() -> TestResult {
     h.board.request_shutdown();
     tokio::time::timeout(Duration::from_secs(30), worker).await??;
     finish_shared(h).await
+}
+
+#[tokio::test]
+async fn rpc_probe_reply_has_unknown_outcome_when_the_credential_check_fails() -> TestResult {
+    for (hosted, tcp, at_guard) in [
+        (false, true, false),
+        (false, false, false),
+        (false, true, true),
+        (true, true, true),
+        (true, false, true),
+    ] {
+        let (gate, _) = board_http::test_support::EgressGate::new();
+        gate.open();
+        let h = Arc::new(Harness::start_with_egress_gate(Arc::clone(&gate), hosted).await?);
+        let marker = h.temp.path().join("probe-count");
+        let (worker, request) = start_rpc_probe(&h, &marker).await?;
+        let (held, release) = if at_guard {
+            gate.hold_next_guard()
+        } else {
+            gate.hold_next_reply()
+        };
+        let caller = Arc::clone(&h);
+        let probe =
+            tokio::spawn(async move { caller.rpc_as(tcp, Some(&caller.token), request).await });
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        assert_eq!(tokio::fs::read(marker).await?.as_slice(), b"x");
+        let mut rotation = None;
+        if hosted {
+            board_daemon::test_support::fail_next_revocation_read(&h.board);
+            let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        } else if at_guard {
+            rotation = Some(pending_change(&h, true).await?);
+        } else {
+            board_daemon::test_support::fail_next_credential_check(
+                &h.board,
+                board_store::StoreError::Unavailable("test hook".to_owned()),
+            );
+        }
+        release.send(()).map_err(|()| "the reply stopped waiting")?;
+        let (status, reply) = tokio::time::timeout(Duration::from_secs(30), probe).await???;
+        if let Some((rotate, release_change)) = rotation {
+            refused_change(rotate, release_change).await?;
+        }
+        h.board.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(30), worker).await??;
+        finish_shared(h).await?;
+        assert_unknown_probe_reply(status, &reply);
+    }
+    Ok(())
+}
+
+fn assert_unknown_probe_reply(status: StatusCode, reply: &Value) {
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["code"], "unavailable");
+    assert_eq!(reply["error"]["retryable"], false);
+    assert_eq!(reply["error"]["details"]["outcome"], "unknown");
+    assert!(reply.get("result").is_none());
+}
+
+#[tokio::test]
+async fn rpc_probe_reply_has_unknown_outcome_at_the_hosted_release_deadline() -> TestResult {
+    for revoked in [false, true] {
+        let (gate, _) = board_http::test_support::EgressGate::new();
+        gate.open();
+        let h = Arc::new(Harness::start_with_egress_gate(Arc::clone(&gate), true).await?);
+        let marker = h.temp.path().join("probe-count");
+        let (worker, request) = start_rpc_probe(&h, &marker).await?;
+        let (held, release) = gate.hold_next_credential_read();
+        let probe = spawn_rpc_reply(&h, request);
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        assert_eq!(tokio::fs::read(marker).await?.as_slice(), b"x");
+        if revoked {
+            rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::resume();
+        release.send(()).map_err(|()| "the check did not wait")?;
+        let reply = tokio::time::timeout(Duration::from_secs(30), probe).await???;
+        if revoked {
+            assert_rpc_unauthorized(reply).await?;
+        } else {
+            let status = reply.status();
+            let reply = serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;
+            assert_unknown_probe_reply(status, &reply);
+        }
+        h.board.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(30), worker).await??;
+        finish_shared(h).await?;
+    }
+    Ok(())
 }
 
 /// A `/mcp` tool reply after a confirmed revocation answers 401 with the challenge.

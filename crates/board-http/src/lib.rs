@@ -50,7 +50,9 @@ use board_core::{
     ActorRef, AgentId, AgentLookup, AttachmentId, BoardId, BoardRef, CommentId, Cursor,
     IdempotencyKey, ItemRef, limits::MAX_UNIFIED_BOARDS,
 };
-use board_daemon::{Authenticated, Board, HubItem, map_store_error};
+use board_daemon::{
+    Authenticated, Board, HubItem, delivery_probe_outcome_unknown, map_store_error,
+};
 use board_protocol::{
     ApiError, EventEnvelope, HEADER_X_BOARD_ATTACHMENT_NAME, HEADER_X_BOARD_COMMENT,
     HEADER_X_BOARD_IDEMPOTENCY_KEY, HEADER_X_BOARD_IF_OWNER, HEADER_X_BOARD_ITEM,
@@ -1101,6 +1103,8 @@ enum LastCheck {
     Replay(u64),
     /// A reply that needs a credential check but holds no stored text.
     Credential,
+    /// A delivery probe reply that needs a credential check.
+    DeliveryProbe,
     /// A download's headers: the attachment row must still exist.
     Download {
         generation: u64,
@@ -1132,6 +1136,7 @@ enum LastCheck {
 enum ReplyKind {
     /// No board data: only the credential decides.
     Global,
+    DeliveryProbe,
     /// A read, which the handler runs again after a change.
     Read,
     KeyedReplay,
@@ -1286,7 +1291,7 @@ async fn last_check<'a>(
             membership.is_none().then_some(generation)
         }
         LastCheck::Reply(generation) | LastCheck::Replay(generation) => Some(generation),
-        LastCheck::Credential | LastCheck::Hosted { .. } => None,
+        LastCheck::Credential | LastCheck::DeliveryProbe | LastCheck::Hosted { .. } => None,
         LastCheck::Committed { expected, method } => {
             if store.redaction_generation().started == expected {
                 return Ok(None);
@@ -1313,7 +1318,11 @@ async fn last_check<'a>(
         return Err(board_daemon::board::stored_result_gone());
     }
     if let Some(pending) = pending {
-        return Err(pending);
+        return Err(if matches!(check, LastCheck::DeliveryProbe) {
+            probe_check_error(pending)
+        } else {
+            pending
+        });
     }
     if overtaken {
         return Err(ApiError::unavailable(
@@ -1394,6 +1403,8 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
     Err(match (release, kind) {
         (D::Allow(decision), _) => return Ok(decision),
         (D::Refused(error), _) if refused(&error) => error,
+        (D::Refused(error), K::DeliveryProbe) => probe_check_error(error),
+        (D::DeadlineExceeded, K::DeliveryProbe) => delivery_probe_outcome_unknown(),
         (_, K::UnknownWriteOutcome { retryable }) => ApiError::write_outcome_unknown(retryable),
         (_, K::FirstRunReadMessages) => board_daemon::board::first_run_messages_unreleased(),
         (D::Redacted(_), K::FirstRunData(_) | K::FirstRunError) => {
@@ -1431,6 +1442,14 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
             true,
         ),
     })
+}
+
+fn probe_check_error(error: ApiError) -> ApiError {
+    if error.code == board_protocol::ErrorCode::Unavailable && error.retryable {
+        delivery_probe_outcome_unknown()
+    } else {
+        error
+    }
 }
 
 const HOSTED_DECISION_BUDGET: Duration = Duration::from_secs(5);
@@ -2204,7 +2223,11 @@ async fn dispatch_checked(
         };
         let mut last = match &result {
             Ok(_) if shutdown => Some(check(ReplyKind::Global, None, LastCheck::Credential)),
-            Ok(_) if probe => Some(check(ReplyKind::Global, None, LastCheck::Credential)),
+            Ok(_) if probe => Some(check(
+                ReplyKind::DeliveryProbe,
+                None,
+                LastCheck::DeliveryProbe,
+            )),
             Ok(_) if reread && mutates => Some(check(
                 ReplyKind::KeyedReplay,
                 Some(generation),
@@ -2283,7 +2306,14 @@ async fn dispatch_checked(
                 gate.reply_held().await;
             }
             if !hosted && let Err(error) = board.still_valid(auth).await {
-                return (Err(error), None);
+                return (
+                    Err(if probe {
+                        probe_check_error(error)
+                    } else {
+                        error
+                    }),
+                    None,
+                );
             }
         }
         // A read that a delete or purge followed runs again, and a hosted
