@@ -687,6 +687,9 @@ A different request with the same key returns `idempotency_key_reused`.
 
 If the reply does not arrive after an upload request goes out, `attach add` exits **9**, even for an empty file.
 The upload error has `retryable: true` only if you supplied an idempotency key.
+If an upload reaches its deadline before the client submits the request to the transport, the file reports `unavailable` with `retryable: true`.
+If no earlier try of that file had an unknown outcome, you can retry it without a key. If one had, read the current state first, and keep the same key and arguments.
+The command exits **1** if this is its first failure.
 A batch of files exits with the code of its first failure: read each `failed[].error` before you retry.
 
 If the daemon reports `delivery probe did not finish in time` or `delivery worker stopped` after a probe, the probe may have reached the recipient.
