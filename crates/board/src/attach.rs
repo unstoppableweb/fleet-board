@@ -691,7 +691,10 @@ async fn get(
     } else {
         None
     };
-    let mut download = client.download_attachment(attachment).await?;
+    let mut download = client
+        .download_attachment(attachment)
+        .await
+        .map_err(|error| crate::read_reply_error("attach", error))?;
     let target = get_target(output, &download.attachment.name);
     if let GetTarget::File { path, .. } = &target
         && tokio::fs::try_exists(path).await?
@@ -798,7 +801,11 @@ async fn stage_download(
     // On the heap: a 64 KiB array would make every future awaiting this one large.
     let mut buffer = vec![0_u8; 64 * 1024];
     loop {
-        let read = download.reader.read(&mut buffer).await?;
+        let read = download
+            .reader
+            .read(&mut buffer)
+            .await
+            .map_err(|error| ApiError::unavailable(format!("attach: {error}"), true))?;
         if read == 0 {
             break;
         }

@@ -6857,6 +6857,8 @@ board admin backup <dir>                                # local administrator: a
   first socket write fails, so no byte went out) is `unavailable` with
   `details.outcome: "unknown"`, exit 9. That is the safe side too: a keyed
   retry replays, and an unkeyed caller learns that it may have applied.
+  A reply to `wiki read` or `wiki list` cut after its headers, and a disconnect
+  of the `attach get` download, give retryable `unavailable`, exit 1.
 
   An agent keys `next`, `claim` and `create` before the first request.
   After exit 9, read the current state first. If you retry a keyed write,

@@ -483,6 +483,13 @@ fn error_exit_code(
     }
 }
 
+fn read_reply_error(context: &str, error: ClientError) -> ClientError {
+    match error {
+        ClientError::Io(_) => ApiError::unavailable(format!("{context}: {error}"), true).into(),
+        error => error,
+    }
+}
+
 fn unconfirmed_retryable(error: &ClientError) -> bool {
     match error {
         ClientError::Timeout { retryable, .. } | ClientError::ResponseLost { retryable, .. } => {

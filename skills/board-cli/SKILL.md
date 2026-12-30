@@ -687,12 +687,12 @@ This may have been stored. Read first, then decide.
 
 A request deadline gives `timeout`. A disconnect after the transport accepts the request gives `unavailable`.
 Both errors give `details.outcome: "unknown"` and exit **9**.
-For these RPC errors, `retryable` is true for reads and keyed requests. A download is not an RPC: its timeout is retryable, and its disconnect exits **1**.
+For these RPC errors, `retryable` is true for reads and keyed requests. A download is not an RPC: its timeout is retryable, and its disconnect is retryable and exits **1**.
+A reply to `wiki read` or `wiki list` cut after its headers is retryable `unavailable` and exits **1**.
 The CLI may report exit **9** if it could not confirm that the request went out.
 A failed handshake or refused connection sends no request and exits **1** with
 retryable `unavailable`. For any unknown outcome, read the current state first.
-If you retry a keyed write, use the same key and arguments.
-A different request with the same key returns `idempotency_key_reused`.
+If you retry a keyed write, use the same key and arguments. If the same caller uses a retained key for a different request, the store returns `idempotency_key_reused`.
 
 If the reply does not arrive after an upload request goes out, `attach add` exits **9**, even for an empty file.
 The upload error has `retryable: true` only if you supplied an idempotency key.
@@ -707,7 +707,7 @@ If the daemon reports `delivery probe did not finish in time` or `delivery worke
 These daemon errors have `details.outcome: "unknown"` and `retryable: false` and map to exit **9**.
 Check the recipient before you send another probe.
 
-Set the key with the global `--idempotency-key` or with `BOARD_IDEMPOTENCY_KEY`. Key every `task next`, `task claim` and `task create` with a key derived from the work item, such as `orch-<run>-<item>-claim`, so a retry after exit 9 replays instead of acting twice. Keys are kept for seven days.
+Set the key with the global `--idempotency-key` or with `BOARD_IDEMPOTENCY_KEY`. Key every `task next`, `task claim` and `task create`, for example with `orch-<run>-<item>-claim`. The store can replay a keyed request while it retains the result. Keys expire after seven days.
 
 After the switch to hosted mode, `not_found` on a retry of a keyed write
 from local mode does not prove that the write failed. Read the current state
@@ -717,7 +717,7 @@ first. Do not send the write again with a new key.
 board task claim web/phase-6/client --idempotency-key "orch-$RUN-client-claim" --message "Starting"
 ```
 
-`BOARD_REQUEST_TIMEOUT` overrides the per-request timeout. The default is `30s` for most commands and `5m` for `admin backup`. The maximum is `24h`, so a keyed retry stays within the seven-day retention period. An invalid or longer value exits **64**.
+`BOARD_REQUEST_TIMEOUT` overrides the per-request timeout. The default is `30s` for most commands and `5m` for `admin backup`. The maximum is `24h` per request. An invalid or longer value exits **64**.
 
 ## Gotchas
 

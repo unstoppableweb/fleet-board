@@ -632,7 +632,10 @@ impl Client {
     /// idempotency key when retrying.
     pub async fn call<M: Method>(&self, params: M::Params) -> Result<M::Result, ClientError> {
         let body = self.encode_typed::<M>(&self.welcome.manifest, &params)?;
-        decode_result::<M>(self.rpc(M::NAME, body).await?)
+        self.rpc(M::NAME, body)
+            .await
+            .map_err(|error| self.typed_retry_error::<M>(error))
+            .and_then(decode_result::<M>)
     }
 
     /// [`Client::call`], checked against the daemon that runs it, as
@@ -648,8 +651,16 @@ impl Client {
                 check(manifest)?;
                 self.encode_typed::<M>(manifest, &params)
             })
-            .await?;
+            .await
+            .map_err(|error| self.typed_retry_error::<M>(error))?;
         decode_result::<M>(value)
+    }
+
+    fn typed_retry_error<M: Method>(&self, error: ClientError) -> ClientError {
+        if board_protocol::rpc::METHOD_NAMES.contains(&M::NAME) {
+            return error;
+        }
+        error.with_retryable(!M::MUTATES || self.options.idempotency_key.is_some())
     }
 
     pub(crate) fn check_session_write(
@@ -3534,6 +3545,46 @@ mod tests {
         );
         socket.write_all(headers.as_bytes()).await.unwrap();
         socket.write_all(body).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cut_extension_replies_use_method_metadata_for_retry() {
+        struct Extension<const WRITE: bool>;
+
+        impl<const WRITE: bool> Method for Extension<WRITE> {
+            const NAME: &'static str = "extension";
+            const MUTATES: bool = WRITE;
+            type Params = ();
+            type Result = ();
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let mut client = test_client(
+            home.path(),
+            home.path().join("extension.sock"),
+            Duration::from_secs(2),
+        );
+        client.welcome.manifest.methods.push("extension".to_owned());
+        let listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        let server = tokio::spawn(async move {
+            for key in [None, None, Some("extension-key")] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (_, body) = request_with_body(&mut socket).await;
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["method"], "extension");
+                assert_eq!(request["meta"]["idempotency_key"].as_str(), key);
+            }
+        });
+        let read = client.call::<Extension<false>>(()).await;
+        let write = client.call::<Extension<true>>(()).await;
+        client.options.idempotency_key = Some(IdempotencyKey::parse("extension-key").unwrap());
+        let keyed_write = client.call::<Extension<true>>(()).await;
+        server.await.unwrap();
+        let flags = [read, write, keyed_write].map(|result| match result.unwrap_err() {
+            ClientError::ResponseLost { retryable, .. } => retryable,
+            error => panic!("expected a cut reply: {error}"),
+        });
+        assert_eq!(flags, [true, false, true], "read, write, keyed write");
     }
 
     /// The liveness probe never runs `kill -0` for a pid
