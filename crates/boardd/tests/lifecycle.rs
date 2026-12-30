@@ -620,8 +620,17 @@ async fn check_writer_exit(mode: &str, unknown: bool, stored: usize) -> TestResu
             .map_err(|_| "daemon exit deadline")??;
         assert_eq!(output.status.code(), Some(1));
         let log = String::from_utf8_lossy(&output.stderr);
+        for value in [token, "Review", "review-request", "not authorized"] {
+            assert!(!log.contains(value), "writer log contains a private value");
+        }
+        let errors: Vec<_> = log.lines().filter(|line| line.contains("ERROR")).collect();
         assert_eq!(log.matches("sqlite.writer.stopped").count(), 1);
-        assert_eq!(log.lines().filter(|line| line.contains("ERROR")).count(), 1);
+        assert_eq!(
+            errors.len(),
+            1,
+            "mode={mode} keyed={keyed}\n{}",
+            errors.join("\n")
+        );
         let stop = log
             .lines()
             .find(|line| line.contains("sqlite.writer.stopped"))
@@ -644,9 +653,6 @@ async fn check_writer_exit(mode: &str, unknown: bool, stored: usize) -> TestResu
             stop.contains(&format!("sqlite_error_class={class}")),
             "SQLite error class"
         );
-        for value in [token, "Review", "review-request", "not authorized"] {
-            assert!(!log.contains(value), "writer log contains a private value");
-        }
         let unavailable = reply["error"]["code"] == "unavailable";
         assert!(unavailable, "the write reports unavailable");
         let outcome_unknown = reply["error"]["details"]["outcome"] == "unknown";

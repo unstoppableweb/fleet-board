@@ -17,7 +17,7 @@ use board_protocol::{
 };
 use board_store::{
     BATCH_FAILING_LIMIT_MS, ChannelProbe, DeliveryBatch, DeliveryOutcome, ItemVisibility, Store,
-    VisibilityScope, WAIT_BACKOFF_CAP_MS,
+    StoreError, VisibilityScope, WAIT_BACKOFF_CAP_MS,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -1559,6 +1559,13 @@ const MAX_AGENT_CHANNELS: u32 = 64;
 /// How many due channels one scheduled claim leases into the queue.
 const RECOVERY_BATCH: u32 = 16;
 
+fn is_stopped_write(store: &dyn Store, error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Unavailable(_) | StoreError::WriteOutcomeUnknown
+    ) && crate::board::writer_stopped(store)
+}
+
 /// Leases degraded channels for recovery probes into the queue: up to
 /// `RECOVERY_BATCH` due ones (`agent: None`), or every degraded channel of a
 /// nudged agent. A channel already queued is not queued twice. Returns
@@ -1573,12 +1580,17 @@ async fn claim_channel_probes(
     } else {
         RECOVERY_BATCH
     };
-    let Ok(probes) = store
+    let probes = match store
         .claim_channel_probes(Timestamp::now(), agent, limit)
         .await
-    else {
-        tracing::error!("delivery.probe.claim_failed");
-        return false;
+    {
+        Ok(probes) => probes,
+        Err(error) => {
+            if !is_stopped_write(store, &error) {
+                tracing::error!("delivery.probe.claim_failed");
+            }
+            return false;
+        }
     };
     let full = u32::try_from(probes.len()).unwrap_or(u32::MAX) >= limit;
     for probe in probes {
@@ -2121,7 +2133,9 @@ pub(crate) async fn run(
         #[cfg(not(test))]
         let maintenance_due = now >= maintenance;
         if maintenance_due {
-            if store.maintain_deliveries(now).await.is_err() {
+            if let Err(error) = store.maintain_deliveries(now).await
+                && !is_stopped_write(store.as_ref(), &error)
+            {
                 tracing::error!("delivery.maintenance.failed");
             }
             #[cfg(test)]
