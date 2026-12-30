@@ -4550,8 +4550,9 @@ One database file `$BOARD_HOME/board.db`.
   keyed replay. A new table either gets an INTEGER PRIMARY KEY or joins this
   list with the same proof.
 - **Migrations**: embedded SQL files `migrations/NNNN_name.sql`, numbered,
-  forward-only, applied at open inside a transaction, tracked by `PRAGMA
-  user_version`. Before applying a migration to an existing non-empty file,
+  and applied forward at open inside a transaction tracked by `PRAGMA
+  user_version`. Use the explicit downgrade steps below before opening the
+  database with an older daemon. Before applying a migration to an existing non-empty file,
   a consistent backup is written with `VACUUM INTO
   'board.db.pre-<version>.bak'` (it reads through the WAL, so committed but
   uncheckpointed writes are included; copying the file alone would not).
@@ -5005,7 +5006,8 @@ One database file `$BOARD_HOME/board.db`.
   - `0052` (project appearance) reserves `icon` and `color` in the item card
     and detail JSON without rewriting rows.
   - `0053` (owner assignment) adds nullable `items.owner_assigned_at` and
-    preserves existing clocks. `CURRENT_SCHEMA_VERSION = 53` (exported as
+    preserves existing clocks. See the 53 → 52 downgrade below.
+    `CURRENT_SCHEMA_VERSION = 53` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -6657,8 +6659,10 @@ to `53`. Both stores preserve the old clock when upgrading.
   The card's `owner_active_at` records the owner's own actions, including taking
   ownership for themselves, owner edits and comments, and `heartbeat_item`
   (owner only; anyone else gets `conflict/owner_mismatch`). A delegated hand-off
-  starts without activity. An owner change discards the former owner's clock
-  and release clears both fields. Activity moves forward within a tenure. A
+  starts without activity. A claim that reopens a done item refreshes
+  assignment time and keeps the same owner's activity time. An owner change
+  discards the former owner's clock and release clears both fields. Activity
+  moves forward within a tenure. A
   heartbeat or an owner comment bumps no `version` and writes one
   `owner_activity` event; a keyed retry of a heartbeat replays without a
   second event. `list_items` and `find_items` take `stale_for_secs` (owned

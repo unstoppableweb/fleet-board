@@ -435,6 +435,22 @@ describe("BoardController reconciliation", () => {
     expect(controller.store.card("tsk_22")?.owner_active_at).toBe(400);
   });
 
+  it("discards activity from an earlier assignment when the same owner returns", async () => {
+    const a = { id: "agt_a", name: "a" };
+    const b = { id: "agt_b", name: "b" };
+    const first = card("tsk_21", todo, "a0", 1, { owner: a, owner_assigned_at: 100, owner_active_at: 150 });
+    const controller = await loadedController(deferredRpc(), snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [first], total: 1 },
+    ]));
+    const second = card(first.id, todo, "a0", 2, { owner: b, owner_assigned_at: 200 });
+    const returned = card(first.id, todo, "a0", 3, { owner: a, owner_assigned_at: 300 });
+    controller.applyEvent(event(boardA, 2, "item_updated", { item: second, fields: ["owner"] }));
+    controller.applyEvent(event(boardA, 3, "item_updated", { item: returned, fields: ["owner"] }));
+    controller.applyEvent(event(boardA, 4, "item_updated", { item: first, fields: ["owner"] }));
+    expect(controller.store.card(first.id)).toMatchObject({ owner: a, owner_assigned_at: 300 });
+    expect(controller.store.card(first.id)?.owner_active_at).toBeUndefined();
+  });
+
   it("merges page counter freshness even when the card version is unchanged", async () => {
     const fake = deferredRpc();
     const held = card("tsk_13", todo, "a0", 1, { comment_count: 1 });

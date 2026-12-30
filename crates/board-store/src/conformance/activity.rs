@@ -429,7 +429,7 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     let reopened = store
         .claim_item(
-            &at(&bystander, 24),
+            &at(&owner, 24),
             claimed_item.id,
             ClaimItem {
                 owner: owner_id,
@@ -441,7 +441,8 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
             Precondition::default(),
         )
         .await?;
-    assert_eq!(reopened.value.owner_assigned_at, Some(Timestamp(22)));
+    assert_eq!(reopened.value.owner_assigned_at, Some(Timestamp(24)));
+    assert_eq!(reopened.value.owner_liveness_at(), Some(Timestamp(24)));
     assert_eq!(reopened.value.owner_active_at, Some(Timestamp(23)));
     let delegated = store
         .claim_item(
@@ -910,6 +911,9 @@ pub async fn disable_agent_releases_owned_items_contract(store: Arc<dyn Store>) 
         store.get_item(assigned_item.id).await?.value.card,
     ];
 
+    assert_eq!(before[0].owner_assigned_at, Some(Timestamp(3)));
+    assert_eq!(before[1].owner_assigned_at, Some(Timestamp(5)));
+
     let disabled = store.disable_agent(&admin(20), owner_id).await?;
     assert_eq!(disabled.value.state, AgentState::Disabled);
     let releases = disabled
@@ -932,6 +936,7 @@ pub async fn disable_agent_releases_owned_items_contract(store: Arc<dyn Store>) 
         assert_eq!(after.owner, None);
         assert_eq!(after.claimed_at, None);
         assert_eq!(after.owner_active_at, None);
+        assert_eq!(after.owner_assigned_at, None);
         assert_eq!(after.status_id, previous.status_id);
         assert_eq!(after.version, previous.version + 1);
         assert!(releases.iter().any(|(item, old_owner, reason, message)| {
@@ -939,6 +944,7 @@ pub async fn disable_agent_releases_owned_items_contract(store: Arc<dyn Store>) 
                 && item.owner.is_none()
                 && item.claimed_at.is_none()
                 && item.owner_active_at.is_none()
+                && item.owner_assigned_at.is_none()
                 && item.status_id == previous.status_id
                 && item.version == previous.version + 1
                 && old_owner.id == owner_id

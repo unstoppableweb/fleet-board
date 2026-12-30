@@ -175,7 +175,8 @@ marker to 52. It preserves item rows and needs no additional grant.
 
 **Version 16 (owner assignment).** Migration `0016` adds a nullable
 `items.owner_assigned_at` column and advances the SQLite format marker to 53.
-It preserves item rows and needs no additional grant.
+It preserves item rows and needs no additional grant. For rollback, see the
+[downgrade step](#downgrade-from-version-16-to-version-15).
 
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
