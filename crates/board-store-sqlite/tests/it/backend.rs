@@ -4677,7 +4677,7 @@ async fn deps_cleared_overflow_digest_counts_only_recipients_with_every_blocker_
     let (topics, items, messages) = digest(ids[0])?;
     assert_eq!(topics, vec![("deps_cleared".to_owned(), 1)]);
     assert_eq!(items, before.0.1 + 1, "the item is counted in the digest");
-    assert_eq!(messages, before.0.2 + 1, "one digest message");
+    assert_eq!(messages, before.0.2 + 2, "one digest and one inbox_warning");
     assert_eq!(
         digest(ids[1])?,
         before.1,
@@ -23362,6 +23362,12 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
     assert_eq!(
         counted,
         ("marker-reads".to_owned(), i64::try_from(item_b.number)?, 1)
+    );
+    assert_eq!(
+        inbox_of(asker_b.id, Some(board_core::Topic::InboxWarning))
+            .await?
+            .len(),
+        1
     );
     drop(connection);
     store.close().await?;

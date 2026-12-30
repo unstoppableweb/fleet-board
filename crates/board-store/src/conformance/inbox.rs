@@ -7955,26 +7955,120 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     store.mark_read(&b, None).await?;
     // Concurrent admission must stop at exactly 10,000, including requests
     // queued together in one backend group commit.
-    let mut accepted = 0;
-    for _ in 0..101 {
-        let mut jobs = tokio::task::JoinSet::new();
-        for _ in 0..100 {
-            let store = Arc::clone(&store);
-            let a = a.clone();
-            let mut command = direct(recipient)?;
-            command.recipients.push(human);
-            jobs.spawn(async move { store.send_message(&a, command).await });
-        }
-        while let Some(result) = jobs.join_next().await {
-            match result.map_err(|e| StoreError::Internal(e.to_string()))? {
-                Ok(_) => accepted += 1,
-                Err(StoreError::Conflict(ConflictReason::InboxFull { .. })) => {}
-                Err(error) => return Err(error),
+    let send_batch = |ctx: &WriteCtx, n: usize| {
+        let (st, ctx) = (Arc::clone(&store), ctx.clone());
+        async move {
+            let mut jobs = tokio::task::JoinSet::new();
+            for _ in 0..n {
+                let (st, ctx) = (Arc::clone(&st), ctx.clone());
+                let mut cmd = direct(recipient)?;
+                cmd.recipients.push(human);
+                jobs.spawn(async move { st.send_message(&ctx, cmd).await });
             }
+            let mut ok = 0;
+            while let Some(res) = jobs.join_next().await {
+                match res.map_err(|e| StoreError::Internal(e.to_string()))? {
+                    Ok(_) => ok += 1,
+                    Err(StoreError::Conflict(ConflictReason::InboxFull { .. })) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok::<_, StoreError>(ok)
         }
+    };
+    let mut accepted = 0;
+    for n in std::iter::repeat_n(100, 79).chain([99]) {
+        accepted += send_batch(&a, n).await?;
     }
-    assert_eq!(accepted, 10_000);
-    assert_eq!(store.unread_count(recipient).await?, 10_000);
+    let warns = |ag| unread_topic_count(store.as_ref(), ag, Topic::InboxWarning);
+    assert_eq!(accepted, 7_999);
+    assert_eq!((warns(recipient).await?, warns(human).await?), (0, 0));
+    accepted += send_batch(&a, 1).await?;
+    let warn_list = |unread_only| {
+        let mut wf = InboxFilter::default();
+        (wf.topic, wf.unread_only) = (Some(Topic::InboxWarning), unread_only);
+        store.list_inbox(recipient, wf, PageRequest::first())
+    };
+    let wn = warn_list(true).await?.items;
+    assert_eq!((accepted, wn.len(), warns(human).await?), (8_000, 1, 0));
+    let body = wn[0].body.as_str();
+    assert!(body.contains("board inbox list") && !body.contains("--from"));
+    assert!(body.contains("board inbox mark-read") && !body.contains("mark-read --all"));
+    // Reading or retention-pruning the warning while >= 8,000 never re-warns.
+    store.read_messages(&b, vec![wn[0].id]).await?;
+    accepted += send_batch(&a, 1).await?;
+    assert_eq!(warns(recipient).await?, 0);
+    let (mut adm, mut late) = (a.clone(), a.clone());
+    (adm.actor, late.now) = (ActorRef::LocalAdmin, Timestamp(4_000_000));
+    let mut sp = board_core::SettingsPatch::default();
+    sp.inbox.read_retention = Some(3600);
+    store.set_settings(&adm, sp.clone()).await?;
+    accepted += send_batch(&late, 1).await?;
+    assert_eq!(warn_list(false).await?.items.len(), 0);
+    // Falling below 8,000 re-arms; a human comment crossing 8,000 emits a system warning.
+    let uf = InboxFilter {
+        unread_only: true,
+        ..Default::default()
+    };
+    for (ctx, ag, n) in [(&b, recipient, 3u32), (&h, human, 2)] {
+        let pg = PageRequest::new(Some(n), None)?;
+        let items = store.list_inbox(ag, uf.clone(), pg).await?.items;
+        store
+            .read_messages(ctx, items.into_iter().map(|m| m.id).collect())
+            .await?;
+    }
+    let ch: board_core::DeliveryChannelRegistration = serde_json::from_value(
+        serde_json::json!({"kind":"fleet","session":"ses_w","wake":["idle"]}),
+    )
+    .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let set_ch = |ch, secs, dig| {
+        let prefs = board_core::DeliveryPrefsPatch {
+            digest_secs: Some(secs),
+            immediate_topics: Some(vec![]),
+            digest_topics: Some(dig),
+        };
+        let ap = board_core::AgentPatch {
+            delivery_channels: Some(ch),
+            delivery_prefs: Some(prefs),
+            ..Default::default()
+        };
+        store.update_agent(&adm, recipient, ap)
+    };
+    set_ch(vec![ch], 300, vec![Topic::InboxWarning]).await?;
+    let mut hl = h.clone();
+    hl.now = Timestamp(4_001_000);
+    let body = CommentBody::parse("human crosses 8k")?;
+    let pre = Precondition::default();
+    store
+        .add_comment(&hl, items[1], body, CommentKind::Comment, None, pre)
+        .await?;
+    assert_eq!(warns(recipient).await?, 1);
+    let ex = crate::ChannelExclusion::new();
+    let claim = |t| store.claim_delivery(Timestamp(t), &ex);
+    let finish = |d, t| store.finish_delivery(d, crate::DeliveryOutcome::Delivered, Timestamp(t));
+    let has_w = |d: &crate::DeliveryBatch| {
+        d.payload
+            .messages
+            .iter()
+            .any(|m| m.topic == Some(Topic::InboxWarning))
+    };
+    let miss = StoreError::NotFound { what: "delivery" };
+    let imm = claim(4_001_000).await?.ok_or(miss.clone())?;
+    assert!(imm.payload.lane.is_none() && !has_w(&imm));
+    finish(&imm, 4_001_001).await?;
+    assert!(claim(4_001_002).await?.is_none());
+    let dig = claim(4_302_000).await?.ok_or(miss)?;
+    assert!(dig.payload.lane == Some(board_core::DeliveryLane::Digest) && has_w(&dig));
+    finish(&dig, 4_302_001).await?;
+    set_ch(vec![], 0, vec![]).await?;
+    sp.inbox.read_retention = Some(604_800);
+    store.set_settings(&adm, sp).await?;
+    accepted -= 2;
+    for _ in 0..21 {
+        accepted += send_batch(&a, 100).await?;
+    }
+    assert_eq!((accepted, warns(recipient).await?), (10_000, 1));
+    assert_eq!(store.unread_count(recipient).await?, 10_001);
     assert_eq!(store.unread_count(human).await?, 10_000);
     let mut send = direct(other)?;
     send.recipients.push(recipient);
@@ -8027,7 +8121,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?
         .value
         .comment;
-    assert_eq!(store.unread_count(recipient).await?, 10_003);
+    assert_eq!(store.unread_count(recipient).await?, 10_004);
     assert_eq!(
         (
             unread_topic_count(store.as_ref(), human, Topic::Mentioned).await?,
@@ -8124,7 +8218,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
             board_core::Precondition::default(),
         )
         .await?;
-    assert_eq!(store.unread_count(recipient).await?, 10_001);
+    assert_eq!(store.unread_count(recipient).await?, 10_002);
     // A human's change folded last keeps the aggregate at
     // digest. It covers many actors, not the one of the last fold.
     let overflow = || {
@@ -8165,11 +8259,11 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         store.set_waiting(&a, items[1], wq.clone(), pre).await?;
         store.clear_waiting(&a, items[1], None, pre).await?;
     }
-    assert_eq!(store.unread_count(recipient).await?, 10_501);
+    assert_eq!(store.unread_count(recipient).await?, 10_502);
     assert_eq!(overflow().await?.items[0].id, refolded[0].id);
     store.set_waiting(&a, items[1], wq, pre).await?;
     let capped = overflow().await?.items;
-    assert_eq!(store.unread_count(recipient).await?, 10_501);
+    assert_eq!(store.unread_count(recipient).await?, 10_502);
     assert_ne!(capped[0].id, refolded[0].id, "501st priority notice folded");
     assert!(capped[0].body.as_str().contains("- waiting_on: 1"));
 
@@ -8200,7 +8294,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
             StoreError::Internal("the unread list includes a removal notice above the limit".into())
         })?;
     assert!(overflow().await?.items == capped, "the digest is unchanged");
-    assert_eq!(store.unread_count(recipient).await?, 10_502);
+    assert_eq!(store.unread_count(recipient).await?, 10_503);
     let direct_row = first_dm()
         .await?
         .items
@@ -8220,7 +8314,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     };
     let marked = store.mark_read(&reader, None).await?;
     assert!(marked.value.contains(&notice.id));
-    assert_eq!(marked.value.len(), 10_501);
+    assert_eq!(marked.value.len(), 10_502);
     assert_eq!(store.unread_count(recipient).await?, 0);
     let all = store
         .list_inbox(recipient, InboxFilter::default(), PageRequest::first())

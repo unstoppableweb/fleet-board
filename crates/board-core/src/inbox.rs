@@ -129,6 +129,8 @@ pub enum Topic {
     InstructionsChanged,
     /// Notifications were folded into an overflow digest.
     Overflow,
+    /// The recipient's inbox reached 80% of its unread limit.
+    InboxWarning,
     /// An agent's delivery channel degraded (sent to its escalation agent).
     DeliveryDegraded,
     /// A degraded delivery channel recovered (sent to its escalation agent).
@@ -189,6 +191,7 @@ impl Topic {
             Self::BoardJoined => "board_joined",
             Self::InstructionsChanged => "instructions_changed",
             Self::Overflow => "overflow",
+            Self::InboxWarning => "inbox_warning",
             Self::DeliveryDegraded => "delivery_degraded",
             Self::DeliveryRecovered => "delivery_recovered",
             Self::DeliveryRepointed => "delivery_repointed",
@@ -293,6 +296,32 @@ pub struct Message {
     /// The sender marked this direct message urgent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub urgent: bool,
+}
+
+/// Builds the warning sent once when an agent's inbox reaches 80% of its limit.
+pub fn inbox_warning_message(recipient: AgentId, now: Timestamp) -> Message {
+    Message {
+        id: MessageId::new(),
+        recipient,
+        thread: None,
+        sender: None,
+        kind: MessageKind::Notification,
+        topic: Some(Topic::InboxWarning),
+        subject: Some(MessageSubject("Inbox at 80% unread limit".to_owned())),
+        body: MessageBody(format!(
+            "Your inbox reached {} of {} unread messages. Review unread messages with `board inbox list`, then mark only reviewed IDs read with `board inbox mark-read <id>...`.",
+            limits::INBOX_WARNING_THRESHOLD,
+            limits::MAX_UNREAD_MESSAGES
+        )),
+        reference: None,
+        created_at: now,
+        read_at: None,
+        instructions: None,
+        answers: None,
+        role: Some(RecipientRole::Member),
+        urgency: Some(crate::Urgency::Immediate),
+        urgent: false,
+    }
 }
 
 /// Inbox-list and private-stream projection that omits message text.
@@ -3370,6 +3399,7 @@ mod tests {
             Topic::BoardJoined,
             Topic::InstructionsChanged,
             Topic::Overflow,
+            Topic::InboxWarning,
             Topic::RoleChanged,
         ] {
             let json = serde_json::to_value(topic).unwrap();

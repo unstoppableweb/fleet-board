@@ -7247,6 +7247,10 @@ mod delivery_r2 {
             Some(board_core::Topic::Overflow),
             "first batch must carry an overflow digest"
         );
+        assert_eq!(
+            first_batch.payload.messages[1].topic,
+            Some(board_core::Topic::InboxWarning)
+        );
         // Park digest #1's frozen batch in retrying far in the future.
         rt.block_on(store.finish_delivery(
             &first_batch,
@@ -7255,6 +7259,14 @@ mod delivery_r2 {
             },
             Timestamp(125),
         ))?;
+        let recip_ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: board_core::AgentRef::from(&recip),
+                token_digest: TokenDigest::new([74; 32]),
+            },
+            ..admin_ctx(126)
+        };
+        rt.block_on(store.mark_read(&recip_ctx, Some(vec![first_batch.payload.messages[1].id])))?;
 
         // Second overflow notice supersedes digest #1; its retrying batch must be
         // cancelled so digest #2 is claimable right away without waiting for 9_000_000.
