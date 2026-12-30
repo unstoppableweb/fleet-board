@@ -16637,7 +16637,10 @@ async fn board_order_upgrade_and_downgrade_keep_workspace() -> TestResult {
     board_order_predecessor(&path)?;
     let upgraded = SqliteStore::open(&path)?;
     assert_eq!(upgraded.head().await?, head);
-    assert_eq!(upgraded.get_board_order(&actor).await?, Default::default());
+    assert_eq!(
+        upgraded.get_board_order(&actor).await?,
+        board_core::board::BoardOrder::default()
+    );
     assert!(dir.path().join("board-order.db.pre-53.bak").exists());
     upgraded.close().await?;
     Connection::open(&path)?.pragma_update(None, "user_version", 54)?;
