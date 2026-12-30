@@ -7300,7 +7300,8 @@ mod delivery_r2 {
         );
         workspace.admin()?.execute(&q, &[&recip.id.to_string()])?;
         let c = board_core::CommentBody::parse("recross")?;
-        let (ck, pre) = (board_core::CommentKind::Comment, Default::default());
+        let pre = board_core::input::Precondition::default();
+        let ck = board_core::CommentKind::Comment;
         rt.block_on(store.add_comment(&sender_ctx(145), item2, c, ck, None, pre))?;
         let mut wf = board_store::InboxFilter::default();
         (wf.topic, wf.unread_only) = (wt, true);
