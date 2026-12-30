@@ -1046,7 +1046,7 @@ pub struct ItemCard {
     /// When the current owner last acted on this item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_active_at: Option<Timestamp>,
-    /// When the current owner's tenure began, absent on legacy rows.
+    /// The last assignment, claim or reopen time for this owner, absent on legacy rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_assigned_at: Option<Timestamp>,
     /// When the item entered a done status.

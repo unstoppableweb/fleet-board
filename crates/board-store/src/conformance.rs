@@ -1361,6 +1361,31 @@ pub async fn status_delete_rank_contract(store: Arc<dyn Store>) -> CaseResult {
         placed_before.events.last().map(|event| event.body.kind()),
         Some(EventKind::ItemMoved)
     ));
+    let candidate_owner = context(store.as_ref(), 512).await?;
+    let assigned = store
+        .set_owner(
+            &candidate_owner,
+            before_candidate.item.id,
+            SetOwner {
+                owner: candidate_owner.actor.id(),
+                ..SetOwner::default()
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    let done = board.task_statuses[5].id;
+    store
+        .delete_status(
+            &context(store.as_ref(), 513).await?,
+            before_column.id,
+            Some(done),
+        )
+        .await?;
+    let closed = store.get_item(assigned.id).await?.value.card;
+    assert_eq!(closed.status_id, done);
+    assert_eq!(closed.owner_assigned_at, assigned.owner_assigned_at);
+    assert_eq!(closed.owner_active_at, assigned.owner_active_at);
 
     let lower = make_item(&store, board.board.id, Some(backlog), "lower-bound", 513).await?;
     let upper = make_item(&store, board.board.id, Some(backlog), "upper-bound", 514).await?;
@@ -2488,6 +2513,8 @@ pub async fn claim_next_ordering_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(moved.status_id, active);
     assert_eq!(moved.owner, before.owner);
     assert_eq!(moved.claimed_at, before.claimed_at);
+    assert_eq!(moved.owner_assigned_at, before.owner_assigned_at);
+    assert_eq!(moved.owner_active_at, Some(ctx.now));
     assert_eq!(result.events.len(), 1);
     assert!(
         matches!(&result.events[0].body, EventBody::ItemMoved { item, from_status, message: Some(message), .. }
