@@ -5,7 +5,7 @@ use board_core::{
     InboxEvent, InboxEventBody, MessageKind, MessageSummary, PageRequest, Topic,
     overflow_digest_counts, removal_notice_without_claims,
 };
-use board_protocol::{ApiError, RequestBody, inbox};
+use board_protocol::{ApiError, ErrorCode, RequestBody, inbox};
 use board_store::{InboxFilter, WriteCtx};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -408,7 +408,13 @@ impl Board {
                 let result = tokio::time::timeout(crate::delivery::PROBE_DEADLINE, receive)
                     .await
                     .map_err(|_| {
-                        ApiError::unavailable("delivery probe did not finish in time", false)
+                        // The probe can have been sent.
+                        ApiError::with_details(
+                            ErrorCode::Unavailable,
+                            "delivery probe did not finish in time",
+                            Some(serde_json::json!({ "outcome": "unknown" })),
+                            false,
+                        )
                     })?
                     .map_err(|_| ApiError::unavailable("delivery worker stopped", true))??;
                 encode(&result)?
@@ -727,6 +733,7 @@ mod tests {
         assert_eq!(json["code"], "unavailable");
         assert_eq!(json["message"], "delivery probe did not finish in time");
         assert_eq!(json["retryable"], false);
+        assert_eq!(json["details"]["outcome"], "unknown");
         Ok(())
     }
 

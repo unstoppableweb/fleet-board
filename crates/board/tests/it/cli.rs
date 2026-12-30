@@ -5208,6 +5208,8 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
         ("b.txt", Some("upload-key"), b"beta".as_slice()),
         ("empty-keyed.txt", Some("empty-upload-key"), b"".as_slice()),
         ("empty.txt", None, b"".as_slice()),
+        // The proxy sends the reply head and a cut body for this name.
+        ("cut-empty.txt", None, b"".as_slice()),
     ] {
         let source = files.path().join(name);
         fs::write(&source, bytes)?;
@@ -9252,6 +9254,9 @@ fn upload_without_reply(
         return Err(Error::other("expected an upload success reply"));
     }
     uploaded.store(length, Ordering::SeqCst);
+    if String::from_utf8_lossy(&head).contains("cut-empty") {
+        client.write_all(b"HTTP/1.1 201 Created\r\ncontent-length: 64\r\n\r\n{")?;
+    }
     Ok(())
 }
 
