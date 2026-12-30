@@ -2330,6 +2330,26 @@ fn migrate_live_workspace(
     Ok(runtime_file)
 }
 
+/// Waits until the server has no session of the runtime role: the workspace
+/// lock of the last start is then free.
+fn wait_for_no_session(workspace: &mut LiveWorkspace) -> TestResult {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let query = "SELECT count(*) FROM pg_stat_activity WHERE usename = $1";
+    while workspace
+        .admin
+        .query_one(query, &[&workspace.runtime])?
+        .try_get::<_, i64>(0)?
+        != 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a runtime session stays"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
 fn boardd_reports_postgres_start_refusals() -> TestResult {
@@ -2341,7 +2361,8 @@ fn boardd_reports_postgres_start_refusals() -> TestResult {
         .enable_all()
         .build()?;
     let runtime_file = migrate_live_workspace(&mut workspace, home.path(), &runtime)?;
-    let schema = workspace.schema.as_str();
+    let name = workspace.schema.clone();
+    let schema = name.as_str();
     let start = |schema: &str, file: &Path| {
         let mut command = postgres_command(home.path(), schema, file);
         command.args(["--log", "info"]);
@@ -2374,6 +2395,8 @@ fn boardd_reports_postgres_start_refusals() -> TestResult {
         "boardd: the workspace schema does not exist; check --database-schema, or create it as in docs/postgres.md",
     );
 
+    wait_for_no_session(&mut workspace)?;
+
     // The encoding check runs when the store opens. The lock session
     // accepts this database.
     let latin_file = home.path().join("latin.url");
@@ -2397,6 +2420,7 @@ fn boardd_reports_postgres_start_refusals() -> TestResult {
         "boardd: the database encoding must be UTF8",
     );
 
+    wait_for_no_session(&mut workspace)?;
     let mut blocker = workspace.admin.transaction()?;
     blocker.batch_execute(&format!(
         "LOCK TABLE {schema}.meta IN ACCESS EXCLUSIVE MODE"
@@ -2410,6 +2434,7 @@ fn boardd_reports_postgres_start_refusals() -> TestResult {
         "boardd: a lock wait timed out (a migration may be running); start boardd again",
     );
 
+    wait_for_no_session(&mut workspace)?;
     workspace.admin.batch_execute(&format!(
         "REVOKE SELECT ON {schema}.meta FROM {}",
         workspace.runtime
@@ -2498,6 +2523,7 @@ fn boardd_exits_1_at_the_postgres_close_deadline() -> TestResult {
                 std::time::Instant::now() < deadline,
                 "sessions: {waiting} blocked, {other} other"
             );
+            std::thread::sleep(Duration::from_millis(20));
         }
     };
     sessions(false)?;
@@ -2505,6 +2531,7 @@ fn boardd_exits_1_at_the_postgres_close_deadline() -> TestResult {
     // The disconnected request leaves a read in PostgreSQL. On SIGTERM,
     // close ends the other store sessions and waits for that read.
     drop(stream);
+    let signalled = std::time::Instant::now();
     runtime.block_on(async {
         assert!(
             Command::new("kill")
@@ -2519,6 +2546,11 @@ fn boardd_exits_1_at_the_postgres_close_deadline() -> TestResult {
     sessions(true)?;
     runtime.block_on(async {
         assert_eq!(exited(&mut child).await?.code(), Some(1));
+        // The store gives its close 15 seconds.
+        assert!(
+            signalled.elapsed() >= Duration::from_secs(14),
+            "the exit came before the close deadline"
+        );
         let mut close_failed = false;
         while let Some(line) = logs.next_line().await? {
             close_failed |= line.ends_with(
