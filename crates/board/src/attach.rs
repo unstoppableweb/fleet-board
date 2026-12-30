@@ -394,6 +394,12 @@ fn api_error(error: &anyhow::Error, context: &str) -> ApiError {
                 Some(json!({"outcome": "unknown", "method": method})),
                 crate::unconfirmed_retryable(client),
             ),
+            ClientError::ResponseLost { method, .. } => ApiError::with_details(
+                ErrorCode::Unavailable,
+                crate::LOST_RESPONSE_MESSAGE,
+                Some(json!({"outcome": "unknown", "method": method})),
+                crate::unconfirmed_retryable(client),
+            ),
             ClientError::Unauthorized => ApiError::unauthorized(client.to_string()),
             ClientError::Forbidden => ApiError::forbidden(client.to_string()),
             ClientError::Unsupported(message) => ApiError::unsupported(message.clone()),

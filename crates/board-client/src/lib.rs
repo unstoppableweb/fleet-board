@@ -924,9 +924,9 @@ impl Client {
 
     /// Uploads an attachment by streaming `body` over the daemon HTTP route.
     ///
-    /// A deadline or connection loss after body transmission begins returns
-    /// [`ClientError::Timeout`], because the daemon may have committed the row.
-    /// A deadline before the request goes to Hyper returns [`ClientError::NotSent`].
+    /// A deadline returns [`ClientError::Timeout`], or [`ClientError::NotSent`]
+    /// before the request goes to Hyper. A disconnect after the transport takes
+    /// the request returns [`ClientError::ResponseLost`].
     pub async fn upload_attachment(
         &self,
         meta: UploadAttachment,
@@ -976,11 +976,12 @@ impl Client {
             ));
         }
         let empty = meta.content_length == Some(0);
+        let retryable = meta.idempotency_key.is_some();
         let started = Arc::new(AtomicBool::new(false));
         let body = streaming_body(body, Arc::clone(&started));
         let mut submitted = false;
         request_with_timeout(&self.options, "upload_attachment", async {
-            let reply = match self
+            let reply = self
                 .send_attachment_http_body(
                     OutgoingRequest {
                         method: HttpMethod::PUT,
@@ -994,22 +995,12 @@ impl Client {
                     &extra_headers,
                     &mut submitted,
                 )
-                .await
-            {
-                Ok(reply) => reply,
-                Err(error)
-                    if matches!(error, ClientError::ResponseLost { .. })
-                        || started.load(Ordering::Acquire) =>
-                {
-                    return Err(self.unknown_upload_outcome());
-                }
-                Err(error) => return Err(error),
-            };
+                .await?;
             let (status, bytes) = match response_bytes(reply, self.options.max_response_bytes).await
             {
                 Ok(result) => result,
-                Err(_error) if empty || started.load(Ordering::Acquire) => {
-                    return Err(self.unknown_upload_outcome());
+                Err(ClientError::Protocol(message)) if empty || started.load(Ordering::Acquire) => {
+                    return Err(ClientError::Io(io::Error::other(message)));
                 }
                 Err(error) => return Err(error),
             };
@@ -1030,7 +1021,12 @@ impl Client {
         .await
         .map_err(|error| match error {
             ClientError::Timeout { method, .. } if !submitted => connect_deadline_error(method),
-            error => error.with_retryable(meta.idempotency_key.is_some()),
+            ClientError::Io(source) if submitted => ClientError::ResponseLost {
+                method: "upload_attachment",
+                source,
+                retryable,
+            },
+            error => error.with_retryable(retryable),
         })
     }
 
@@ -1113,15 +1109,6 @@ impl Client {
                 reply.connection,
             )),
         })
-    }
-
-    fn unknown_upload_outcome(&self) -> ClientError {
-        ClientError::Timeout {
-            method: "upload_attachment",
-            retryable: true,
-            timeout: self.options.request_timeout,
-            log: self.options.home.join("logs/boardd.log"),
-        }
     }
 
     /// Opens a resumable SSE stream filtered by boards and an optional item.
@@ -1296,8 +1283,8 @@ impl Client {
             // A deadline after this handoff has an unknown outcome.
             *submitted = true;
         }
-        let response = if empty_upload {
-            // Hyper skips the reader for an empty upload. Check if it took the request.
+        // For an upload, `post` tells whether Hyper took the request.
+        let response = if attachment && request.method() == HttpMethod::PUT {
             post(&mut connection, request, "upload_attachment").await?
         } else {
             connection

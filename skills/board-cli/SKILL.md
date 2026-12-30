@@ -677,8 +677,9 @@ The error is `unavailable` with `details.outcome: "unknown"`.
 The error has `retryable: true` only if the request had an idempotency key.
 This may have been stored. Read first, then decide.
 
-A request timeout or a broken connection after sending the request also exits **9**.
-The error has `retryable: true` for reads and keyed writes only.
+A request deadline gives `timeout`. A disconnect after the transport accepts the request gives `unavailable`.
+Both errors give `details.outcome: "unknown"` and exit **9**.
+For these RPC errors, `retryable` is true for reads and keyed requests.
 The CLI may report exit **9** if it could not confirm that the request went out.
 A failed handshake or refused connection sends no request and exits **1** with
 retryable `unavailable`. For any unknown outcome, read the current state first.
@@ -692,8 +693,10 @@ If no earlier try of that file had an unknown outcome, you can retry it without 
 The command exits **1** if this is its first failure.
 A batch of files exits with the code of its first failure: read each `failed[].error` before you retry.
 
-If the daemon reports `delivery probe did not finish in time` or `delivery worker stopped` after a probe, the probe may have reached the recipient.
-The error has `details.outcome: "unknown"` and `retryable: false`, and the command exits **9**.
+If a probe disconnects, the probe may have reached the recipient. The error is `unavailable` with `details.outcome: "unknown"`.
+Without `--channel`, find it in `errors[].error`. The first error sets the exit code.
+If the daemon reports `delivery probe did not finish in time` or `delivery worker stopped`, the probe may have reached the recipient.
+These daemon errors have `details.outcome: "unknown"` and `retryable: false` and map to exit **9**.
 Check the recipient before you send another probe.
 
 Set the key with the global `--idempotency-key` or with `BOARD_IDEMPOTENCY_KEY`. Key every `task next`, `task claim` and `task create` with a key derived from the work item, such as `orch-<run>-<item>-claim`, so a retry after exit 9 replays instead of acting twice. Keys are kept for seven days.
