@@ -97,11 +97,12 @@ pub use milestones::{
 };
 mod inbox;
 pub use inbox::{
-    comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
-    inbox_direct_contract, inbox_keyed_replay_and_settings_patch_contract,
-    inbox_notifications_contract, inbox_overflow_contract, inbox_races_contract,
-    inbox_retention_horizon_contract, send_message_expired_recipient_contract,
-    settings_patch_contract, structured_wait_answer_race_contract, structured_wait_contract,
+    comment_threads_contract, inbox_auto_read_contract, inbox_board_access_contract,
+    inbox_board_access_local_contract, inbox_direct_contract,
+    inbox_keyed_replay_and_settings_patch_contract, inbox_notifications_contract,
+    inbox_overflow_contract, inbox_races_contract, inbox_retention_horizon_contract,
+    send_message_expired_recipient_contract, settings_patch_contract,
+    structured_wait_answer_race_contract, structured_wait_contract,
     wait_answered_comment_delete_contract, wait_lookup_ignores_custom_field_contract,
     wait_reactivate_attachment_context_board_contract, wait_reactivate_concurrency_contract,
     wait_reactivate_contract, wait_reactivate_duplicate_active_contract,
@@ -4341,6 +4342,13 @@ macro_rules! __conformance_tests {
                 let $pattern = factory().await;
                 $crate::conformance::delivery_reclaim_disable_contract($store).await
             }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn inbox_auto_read_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::inbox_auto_read_contract($store).await
+            }
+
             #[tokio::test(flavor = "multi_thread")]
             async fn inbox_overflow_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;

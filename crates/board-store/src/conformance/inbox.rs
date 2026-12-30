@@ -8581,3 +8581,166 @@ pub async fn wait_target_expired_delivery_contract(store: Arc<dyn Store>) -> Cas
     );
     Ok(())
 }
+
+/// Auto-read on answering comments (and, in the next commit, succeeded fleet
+/// deliveries), including the race where a mention arrives between delivery and comment.
+pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::{ChannelExclusion, DeliveryOutcome as Out};
+    use board_core::{
+        AgentPatch, DeliveryChannelRegistration as Reg, DeliveryContent::Notice, DeliveryFailure,
+        DeliveryFailureReason::MaybeStarted, FleetSessionState::Idle,
+    };
+
+    let (peer, worker, owner) = (
+        context_as(store.as_ref(), "peer-agent", 10).await?,
+        context_as(store.as_ref(), "worker-agent", 11).await?,
+        human_context(store.as_ref(), "owner-human", 13).await?,
+    );
+    let (w_id, o_id) = (actor_id(&worker)?, actor_id(&owner)?);
+    let board = make_board(&store, "auto-read", 10).await?;
+    for ctx in [&peer, &worker, &owner] {
+        store.join_board(ctx, board.board.id).await?;
+    }
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(14),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let fleet = || {
+        vec![Reg::Fleet {
+            session: "ses_test".into(),
+            fleet_home: None,
+            wake: vec![Idle],
+            content: Notice,
+            format_json: false,
+            quiet_secs: 0,
+            escalate_to: None,
+        }]
+    };
+    for ag in [w_id, o_id] {
+        let p = AgentPatch {
+            delivery_channels: Some(fleet()),
+            ..Default::default()
+        };
+        store.update_agent(&admin, ag, p).await?;
+    }
+    let t1 = make_item(&store, board.board.id, None, "T1", 15)
+        .await?
+        .item;
+    let t2 = make_item(&store, board.board.id, None, "T2", 15)
+        .await?
+        .item;
+    let pre = Precondition::default();
+    store
+        .add_subscribers(
+            &peer,
+            t1.id,
+            vec![w_id, o_id],
+            Some(SubscriptionLevel::All),
+            pre,
+        )
+        .await?;
+    let say = |ctx: &WriteCtx, id: ItemId, s: &'static str| {
+        let (st, ctx) = (Arc::clone(&store), ctx.clone());
+        async move {
+            let body = CommentBody::parse(s)?;
+            st.add_comment(&ctx, id, body, CommentKind::Comment, None, pre)
+                .await
+        }
+    };
+    let drain = |now: i64, out: Out, fail: Option<DeliveryFailure>| {
+        let st = Arc::clone(&store);
+        async move {
+            let (mut n, ex) = (0, ChannelExclusion::new());
+            while let Some(b) = st.claim_delivery(Timestamp(now), &ex).await? {
+                st.finish_delivery_with_failure(&b, out, fail.clone(), Timestamp(now + 1))
+                    .await?;
+                n += 1;
+            }
+            Ok::<_, StoreError>(n)
+        }
+    };
+    let cnt = |ag, topic| unread_topic_count(store.as_ref(), ag, topic);
+    let clr = |ag| store.cleared_by_answer_since(ag, Timestamp(0));
+    for ctx in [&worker, &owner] {
+        store.mark_read(ctx, None).await?;
+    }
+    drain(20, Out::Delivered, None).await?;
+
+    // Rule 1 + Race: delivered agent comment/mention clear on answer; mention arriving
+    // between last delivery and comment stays unread; human mention never auto-clears.
+    say(&peer, t1.id, "progress").await?;
+    say(&peer, t1.id, "hey @worker-agent").await?;
+    assert!(drain(30, Out::Delivered, None).await? >= 1);
+    let peer2 = context_as(store.as_ref(), "peer-two", 31).await?;
+    store.join_board(&peer2, board.board.id).await?;
+    let late = say(&peer2, t1.id, "late @worker-agent")
+        .await?
+        .value
+        .comment;
+    say(&owner, t1.id, "owner @worker-agent").await?;
+    let w40 = WriteCtx {
+        now: Timestamp(40),
+        ..worker.clone()
+    };
+    say(&w40, t1.id, "answering").await?;
+    assert_eq!(clr(w_id).await?, 2);
+    let uf = InboxFilter {
+        unread_only: true,
+        ..Default::default()
+    };
+    let unread = store
+        .list_inbox(w_id, uf, PageRequest::first())
+        .await?
+        .items;
+    assert!(
+        unread
+            .iter()
+            .any(|m| m.reference.as_ref().and_then(|r| r.comment) == Some(late.id))
+    );
+    assert!(drain(50, Out::Delivered, None).await? >= 1);
+    let w60 = WriteCtx {
+        now: Timestamp(60),
+        ..worker.clone()
+    };
+    say(&w60, t1.id, "answering again").await?;
+    assert_eq!(
+        (clr(w_id).await?, cnt(w_id, Topic::Mentioned).await?),
+        (3, 1)
+    );
+
+    // Rule 1: failed/unknown delivery clears nothing; unacked hook stays; acked hook clears.
+    store.mark_read(&worker, None).await?;
+    say(&peer, t2.id, "ping @worker-agent").await?;
+    let maybe = Some(DeliveryFailure {
+        reason: MaybeStarted,
+        at: Timestamp(70),
+        exit_code: None,
+        http_status: None,
+        detail: None,
+    });
+    let retry = Out::Retry {
+        next_at: Timestamp(999_999),
+    };
+    assert!(drain(70, retry, maybe).await? >= 1);
+    say(&worker, t2.id, "blind").await?;
+    assert_eq!(cnt(w_id, Topic::Mentioned).await?, 1);
+    let hooked = store.inbox_hook(w_id, "s1", 20).await?;
+    say(&worker, t2.id, "unacked").await?;
+    assert_eq!(cnt(w_id, Topic::Mentioned).await?, 1);
+    store
+        .ack_inbox_hook(&worker, "s1".into(), hooked.through)
+        .await?;
+    say(&worker, t2.id, "acked").await?;
+    assert_eq!(cnt(w_id, Topic::Mentioned).await?, 0);
+
+    // Rule 1: human recipient never auto-clears.
+    store.mark_read(&owner, None).await?;
+    say(&peer, t2.id, "hi @owner-human").await?;
+    assert!(drain(100, Out::Delivered, None).await? >= 1);
+    say(&owner, t2.id, "human reply").await?;
+    assert_eq!(cnt(o_id, Topic::Mentioned).await?, 1);
+    Ok(())
+}

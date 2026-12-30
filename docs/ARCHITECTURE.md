@@ -1494,6 +1494,12 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   Mark-all-read uses the unread rows in its write transaction. It can mark a
   notice that arrived after the page's cursor. The private stream can still
   replay that notice's `message_received` event before its `messages_read` event.
+  For `agent` identities (never `human` accounts), commenting on an item
+  (`add_comment` or `answer_wait`) marks read that agent's unread agent-authored
+  `mentioned` and `comment` notices on the same item that were already shown
+  (push delivery succeeded or hook acknowledged) before the comment; notices by
+  a human, undelivered notices, or failed/unknown deliveries stay unread, and
+  `list_inbox` reports `cleared_by_answer_today` (UTC).
 - **Retention.** Read messages are deleted once they have been read for
   longer than `inbox.read_retention`: default 7 days, configurable with
   `set_settings` (daemon-wide; 1 hour to 365 days, carried on the wire as

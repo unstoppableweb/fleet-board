@@ -119,6 +119,9 @@ pub struct InboxPage {
     pub next: Option<PageToken>,
     /// Latest inbox-stream cursor, including when this page is empty.
     pub cursor: Cursor,
+    /// Unread notices cleared automatically by the caller's comments today (UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_by_answer_today: Option<u64>,
 }
 
 /// Parameters for `read_messages`.

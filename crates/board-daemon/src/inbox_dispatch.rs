@@ -557,15 +557,22 @@ impl Board {
                 };
                 let page = PageRequest::new(params.limit, params.after.clone())
                     .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+                let agent = caller(ctx)?;
                 let list = match (member, &params.board) {
                     (Some(member), Some(board)) => {
                         self.store()
                             .list_inbox_for_member(member, board.clone(), filter, page)
                             .await
                     }
-                    _ => self.store().list_inbox(caller(ctx)?, filter, page).await,
+                    _ => self.store().list_inbox(agent, filter, page).await,
                 }
                 .map_err(map_store_error)?;
+                let day_start = board_core::Timestamp(ctx.now.0 - ctx.now.0.rem_euclid(86_400_000));
+                let cleared = self
+                    .store()
+                    .cleared_by_answer_since(agent, day_start)
+                    .await
+                    .map_err(map_store_error)?;
                 crate::board::value_capped(&inbox::InboxPage {
                     items: list
                         .items
@@ -574,6 +581,7 @@ impl Board {
                         .collect(),
                     next: list.next,
                     cursor: list.cursor,
+                    cleared_by_answer_today: Some(cleared),
                 })?
             }
             RequestBody::ReadMessages(params) => {

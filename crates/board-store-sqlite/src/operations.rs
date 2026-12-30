@@ -4008,6 +4008,14 @@ impl Store for SqliteStore {
     async fn inbox_counts(&self, agent: board_core::AgentId) -> Result<board_store::InboxCounts> {
         self.read(move |c, _| crate::inbox::counts(c, agent)).await
     }
+    async fn cleared_by_answer_since(
+        &self,
+        agent: board_core::AgentId,
+        since: Timestamp,
+    ) -> Result<u64> {
+        self.read(move |c, _| crate::inbox::cleared_by_answer_since(c, agent, since))
+            .await
+    }
     async fn inbox_after(
         &self,
         agent: board_core::AgentId,
@@ -7657,6 +7665,7 @@ impl Store for SqliteStore {
             };
             // Only the mentions change (R15): `subscribers_changed`, emitted
             // below in the same transaction, records the auto-subscription.
+            crate::inbox::clear_answered(m, id, comment.author.id)?;
             let changes = mention_change.map(|change| vec![change]);
             let notice_start = m.mention_notices.len();
             m.emit_suppressing_mentions(
@@ -9766,6 +9775,7 @@ fn answer_wait(
     }
     crate::waits::sync_projection(m.conn, &mut item)?;
     changed_without_activity(m, &mut item)?;
+    crate::inbox::clear_answered(m, id, author_id)?;
 
     let mention_changes = mention_change.map(|change| vec![change]);
     let notice_start = m.mention_notices.len();

@@ -287,6 +287,7 @@ pub(crate) fn send(m: &mut Mutation<'_>, mut command: SendMessage) -> Result<Mes
             role: Some(board_core::RecipientRole::Direct),
             urgency: None,
             urgent: command.urgent,
+            cleared_by_answer: false,
         };
         ids.push(message.id);
         insert(m, &mut message)?;
@@ -467,13 +468,14 @@ pub(crate) fn mark(m: &mut Mutation<'_>, ids: Option<Vec<MessageId>>) -> Result<
             vec![agent.to_string().into()],
         )?
     };
-    mark_messages(m, agent, messages)
+    mark_messages(m, agent, messages, false)
 }
 
 fn mark_messages(
     m: &mut Mutation<'_>,
     agent: AgentId,
     messages: Vec<Message>,
+    by_answer: bool,
 ) -> Result<Vec<MessageId>> {
     let mut changed = Vec::new();
     for mut message in messages {
@@ -481,6 +483,9 @@ fn mark_messages(
             continue;
         }
         message.read_at = Some(m.ctx.now);
+        if by_answer {
+            message.cleared_by_answer = true;
+        }
         m.conn
             .execute(
                 "UPDATE messages SET read_at=?,data=? WHERE id=?",
@@ -515,6 +520,29 @@ fn mark_messages(
     }
     crate::delivery::cancel_agent(m.conn, agent, m.ctx.now)?;
     Ok(changed)
+}
+
+pub(crate) fn clear_answered(m: &mut Mutation<'_>, item: ItemId, agent: AgentId) -> Result<()> {
+    let sql = "SELECT m.data FROM messages m JOIN agents r ON r.id=m.recipient AND r.kind='agent' AND r.unread_count>0 JOIN events e ON e.seq=m.event_seq JOIN agents a ON a.id=e.actor AND a.kind='agent' WHERE m.recipient=?1 AND m.item=?2 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('mentioned','comment') AND (EXISTS(SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.state='delivered') OR EXISTS(SELECT 1 FROM hook_cursors h WHERE h.agent=m.recipient AND m.inbox_seq>0 AND h.seq>=m.inbox_seq)) ORDER BY m.seq";
+    let rows = db::rows::<Message>(
+        m.conn,
+        sql,
+        vec![agent.to_string().into(), item.to_string().into()],
+    )?;
+    mark_messages(m, agent, rows, true).map(|_| ())
+}
+
+pub(crate) fn cleared_by_answer_since(
+    conn: &Connection,
+    agent: AgentId,
+    since: Timestamp,
+) -> Result<u64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE recipient=?1 AND read_at>=?2 AND json_extract(data,'$.cleared_by_answer')=1",
+        params![agent.to_string(), since.0],
+        |r| db::unsigned(r, 0),
+    )
+    .map_err(db::error)
 }
 fn clear_overflow(conn: &Connection, agent: AgentId) -> Result<()> {
     conn.execute(
@@ -1262,6 +1290,7 @@ pub(crate) fn notify_event(
                         role: Some(board_core::RecipientRole::Mentioned),
                         urgency: None,
                         urgent: false,
+                        cleared_by_answer: false,
                     },
                     None,
                 )?;
@@ -1307,6 +1336,7 @@ fn notification_message(m: &Mutation<'_>, notification: board_core::Notification
         role: Some(notification.role),
         urgency: None,
         urgent: false,
+        cleared_by_answer: false,
     }
 }
 

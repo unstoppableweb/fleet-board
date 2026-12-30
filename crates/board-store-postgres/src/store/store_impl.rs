@@ -947,6 +947,10 @@ impl Store for PgStore {
         self.read(move |conn, _store| inbox::counts(conn, agent))
             .await
     }
+    async fn cleared_by_answer_since(&self, agent: AgentId, since: Timestamp) -> Result<u64> {
+        self.read(move |conn, _store| inbox::cleared_by_answer_since(conn, agent, since))
+            .await
+    }
     async fn inbox_after(
         &self,
         agent: AgentId,

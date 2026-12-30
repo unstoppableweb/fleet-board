@@ -237,6 +237,7 @@ pub(super) fn send(m: &mut Mutation<'_, '_>, mut command: SendMessage) -> Result
             role: Some(board_core::RecipientRole::Direct),
             urgency: None,
             urgent: command.urgent,
+            cleared_by_answer: false,
         });
     }
     insert(m, &mut messages)?;
@@ -295,13 +296,14 @@ pub(super) fn mark(
         .map(|row| decode::<Message>(col(row, 0)?))
         .collect::<Result<Vec<_>>>()?
     };
-    mark_messages(m, agent, messages)
+    mark_messages(m, agent, messages, false)
 }
 
 fn mark_messages(
     m: &mut Mutation<'_, '_>,
     agent: AgentId,
     messages: Vec<Message>,
+    by_answer: bool,
 ) -> Result<Vec<MessageId>> {
     let mut changed = Vec::new();
     for mut message in messages {
@@ -309,6 +311,9 @@ fn mark_messages(
             continue;
         }
         message.read_at = Some(m.ctx.now);
+        if by_answer {
+            message.cleared_by_answer = true;
+        }
         m.c.exec(
             "UPDATE @.messages SET read_at=$1,data=$2 WHERE id=$3",
             &[&m.ctx.now.0, &encode(&message)?, &message.id.to_string()],
@@ -336,6 +341,25 @@ fn mark_messages(
         }
     }
     Ok(changed)
+}
+
+pub(super) fn clear_answered(m: &mut Mutation<'_, '_>, item: ItemId, agent: AgentId) -> Result<()> {
+    let sql = "SELECT m.data FROM @.messages m JOIN @.agents r ON r.id=m.recipient AND r.kind='agent' AND r.unread_count>0 JOIN @.events e ON e.seq=m.event_seq JOIN @.agents a ON a.id=e.actor AND a.kind='agent' WHERE m.recipient=$1 AND m.item=$2 AND m.read_at IS NULL AND m.kind='notification' AND m.topic IN ('mentioned','comment') AND (EXISTS(SELECT 1 FROM @.deliveries d WHERE d.message_id=m.id AND d.state='delivered') OR EXISTS(SELECT 1 FROM @.hook_cursors h WHERE h.agent=m.recipient AND m.inbox_seq>0 AND h.seq>=m.inbox_seq)) ORDER BY m.seq";
+    let rows =
+        m.c.datas::<Message>(sql, &[&agent.to_string(), &item.to_string()])?;
+    mark_messages(m, agent, rows, true).map(|_| ())
+}
+
+pub(super) fn cleared_by_answer_since(
+    c: &mut Conn<'_, '_>,
+    agent: AgentId,
+    since: board_core::Timestamp,
+) -> Result<u64> {
+    let row = c.row(
+        "SELECT COUNT(*) FROM @.messages WHERE recipient=$1 AND read_at>=$2 AND (data::jsonb->>'cleared_by_answer')='true'",
+        &[&agent.to_string(), &since.0],
+    )?;
+    unsigned(col(&row, 0)?)
 }
 
 pub(super) fn hook(

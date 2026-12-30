@@ -1605,6 +1605,7 @@ fn admit_escalation(
             role: Some(board_core::RecipientRole::Escalation),
             urgency: None,
             urgent: false,
+            cleared_by_answer: false,
         }],
     )
 }
