@@ -16657,10 +16657,7 @@ async fn board_order_upgrade_and_downgrade_keep_workspace() -> TestResult {
 
 fn step_down_52_to_51(path: &std::path::Path) -> TestResult {
     board_order_predecessor(path)?;
-    run_in_sqlite3_shell(
-        path,
-        &runbook_step("  -- 53 → 52: restore the single owner activity clock.")?,
-    )?;
+    Connection::open(path)?.pragma_update(None, "user_version", 52)?;
     run_in_sqlite3_shell(
         path,
         &runbook_step("  -- 52 → 51: remove the project appearance format marker.")?,
