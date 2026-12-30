@@ -2678,9 +2678,8 @@ pub(crate) fn verify_schema(
     };
     let mut expected: Vec<Vec<&str>> = facts
         .iter()
-        .enumerate()
-        .flat_map(|(i, f)| {
-            if milestones && i + 1 == facts.len() {
+        .flat_map(|f| {
+            if *f == PROJECT_MILESTONES_FACTS {
                 m_facts.as_str()
             } else {
                 *f
