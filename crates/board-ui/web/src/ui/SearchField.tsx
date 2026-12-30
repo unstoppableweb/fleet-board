@@ -79,7 +79,7 @@ export function SearchField(props: SearchFieldProps): JSX.Element {
               e.stopPropagation();
               props.onInput("");
             } else input?.blur();
-          } else if (e.key === "Enter" && props.onEnter) {
+          } else if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && props.onEnter) {
             e.preventDefault();
             props.onEnter();
           }

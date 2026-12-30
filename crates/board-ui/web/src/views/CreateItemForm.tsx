@@ -7,16 +7,16 @@
 // once by the board store; the item panel then opens on it. A modal dialog:
 // focus stays inside (Tab wraps), Escape closes it (not while a create is in
 // flight), and focus goes back to what opened it. Its fields are the kit's
-// (docs/design/forms.md): TextField, TextArea, Select for Status, Project and
-// Owner, and SelectMany (checkbox rows, led by a label's dot) for Labels and
-// Subscribers. Cancel shows Esc and Create shows Ctrl/⌘ Enter
+// (docs/design/forms.md): TextField, TextArea, Select for Status and Project,
+// SelectMany for Labels and MemberPicker for Owner and Subscribers.
+// Cancel shows Esc and Create shows Ctrl/⌘ Enter
 // (docs/design/buttons.md, "Dialog actions").
 import { HiddenDialog, wrapTab } from "../ui/Popover";
 import { isComposing, keepFocusOnChange } from "../ui/layers";
-import { createEffect, createMemo, createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { TextArea, TextField } from "../ui/Field";
-import { Select, SelectMany, type SelectManyOption, type SelectOption } from "../ui/Select";
+import { Select, SelectMany, SelectTrigger, type SelectManyOption, type SelectOption } from "../ui/Select";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { isApiError, newIdempotencyKey } from "../api/client";
 import { allowsBoardSelfJoinAfterRefusal } from "../features";
@@ -24,10 +24,12 @@ import type { Agent, ItemCard, ItemKind, Label, Status, StatusId } from "../api/
 import type { ProjectOption } from "../store/board";
 import { agentLabel } from "../store/agents";
 import { redactText } from "../safeLinks";
-import type { BoardController, CreateDraft } from "../store/controller";
+import type { CreateDraft } from "../store/controller";
 import { createItem } from "../store/boardWrites";
 import { MentionField, type MentionDirectory } from "./MentionField";
 import { countEdits, registerDraft } from "../navGuard";
+import type { BoardCtx } from "./context";
+import { lazyPanel } from "./lazy";
 import { labelColor } from "./properties/model";
 import "./panelStyles";
 import "./sidePanelStyles";
@@ -49,7 +51,7 @@ export interface CreateItemFormProps {
   agents: Accessor<Agent[] | undefined>;
   /** The `@` autocomplete for the description, when the daemon parses mentions. */
   directory: MentionDirectory | undefined;
-  controller: BoardController;
+  ctx: Pick<BoardCtx, "controller" | "rpc" | "self" | "slug" | "store" | "presence">;
   selfJoinAllowed: boolean;
   /** Joins the board (the view's join), so a non-member can create without leaving the form. */
   join: () => Promise<boolean>;
@@ -60,6 +62,7 @@ export interface CreateItemFormProps {
 }
 
 const NOUN: Record<ItemKind, string> = { task: "task", project: "project" };
+const LazyMemberPicker = lazyPanel(() => import("./properties/MemberPicker").then((m) => m.BoardMemberPicker), "the member picker");
 
 /** The column a new item goes to by default: the preset, else the first queued one, else the first. */
 export function defaultStatus(statuses: readonly Status[], preset?: StatusId): StatusId | undefined {
@@ -69,6 +72,7 @@ export function defaultStatus(statuses: readonly Status[], preset?: StatusId): S
 
 export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   const noun = NOUN[props.kind];
+  const ctx = props.ctx;
   const [title, setTitle] = createSignal("");
   const [description, setDescription] = createSignal("");
   const [status, setStatus] = createSignal<StatusId | undefined>(defaultStatus(props.statuses, props.preset));
@@ -96,10 +100,12 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   let dialog: HTMLFormElement | undefined;
   let titleInput: HTMLInputElement | undefined;
   let joinButton: HTMLButtonElement | undefined;
+  let closeMemberPicker: (() => void) | undefined;
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   // A form closed while its create is in flight (the view navigated away)
   // ignores the answer: it must not close a later form or open the panel.
   let alive = true;
+  onMount(LazyMemberPicker.preload);
   createEffect(() => { if (!props.hidden) titleInput?.focus(); });
   createEffect(() => { if (!props.readOnly) setGrantRequired(false); });
   keepFocusOnChange(() => props.readOnly, (element) => dialog?.contains(element) === true, () =>
@@ -139,7 +145,6 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   // Every name and title is agent-written: shown with no sign-in token (`redactText`; `agentLabel` redacts).
   const statusOptions = (): SelectOption[] => props.statuses.map((option) => ({ value: option.id, label: redactText(option.name), icon: () => <StatusGlyph category={option.category} color={option.color} /> }));
   const projectOptions = (): SelectOption[] => [{ value: "", label: "No project" }, ...props.projects.map((option) => ({ value: option.id, label: redactText(`#${option.number} ${option.title}`) }))];
-  const ownerOptions = (): SelectOption[] => [{ value: "", label: "Unowned" }, ...agents().map((agent) => ({ value: agent.id, label: agentLabel(agent) }))];
   const labelOptions = (): SelectManyOption[] =>
     props.labels.map((label) => {
       const group = props.groupName(label);
@@ -148,12 +153,32 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
       const icon = (): JSX.Element => <span class="prop-dot" style={color ? { "--dot": color } : undefined} aria-hidden="true" />;
       return { value: label.id, label: redactText(group ? `${group} › ${label.name}` : label.name), icon, testid: "create-label-option", data: { label: redactText(label.name) } };
     });
-  const subscriberOptions = (): SelectManyOption[] => subscriberChoices().map((agent) => ({ value: agent.id, label: agentLabel(agent), keywords: agent.name, testid: "create-subscriber-option", data: { agent: agent.id } }));
   const pickLabel = (id: string): void => {
     const label = props.labels.find((l) => l.id === id);
     if (label) toggleLabel(label, !labels().has(id));
   };
   const toggleSubscriber = (id: string): void => void setSubscribers(subscribers().includes(id) ? subscribers().filter((other) => other !== id) : [...subscribers(), id]);
+  const memberField = (label: string, field: string, choices: Accessor<Agent[]>, selected: Accessor<readonly string[]>,
+    pick: (id: string | null) => void, multiple = false): JSX.Element => (
+    <SelectTrigger label={label} size="md" testid={`create-${field}`} placeholder={multiple ? "No subscribers" : undefined}
+      value={selected().length === 0 && !multiple ? "Unowned" :
+        choices().filter((agent) => selected().includes(agent.id)).map(agentLabel).join(", ") || undefined}
+      menu={(state) => {
+        createEffect(() => {
+          if (!state.open) return;
+          closeMemberPicker?.();
+          const close = () => state.onOpenChange(false);
+          closeMemberPicker = close;
+          onCleanup(() => { if (closeMemberPicker === close) closeMemberPicker = undefined; });
+        });
+        return <Show when={state.open}>
+          <LazyMemberPicker {...state} scope={{ rpc: ctx.rpc, boardId: ctx.store.board()?.id ?? ctx.slug() }} self={ctx.self}
+            agents={choices()} presence={ctx.presence} selected={selected()} ready={props.agents() !== undefined}
+            multiple={multiple} nobody={multiple ? undefined : "Unowned"} onPick={pick}
+            optionTestid={multiple ? "create-subscriber-option" : "create-owner-option"} />
+        </Show>;
+      }} />
+  );
   const draft = (): CreateDraft => {
     const text = description().trim();
     return {
@@ -181,7 +206,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     keyFor = fingerprint;
     setBusy(true);
     setError(null);
-    void createItem(props.controller, next, key).then((result) => {
+    void createItem(ctx.controller, next, key).then((result) => {
       if (!alive) return;
       setBusy(false);
       if (result.ok) {
@@ -205,7 +230,8 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
       e.stopPropagation();
       // A create in flight finishes first (as Cancel and the backdrop wait):
       // its answer opens the new item.
-      if (!busy()) props.onCancel();
+      if (closeMemberPicker) closeMemberPicker();
+      else if (!busy()) props.onCancel();
     } else if (e.key === "Tab" && dialog !== undefined) {
       // Focus stays in the dialog: Tab and Shift+Tab wrap around.
       wrapTab(e, dialog);
@@ -276,13 +302,14 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
             <Show when={props.kind === "task"}>
               <Select label="Project" size="md" testid="create-project" options={projectOptions()} value={project()} onChange={setProject} />
             </Show>
-            <Select label="Owner" size="md" testid="create-owner" options={ownerOptions()} value={owner()} onChange={setOwner} />
+            {memberField("Owner", "owner", agents, () => owner() ? [owner()] : [], (id) => setOwner(id ?? ""))}
           </div>
           {/* Several values each: a row of their own, so the chosen names have room. */}
           <Show when={props.labels.length > 0}>
             <SelectMany label="Labels (optional)" size="md" testid="create-labels" placeholder="No labels" options={labelOptions()} values={chosenLabels()} onToggle={pickLabel} />
           </Show>
-          <SelectMany label="Subscribers (optional)" size="md" testid="create-subscribers" placeholder="No subscribers" options={subscriberOptions()} values={chosenSubscribers()} onToggle={toggleSubscriber} />
+          {memberField("Subscribers (optional)", "subscribers", subscriberChoices, chosenSubscribers,
+            (id) => { if (id !== null) toggleSubscriber(id); }, true)}
         </div>
         <div class="editor-actions">
           <span class="spacer" />

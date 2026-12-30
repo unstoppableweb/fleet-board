@@ -89,6 +89,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
   const [agent, setAgent] = createSignal("");
   const [pickerOpen, setPickerOpen] = createSignal(false);
   let recipientButton: HTMLButtonElement | undefined;
+  let questionField: HTMLTextAreaElement | undefined;
   const [question, setQuestion] = createSignal("");
   const [refused, setRefused] = createSignal<string | null>(null);
   // A question typed in the open Ask form asks before a move or a session switch drops it (`navGuard.ts`).
@@ -428,9 +429,13 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
                 if (id === null || !candidates().some((candidate) => candidate.id === id)) return;
                 resetConfirmation();
                 setAgent(id);
+                queueMicrotask(() => {
+                  if (document.activeElement === recipientButton) questionField?.focus();
+                });
               }} />}
           </Show>
           <textarea
+            ref={(el) => (questionField = el)}
             class="editor"
             data-testid="waiting-question-input"
             aria-label="Question (plain text, at most 2 KiB)"
