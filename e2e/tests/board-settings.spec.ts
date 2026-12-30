@@ -321,11 +321,18 @@ test("members: a role change applies, another admin's arrives live, the last adm
 
   // Add an agent through the picker: a member by default.
   const members = async (): Promise<string[]> => (await rpc(state, "list_members", { board })).items.map((m: { agent: { name: string } }) => m.agent.name);
-  await page.locator('[data-testid="member-add-agent"]').selectOption(newcomer.agent.id);
+  const addPicker = page.getByTestId("member-add-agent");
+  const addMenu = page.getByRole("menu", { name: "Agent to add" });
+  const newcomerOption = addMenu.locator(`[data-testid="member-add-option"][data-agent="${newcomer.agent.id}"]`);
+  await addPicker.click();
+  await newcomerOption.click();
   await page.locator('[data-testid="member-add"]').click();
   await expect(member(newcomer.agent.name)).toHaveAttribute("data-role", "member");
   expect(await role(newcomer.agent.name)).toBe("member");
-  await expect(page.locator(`[data-testid="member-add-agent"] option[value="${newcomer.agent.id}"]`)).toHaveCount(0);
+  await addPicker.click();
+  await expect(addMenu).toBeVisible();
+  await expect(newcomerOption).toHaveCount(0);
+  await page.keyboard.press("Escape");
 
   // Remove them, behind a confirmation that says their claims stay.
   await member(newcomer.agent.name).locator('[data-testid="member-remove"]').click();

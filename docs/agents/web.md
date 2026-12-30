@@ -3159,9 +3159,10 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
   (`properties/queue.ts`) and its stylesheet (`styles/properties.css`). `properties/model.ts` is pure: the label tree,
   the toggle and the `Group/Name` parser.
 - **Members**: lazy `properties/MemberPicker.tsx` supplies the searchable
-  rows for Owner, Lead, Add subscriber, Ask, Redirect and the create form's
-  Owner and Subscribers fields. The caller owns the candidate list and the
-  write. Board membership annotates those options.
+  rows for Owner, Lead, Add subscriber, Ask, Redirect, the create form's
+  Owner and Subscribers fields, and Add member in board settings. The caller
+  owns the candidate list and the write. Add member only offers candidates
+  outside the loaded roster and checks membership again on submit.
 - **Menus** (`<kind>-menu`), each with the current value(s) checked and
   type-to-filter:
   - **Status** (`status-option`): the item kind's statuses with their
