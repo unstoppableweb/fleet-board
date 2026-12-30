@@ -639,11 +639,17 @@ export function MenuList(props: MenuListProps): JSX.Element {
   // keeps its element, and with it the keyboard focus.
   const byId = createMemo(() => new Map(rows().map((item) => [item.id, item])));
   const ids = createMemo(() => rows().map((item) => item.id));
-  const headings = createMemo(() => {
-    let first: MenuItem | undefined;
+  const descriptions = createMemo(() => {
+    if (mode() !== "listbox") return [];
+    let group: string | undefined;
+    let description: string | undefined;
     return rows().map((item) => {
-      if (!first || (first.group ?? "") !== (item.group ?? "")) first = item;
-      return first;
+      const key = item.group ?? "";
+      if (group !== key) {
+        group = key;
+        description = item.groupLabel === undefined ? undefined : `${rowDomId(item.id)}:group`;
+      }
+      return description;
     });
   });
   const Row = (p: { id: string; index: () => number }): JSX.Element => {
@@ -667,12 +673,11 @@ export function MenuList(props: MenuListProps): JSX.Element {
       if (at < label.length) parts.push({ text: label.slice(at), match: false });
       return parts;
     };
-    const heading = () => headings()[p.index()];
-    const firstInGroup = (): boolean => heading()?.id === id;
-    const groupDescription = (): string | undefined => {
-      const first = heading();
-      return mode() === "listbox" && first?.groupLabel !== undefined ? `${rowDomId(first.id)}:group` : undefined;
+    const firstInGroup = (): boolean => {
+      const prev = rows()[p.index() - 1];
+      return prev === undefined || (prev.group ?? "") !== (item().group ?? "");
     };
+    const groupDescription = () => descriptions()[p.index()];
     const groupStart = (): boolean => p.index() > 0 && firstInGroup();
     return (
       <>
