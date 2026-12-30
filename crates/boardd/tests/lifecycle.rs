@@ -1266,6 +1266,63 @@ async fn finished(mut command: Command) -> TestResult<(Option<i32>, String, Stri
     ))
 }
 
+#[cfg(all(target_os = "linux", not(target_feature = "crt-static")))]
+#[tokio::test]
+async fn postgres_is_non_dumpable_at_the_restart() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let source = home.path().join("exec-probe.c");
+    let library = home.path().join("exec-probe.so");
+    // CommandExt::exec calls execvp. Report the current flag at that call
+    // through the exit code, before Linux resets it for the new image.
+    std::fs::write(
+        &source,
+        r#"
+#include <sys/prctl.h>
+#include <unistd.h>
+
+int execvp(const char *file, char *const argv[]) {
+    (void)file;
+    (void)argv;
+    _exit(40 + prctl(PR_GET_DUMPABLE, 0L, 0L, 0L, 0L));
+}
+"#,
+    )?;
+    let mut compiler = Command::new("cc");
+    compiler
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(&source)
+        .kill_on_drop(true);
+    assert_eq!(finished(compiler).await?.0, Some(0), "build the exec probe");
+    for (row, (args, store, code)) in [
+        (&["--store", "postgres"][..], "sqlite", 40),
+        (&["--store=postgres"][..], "sqlite", 40),
+        (&[][..], "postgres", 40),
+        (&["migrate"][..], "sqlite", 40),
+        (&["--store=sqlite"][..], "sqlite", 41),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut command = migrate_command(home.path());
+        command
+            .args(args)
+            .args([
+                "--http-addr",
+                "127.0.0.1:0",
+                "--database-schema",
+                "workspace",
+            ])
+            .env("BOARD_STORE", store)
+            .env("BOARD_DATABASE_URL", "sentinel-url")
+            .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+            .env("FLEET_RESTART_TEST", "sentinel-session")
+            .env("LD_PRELOAD", &library);
+        assert_eq!(finished(command).await?.0, Some(code), "case {row}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn migrate_prints_grants_without_database_settings() -> TestResult {
     let home = tempfile::tempdir()?;
