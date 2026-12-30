@@ -57,16 +57,18 @@ An empty picker says why (no boards yet) and what to run
 
 Use one landmark named “Boards and views”. The brand links to the board
 picker. Then show Inbox, My tasks, Waiting on me, All tasks and Find PR
-when available. Inbox opens its panel. The wait count links to the Waiting
-view when supported. Its chevron opens the quick list. Find PR searches
-across boards. Show Favorites after Find PR and before Boards when the
+when available. Inbox opens its panel. Waiting on me links to the Waiting
+view when supported. The small triangle after its label opens the quick
+list. The count stays at the right. Find PR searches across boards.
+Show Favorites after Find PR and before Boards when the
 star is available and the daemon offers `query` and `query_items`. Mark
 the link current in both segments until a full item page opens. Do not show
 a count.
 
 Boards lists readable boards in daemon order. The group and each board
-have independent disclosures. A board contains Tasks, Projects and
-Settings. Mark the accepted destination with `aria-current="page"`.
+have independent disclosure triangles after their labels. A board contains
+Tasks, Projects and Settings. Mark the accepted destination with
+`aria-current="page"`.
 If a board read fails, keep global actions available and offer Retry.
 
 Preferences, identity and connection state belong at the bottom. The
@@ -160,8 +162,8 @@ segment, search, project tab and attachment when the address changes.
 The items whose question waits on the viewer, from every board, in one
 list on the left (about 360 px, with its own scroll), and the selected item
 in the main panel (the item panel's `pane` layout). The rail's "Waiting
-on me" opens it; its chevron opens the quick view (the dropdown) as
-before.
+on me" link opens this view. The triangle after the label opens the quick
+view.
 
 - **Rows** show the title (one line, with an ellipsis), the ID in mono, who
   asked, the age and the viewer's question preview. Structured waits show

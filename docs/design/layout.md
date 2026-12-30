@@ -98,13 +98,15 @@ so at 900 px the maximum is 300 px. Restore the preferred width when
 space returns. Drag the outside edge to resize it without animation.
 There is no desktop toggle, hidden mode or hover preview.
 
-Use warm background roles, muted group headings and 28 px rows. Use the
-accent foreground and selected overlay for the current link. Keep the
-focus ring visible. Use spacing, not rules, between groups. Scroll the
-board tree separately and let the entire rail scroll on short screens.
+Use warm background roles, muted group headings and 28 px rows. Use
+`--fg-tertiary` at rest and `--fg-primary` on hover, keyboard focus and the
+current row. Keep the hover and selected overlays and the focus ring.
+Use spacing, not rules, between groups. Scroll the board tree separately
+and let the entire rail scroll on short screens.
 
 Below 900 px, give the view the whole width. Open the same navigation
-in a modal drawer, `min(280px, 85vw)` wide. Use 44 px targets.
+in a modal drawer, `min(280px, 85vw)` wide. Use 44 px targets, including
+the Waiting on me quick view button.
 
 Fit the full item page in the content column below the top bar. When the
 column is 900 px wide or less, put task properties below the title and
