@@ -74,12 +74,12 @@ export default function LeftNav(props: {
   const [menu, setMenu] = createSignal<{ id: string; anchor: HTMLButtonElement }>();
   const [dragging, drag] = createSignal<string>();
   const [line, setLine] = createSignal<{ id: string; after: boolean }>();
-  const editable = () => !!order() && !order.loading && !boards.loading && ids().length > 1 && ids().length < 10_000;
+  const editable = () => !!order() && !order.loading && ids().length > 1 && ids().length < 10_000;
   const move = async (id: string, to: number): Promise<void> => {
     const previous = order();
     const next = ordered().slice();
     const from = next.indexOf(id);
-    if (!previous || !editable() || saving() || from < 0 || from === to || to < 0 || to >= next.length) return;
+    if (!previous || !editable() || boards.loading || saving() || from < 0 || from === to || to < 0 || to >= next.length) return;
     next.splice(from, 1);
     next.splice(to, 0, id);
     const focused = document.activeElement;
