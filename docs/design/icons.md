@@ -63,6 +63,9 @@ board picker and the board header. It uses the same quiet outline style
 as Linear. The header uses a plain heading. The drawing and its color
 come from the same board data as the name.
 
+General settings also preview the draft glyph beside Change in the Icon
+and color row.
+
 The drawings use the 24 × 24 Lucide Static 0.468.0 set. The browser draws
 the paths from local code. The 59 alternatives to `kanban` load in one
 chunk on demand. The built UI serves the
