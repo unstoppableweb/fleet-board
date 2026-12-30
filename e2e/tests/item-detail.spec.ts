@@ -275,7 +275,7 @@ test("comments: added in the panel, live in another session, confirmed over RPC;
   await second.close();
 });
 
-test("only the asker and recipient see Clear as the wait changes", async ({ page }) => {
+test("the item panel updates the clear action as the wait changes", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "waiting-clear");
   const asker = await newAgent(state, "asker");
@@ -290,15 +290,15 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   const picker = panel.getByTestId("waiting-agent");
   const askerOption = page.getByTestId("waiting-agent-menu").getByTestId("waiting-agent-option").filter({ hasText: `@${asker.agent.name}` });
   await expect(panel.getByTestId("waiting-text")).toHaveText(params.question);
-  await expect(clear).toHaveCount(0);
+  await expect(clear).toHaveText("Clear…");
   await rpc(state, "set_waiting", { ...params, agent: state.agent.name, replace: true, question: "For you?" }, asker);
-  await expect(clear).toBeVisible();
+  await expect(clear).toHaveText("Clear");
   await clear.click();
   await expect(panel.getByTestId("waiting-block")).toHaveCount(0);
   await rpc(state, "set_waiting", params);
-  await expect(clear).toBeVisible();
+  await expect(clear).toHaveText("Withdraw");
   await rpc(state, "set_waiting", { ...params, agent: state.agent.name, question: "Keep me?" }, asker);
-  await expect(clear).toHaveCount(2);
+  await expect(clear).toHaveText(["Clear", "Withdraw"]);
   await panel.getByTestId("waiting-redirect").click();
   await picker.click();
   await askerOption.click();

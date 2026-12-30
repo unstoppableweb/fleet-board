@@ -472,7 +472,8 @@ board task release "web/$RUN/api" --steal --if-owner orch-w1 --to Queued --messa
 ```
 
 - Owner activity (`owner_active_at`) records the current owner's own item
-  actions. The store sets `owner_assigned_at` at assignment, claim and reopen.
+  actions. The store sets `owner_assigned_at` at assignment, at a claim, and
+  when a move reopens a task.
   A delegated assignment starts without activity.
 - `--stale` and `--sort activity` use the later of assignment and activity.
   Older cards with no assignment time use their stored activity time.

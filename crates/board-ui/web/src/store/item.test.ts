@@ -10,6 +10,7 @@ import { taskRefPass } from "../taskRefPass";
 import { COMMENT_PAGE, HISTORY_PAGE, ItemController, MAX_PENDING, PROJECT_COMMENT_PAGE, PROJECT_HISTORY_PAGE, ReloadPendingError, type AttachmentTransport } from "./itemController";
 import { DraftKey } from "../draftKey";
 import { askQuestion, blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
+import { waitClearAction, type ClearWaitTarget } from "./clearWait";
 import { replyDrafts } from "../views/waitingState";
 import type { ThreadEnv } from "../views/threadRoot";
 import { BoardController } from "./controller";
@@ -1389,6 +1390,46 @@ describe("ItemController", () => {
     controller.store.applyWritten(card(9, { ...two, wait_id: "wqt_replacement" }));
     await controller.clearWaiting({ wait: "wqt_rendered", version: 7 });
     expect(fake.calls.filter((call) => call.method === "clear_waiting").at(-1)?.params).toEqual({ item: itemId, wait: "wqt_rendered", if_version: 7 });
+  });
+
+  it.each([
+    { role: "recipient", self: "agt_me", label: "Clear" },
+    { role: "asker", self: "agt_h", label: "Withdraw" },
+    { role: "third party", label: "Clear…" },
+    { role: "third party who cancels", label: "Clear…", cancel: true },
+    { role: "third party after a live item update", label: "Clear…", update: true },
+    { role: "third party without a wait ID", unnamed: true },
+    { role: "third party without wait.guard", unsupported: true },
+    { role: "third party with unknown membership", unconfirmed: true },
+  ])("chooses the wait clear action for the $role", async ({ self, label, cancel, update, unnamed, unsupported, unconfirmed }) => {
+    const wait = unnamed ? undefined : "wqt_rendered";
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(7, "", { ...asked, wait_id: wait }), cursor: cursor(5) }),
+      clear_waiting: () => ({ item: card(8), cursor: cursor(6), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const clear = vi.fn((target: ClearWaitTarget, _verb?: string) => controller.clearWaiting(target));
+    const confirm = vi.fn<(apply: () => void) => void>();
+    const features = unsupported ? ["wait.identity"] : ["wait.identity", "wait.guard"];
+    const action = waitClearAction(controller.store.card ?? undefined, self ?? "agt_other", features, clear, unconfirmed ? undefined : confirm);
+    expect(action?.label).toBe(label);
+    action?.run();
+    if (label === "Clear…") {
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(fake.calls.filter((call) => call.method === "clear_waiting")).toEqual([]);
+      if (update) controller.store.applyWritten(card(9, { ...asked, wait_id: "wqt_replacement" }));
+      if (!cancel) confirm.mock.calls[0]?.[0]();
+    } else {
+      expect(confirm).not.toHaveBeenCalled();
+    }
+    await clear.mock.results[0]?.value;
+    const writes = fake.calls.filter((call) => call.method === "clear_waiting");
+    if (label === "Withdraw") expect(clear).toHaveBeenCalledWith(expect.anything(), "withdraw");
+    expect(writes.map(({ params }) => params)).toEqual(label && !cancel ? [{
+      item: itemId, wait, if_version: 7, force: label === "Clear…" ? true : undefined,
+    }] : []);
   });
 
   it("keeps Clear for a plain wait without a wait id, with the version only", async () => {

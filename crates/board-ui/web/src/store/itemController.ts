@@ -4,6 +4,7 @@
 // Framework-agnostic and unit-tested.
 import { type AgentRef, type Attachment, type AttachmentWritten, type BoardId, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type ItemDetail, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
 import { errorCode, errorReason, type AttachmentReader } from "../api/client";
+import type { ClearWaitTarget } from "./clearWait";
 import { ItemStore } from "./item";
 import type { ThreadReader } from "./threadReader";
 import { readClearedRelation, readRelatedItem, relatedOf } from "../relations";
@@ -1387,13 +1388,12 @@ export class ItemController {
     this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
   }
 
-  /** Clears the wait (`clear_waiting`); nothing changes when the item is not waiting. */
-  /** Clears the wait: the given wait (`wait.identity`) and version, else the held version. */
-  async clearWaiting(target?: { wait?: string; version?: number }): Promise<void> {
+  /** Clears the given wait and version, or uses the held version when no target was given. */
+  async clearWaiting(target?: ClearWaitTarget): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const version = target === undefined ? this.store.card?.version : target.version;
-    const result = await this.call("clear_waiting", { item: id, wait: target?.wait, if_version: version });
+    const result = await this.call("clear_waiting", { item: id, wait: target?.wait, if_version: version, force: target?.force });
     this.written(result.item, timeline, result.cursor);
   }
 

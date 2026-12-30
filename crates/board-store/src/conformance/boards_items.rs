@@ -3728,7 +3728,11 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
         None,
     )?;
     new.project = Some(pid);
-    let done = store.create_item(&at(2), new, None).await?.value.item;
+    new.owner = Some(id(&ctx)?);
+    let (done, done_version) = {
+        let item = store.create_item(&at(2), new, None).await?.value.item;
+        (item.id, item.version)
+    };
     let changed = store
         .update_status(
             &at(10),
@@ -3871,6 +3875,11 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
         completed_project.status_category,
         Some(StatusCategory::Done)
     );
+    let owner_clocks = {
+        let item = store.heartbeat_item(&at(35), done).await?.value;
+        (item.owner_assigned_at, item.owner_active_at)
+    };
+    assert_eq!(owner_clocks, (Some(Timestamp(2)), Some(Timestamp(35))));
     store
         .update_status(
             &at(40),
@@ -3881,9 +3890,13 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
             },
         )
         .await?;
-    let reopened = store.get_item(done.id).await?.value.card;
+    let reopened = store.get_item(done).await?.value.card;
     assert_eq!(reopened.completed_at, None);
-    assert_eq!(reopened.version, done.version + 1);
+    assert_eq!(reopened.version, done_version + 1);
+    assert_eq!(
+        (reopened.owner_assigned_at, reopened.owner_active_at),
+        owner_clocks
+    );
     let counters = store.get_item(project.id).await?.value.card;
     assert_eq!(counters.task_count, Some(2));
     assert_eq!(counters.open_task_count, Some(2));

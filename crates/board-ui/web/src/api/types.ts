@@ -1581,7 +1581,7 @@ export interface Methods {
    */
   answer_wait: { params: { item: string; wait?: WaitId; answers: WaitAnswer[]; if_version?: number }; result: AnswerWaitWritten };
   /** Clears the wait; no change when the item is not waiting. */
-  clear_waiting: { params: { item: string; wait?: string; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
+  clear_waiting: { params: { item: string; wait?: string; if_version?: number; if_owner?: IfOwner; force?: boolean }; result: ItemWritten };
   set_subscription_level: { params: { item: string; agent?: string; level: SubscriptionLevel; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
   remove_subscribers: { params: { item: string; agents: string[]; if_version?: number }; result: ItemWritten };
   /** The item's events in sequence order (oldest first, or newest first with `newest_first`, feature `list.newest_first`). */

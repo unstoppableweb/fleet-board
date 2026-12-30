@@ -407,16 +407,8 @@ impl Board {
                     .map_err(|_| ApiError::unavailable("delivery worker is busy", true))?;
                 let result = tokio::time::timeout(crate::delivery::PROBE_DEADLINE, receive)
                     .await
-                    .map_err(|_| {
-                        // The probe can have been sent.
-                        ApiError::with_details(
-                            ErrorCode::Unavailable,
-                            "delivery probe did not finish in time",
-                            Some(serde_json::json!({ "outcome": "unknown" })),
-                            false,
-                        )
-                    })?
-                    .map_err(|_| ApiError::unavailable("delivery worker stopped", true))??;
+                    .map_err(|_| unknown_probe_outcome("delivery probe did not finish in time"))?
+                    .map_err(|_| unknown_probe_outcome("delivery worker stopped"))??;
                 encode(&result)?
             }
             RequestBody::DeliveryReport(params) => {
@@ -669,6 +661,16 @@ impl Board {
     }
 }
 
+/// The worker took the probe and no reply came: it can have been sent.
+fn unknown_probe_outcome(message: &str) -> ApiError {
+    ApiError::with_details(
+        ErrorCode::Unavailable,
+        message,
+        Some(serde_json::json!({ "outcome": "unknown" })),
+        false,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Board, DaemonMeta};
@@ -732,6 +734,58 @@ mod tests {
         let json = serde_json::to_value(error)?;
         assert_eq!(json["code"], "unavailable");
         assert_eq!(json["message"], "delivery probe did not finish in time");
+        assert_eq!(json["retryable"], false);
+        assert_eq!(json["details"]["outcome"], "unknown");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn accepted_probe_of_a_stopped_worker_is_not_retryable() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (board, agent_ctx, _) = inbox_with_unknown_rows(dir.path(), 1).await?;
+        let ctx = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            ..agent_ctx.clone()
+        };
+        let agent = board
+            .store()
+            .update_agent(
+                &ctx,
+                agent_ctx.actor.id().ok_or("expected agent identity")?,
+                board_core::AgentPatch {
+                    delivery_channels: Some(vec![serde_json::from_value(json!({
+                        "kind": "exec", "argv": ["delivery-test"]
+                    }))?]),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .value;
+        let channel = agent
+            .delivery_channels
+            .first()
+            .ok_or("no channel")?
+            .id
+            .clone();
+        let request = RequestBody::TestDelivery(board_protocol::delivery::TestDeliveryParams {
+            agent: Some(board_core::AgentLookup::Id(agent.id)),
+            channel,
+        });
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        board.delivery.set(send).map_err(|_| "worker already set")?;
+        let hold_reply = async {
+            let probe = tokio::time::timeout(std::time::Duration::from_secs(10), receive.recv())
+                .await?
+                .ok_or("no probe")?;
+            drop(probe);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (result, held) = tokio::join!(board.dispatch_inbox(&request, &ctx), hold_reply);
+        held?;
+        let error = result.expect_err("expected an error");
+        let json = serde_json::to_value(error)?;
+        assert_eq!(json["code"], "unavailable");
+        assert_eq!(json["message"], "delivery worker stopped");
         assert_eq!(json["retryable"], false);
         assert_eq!(json["details"]["outcome"], "unknown");
         Ok(())

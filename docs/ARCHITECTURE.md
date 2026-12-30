@@ -681,9 +681,9 @@ that duplicate's board.
     administrators, must send both `wait` and `force: true`
     (`forbidden/wait_clear_requires_force` otherwise). With `wait.guard`,
     the CLI sends both only for `--clear --wait ID --force`. MCP requires
-    `wait` with explicit `force: true` for the same action. The web never sends
-    `force`. The event records the actor and, for a third party,
-    `forced: true` and `clear_kind: "forced"`. A local administrator without an agent
+    `wait` with explicit `force: true` for the same action. The web sends both
+    for a third-party clear only after confirmation. The event records the actor
+    and, for a third party, `forced: true` and `clear_kind: "forced"`. A local administrator without an agent
     cannot clear and restores by ID only via local RPC/HTTP, not CLI or MCP.
     In hosted mode nobody can restore a wait that ended on another board.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
@@ -6689,15 +6689,14 @@ to `53`. Both stores preserve the old clock when upgrading.
 - **Owner liveness: activity, not leases** (maintainer decision, orchestrator
   gaps B2). Claims never expire; whether a delegated owner is still alive is
   the orchestrator's call. The store sets `owner_assigned_at` at assignment,
-  claim and reopen.
+  at a claim, and when a move reopens a task.
   The card's `owner_active_at` records the owner's own actions, including taking
   ownership for themselves, owner edits and comments, and `heartbeat_item`
   (owner only; anyone else gets `conflict/owner_mismatch`). A delegated hand-off
-  starts without activity. A claim that reopens a done item refreshes
-  assignment time. A move that takes a task from done to an open status
-  also refreshes assignment time. Both advance activity only when the
-  resulting owner makes the change. An owner change discards the former
-  owner's clock and release clears both fields. Activity moves forward
+  starts without activity. A claim that reopens a done item or a move that
+  reopens a task advances activity only when the resulting owner makes the
+  change. An owner change discards the former owner's clock and release
+  clears both fields. Activity moves forward
   within a tenure. A heartbeat or an owner comment bumps no `version` and
   writes one `owner_activity` event. A keyed retry of a heartbeat replays
   without a second event. `list_items` and `find_items` take `stale_for_secs` (owned

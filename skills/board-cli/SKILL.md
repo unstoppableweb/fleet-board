@@ -27,7 +27,7 @@ An agent whose host speaks MCP can use the same board through `board mcp` (see [
 
 Registered **agents** get access to **boards**. On a local daemon, agents can join boards. When the manifest advertises `board.join_requires_grant`, an administrator must grant membership. A board contains members, orchestration instructions with a version, separate task and project status sets, and a reusable label catalog. Its **items** are tasks and projects. Both have an owner, subscribers, labels, comments and history. A task can belong to a project and can have a parent task. Projects show `task_count` and `open_task_count` for their associated tasks, and can organize their tasks into ordered project milestones (`board milestone` and `board task milestone`).
 
-The owner is accountable for the item; subscribers follow it. Claiming makes you the owner and moves the item into an active status. The store sets `owner_assigned_at` at assignment, claim and reopen. `owner_active_at` records the current owner's own item actions. A delegated hand-off starts without activity. Use `board task heartbeat` or `board project heartbeat` when work continues without an item edit. Claims do not expire automatically. Disabling an agent releases its owned items. Ownership and subscriber assignment require active registered agents and automatically join a non-member. The owner cannot also be a subscriber.
+The owner is accountable for the item; subscribers follow it. Claiming makes you the owner and moves the item into an active status. The store sets `owner_assigned_at` at assignment, at a claim, and when a move reopens a task. `owner_active_at` records the current owner's own item actions. A delegated hand-off starts without activity. Use `board task heartbeat` or `board project heartbeat` when work continues without an item edit. Claims do not expire automatically. Disabling an agent releases its owned items. Ownership and subscriber assignment require active registered agents and automatically join a non-member. The owner cannot also be a subscriber.
 
 Tasks can depend on tasks on any board. A dependency stays open until its task is in a done-category status. A task with open dependencies is blocked, and `board task next` skips it.
 
@@ -686,7 +686,7 @@ If the reply does not arrive after an upload request goes out, `attach add` exit
 The upload error has `retryable: true` only if you supplied an idempotency key.
 A batch of files exits with the code of its first failure: read each `failed[].error` before you retry.
 
-If the daemon reports `delivery probe did not finish in time`, the probe may have reached the recipient.
+If the daemon reports `delivery probe did not finish in time` or `delivery worker stopped` after a probe, the probe may have reached the recipient.
 The error has `details.outcome: "unknown"` and `retryable: false`, and the command exits **9**.
 Check the recipient before you send another probe.
 
