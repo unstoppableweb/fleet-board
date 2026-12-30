@@ -1561,7 +1561,17 @@ async fn only_a_complete_not_found_refuses_a_pending_session() -> TestResult {
         "\n"
     );
     let other_code = json.replace("\"not_found\"", "\"internal\"");
-    for reply in ["", missing.trim_end(), other, &oversized, &other_code] {
+    let another = missing.replace("ses_pending", "ses_other");
+    let longer = missing.replace("not found", "not found; swordfish");
+    for reply in [
+        "",
+        missing.trim_end(),
+        other,
+        &oversized,
+        &other_code,
+        &another,
+        &longer,
+    ] {
         let (args, channel) = repoint_worker_case("w", "w", "p", "p", false, Some(reply)).await?;
         assert_eq!(args.len(), 2);
         assert_eq!(channel.pending_session.as_deref(), Some("ses_pending"));

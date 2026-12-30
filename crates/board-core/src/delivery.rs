@@ -875,12 +875,15 @@ const FLEET_REFUSAL_MAX_BYTES: usize = 1024;
 /// The words of a fleet error, without `fleet: `, from stderr without its last
 /// newline. Fleet prints an error as text, which must be the whole of stderr,
 /// or under `--json` as one object with `code` and `message` on the last line,
-/// after any progress or warning lines; there the code must be `code`. The
+/// after any progress or warning lines (none starts with `fleet: `); there the
+/// code must be `code`. The
 /// words are one line.
 #[must_use]
 pub fn fleet_error_words(stderr: &str, code: &str) -> Option<String> {
-    let last = stderr.rsplit('\n').next()?;
-    let words = if last.starts_with('{') {
+    let (earlier, last) = stderr.rsplit_once('\n').unwrap_or(("", stderr));
+    // A text error of more than one line is not read as an object that ends it.
+    let text_before = earlier.lines().any(|line| line.starts_with("fleet: "));
+    let words = if last.starts_with('{') && !text_before {
         let value: serde_json::Value = serde_json::from_str(last).ok()?;
         if value.get("code")?.as_str()? != code {
             return None;
@@ -1719,6 +1722,11 @@ mod failure_detail_tests {
         assert_eq!(detail(&warned), detail(&line));
         for stderr in [
             format!("warning: swordfish\n{line}"),
+            // A text error of more than one line that ends with the object.
+            format!("fleet: swordfish\n{}", json("unauthorized", message)),
+            // The reason is on the same line.
+            format!("{} Reason: x\nswordfish\n", line.trim_end()),
+            json("unauthorized", &format!("{message} Reason: x\nswordfish")),
             json("conflict", message),
             json("unauthorized", &format!("{message} swordfish")),
             json("unauthorized", &format!("{message}\nswordfish")),

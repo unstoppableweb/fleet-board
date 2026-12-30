@@ -115,7 +115,7 @@ indented `error` line: the reason, `exit=N` (a process) or `http=N` (a
 webhook). boardd never stores or shows a process's stderr, because it can
 hold a secret or echoed message text. The one exception is fleet's caller
 refusal, for which boardd writes `fleet refused the caller: session ses_…,
-target mode M, caller floor F` only when fleet's stderr is exactly its refusal line for this channel's session. `agent show` prints the same line under the channel, with
+target mode M, caller floor F` only when fleet's stderr holds its refusal for this channel's session (the text line, or the JSON error object on the last line). `agent show` prints the same line under the channel, with
 `since <age>`, until a delivery or a successful probe clears it. Reasons are
 `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
 program did not start), `maybe_started` (it may have started and may have
