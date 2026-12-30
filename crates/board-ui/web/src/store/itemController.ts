@@ -353,7 +353,7 @@ export class ItemController {
   private readonly abort = new AbortController();
   private statusNames = new Map<string, { name: string; category: StatusCategory; role?: string }>();
   private statusRows: readonly Status[] = [];
-  private related = new Map<string, { item?: Related | null; version: number; seq: number; epoch?: number }>();
+  private related = new Map<string, { item?: Related | null; version: number; seq: number; request?: { epoch: number }; failedAt?: number }>();
   /** The epoch of the comment or history page request in flight (-1: none). */
   private commentsEpoch = -1;
   private historyEpoch = -1;
@@ -410,6 +410,12 @@ export class ItemController {
     this.readOnly = options.readOnly;
     this.commentPage = options.commentPage;
     this.historyPage = options.historyPage;
+    let parent: string | undefined;
+    this.store.subscribe(() => {
+      const next = this.store.card?.parent_id;
+      if (parent !== undefined && parent !== next) this.related.delete(parent);
+      parent = next;
+    });
   }
 
   private commentLimit(): number {
@@ -1548,23 +1554,33 @@ export class ItemController {
     if (item && !item.status_category && item.status_id === held?.item?.status_id) {
       item = { ...item, status_category: held.item.status_category };
     }
-    this.related.set(id, { item, version, seq });
+    this.related.set(id, { item, version, seq, request: held?.request });
     this.store.touch();
   }
 
   /** Another item on this board (the project or parent), kept current by stream events. */
-  relatedItem(id: string): Related | null | undefined {
+  relatedItem(id: string, liveGeneration = 0): Related | null | undefined {
     const held = this.related.get(id);
-    if (held?.item !== undefined || held?.epoch === this.epoch) return held.item;
+    if (held?.item !== undefined || held?.request?.epoch === this.epoch) return held.item;
+    if (held?.failedAt === liveGeneration) return null;
     if (!this.disposed && !this.unavailable && !this.reloadPending) {
-      const epoch = this.epoch;
-      this.related.set(id, { version: -2, seq: -1, epoch });
-      const missing = () => epoch === this.epoch && this.putRelated(id, null, -1, -1);
+      const pending = { version: -2, seq: -1, request: { epoch: this.epoch } };
+      this.related.set(id, pending);
+      const current = () => pending.request.epoch === this.epoch && this.related.get(id)?.request === pending.request;
+      const failed = (error?: unknown): void => {
+        if (!current()) return;
+        const code = errorCode(error);
+        if (code === "not_found" || code === "forbidden") this.putRelated(id, null, -1, -1);
+        else if (this.related.get(id) === pending) {
+          // Use the generation at request start so a reconnect during the read still allows a retry.
+          this.related.set(id, { version: pending.version, seq: pending.seq, failedAt: liveGeneration });
+          this.store.touch();
+        }
+      };
       void this.call("get_item", { item: id }).then(
         ({ item, cursor }) => this.sameStore(cursor)
-          ? epoch === this.epoch && this.putRelated(id, item, item.version, cursorSeq(cursor))
-          : missing(),
-        missing,
+          ? current() && this.putRelated(id, item, item.version, cursorSeq(cursor)) : failed(),
+        failed,
       );
     }
     return undefined;

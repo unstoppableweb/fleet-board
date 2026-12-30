@@ -1635,6 +1635,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               identity={props.identity}
               entry={entry}
               stream={stream}
+              streamState={conn}
               state={panelState}
               number={number}
               mount={panelMount()}
