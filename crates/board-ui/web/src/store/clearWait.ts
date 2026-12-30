@@ -6,8 +6,8 @@ export function waitClearAction(
   row: ItemCard | undefined,
   self: string | null,
   features: readonly string[] | undefined,
-  clear: (target: ClearWaitTarget) => void,
-  confirm: (apply: () => void) => void,
+  clear: (target: ClearWaitTarget, verb?: "withdraw") => void,
+  confirm: ((apply: () => void) => void) | undefined,
 ): { label: string; run: () => void } | undefined {
   if (!row?.waiting_on || !self) return;
   const multi = features?.includes("wait.multi");
@@ -15,8 +15,8 @@ export function waitClearAction(
   if (multi && !wait) return;
   const target = { wait, version: row.version };
   if (row.waiting_on.id === self) return { label: "Clear", run: () => clear(target) };
-  if (row.waiting_by?.id === self) return { label: "Withdraw", run: () => clear(target) };
-  if (wait && features?.includes("wait.guard")) {
+  if (row.waiting_by?.id === self) return { label: "Withdraw", run: () => clear(target, "withdraw") };
+  if (confirm && wait && features?.includes("wait.guard")) {
     return { label: "Clear…", run: () => confirm(() => clear({ ...target, force: true })) };
   }
 }

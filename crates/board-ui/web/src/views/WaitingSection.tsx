@@ -73,6 +73,7 @@ export type WaitingProps = {
   self: string | null;
   account: Identity;
   readOnly?: boolean;
+  forceClear: boolean;
   now: Accessor<number>;
   directory?: MentionDirectory;
   /** Opens one of the item's attachments in the panel's preview (a question's context); false when not found. */
@@ -83,7 +84,7 @@ export type WaitingProps = {
 export function WaitingSection(props: { panel: WaitingProps; startAsking: boolean }): JSX.Element {
   const p = props.panel;
   const [busy, setBusy] = createSignal(false);
-  const [clearConfirm, setClearConfirm] = createSignal<{ name: string; apply: () => void }>();
+  const [clearConfirm, setClearConfirm] = createSignal<{ key: string; asker?: string; apply: () => void }>();
   const [asking, setAsking] = createSignal(props.startAsking);
   const [replaceWait, setReplaceWait] = createSignal<string>();
   const multi = p.features?.includes("wait.multi");
@@ -178,12 +179,18 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       setAsking(false);
     });
   };
-  const clear = (target: ClearWaitTarget): void => {
+  const clear = (target: ClearWaitTarget, verb: "clear" | "withdraw" = "clear"): void => {
     if (busy() || readOnly()) return;
     resetConfirmation();
-    void p.write("clear the question", setBusy, () => p.controller.clearWaiting(target));
+    void p.write(`${verb} the question`, setBusy, () => p.controller.clearWaiting(target));
   };
   const readOnly = (): boolean => p.readOnly === true || p.account !== "signed-in" || p.self === null;
+  createEffect(() => {
+    const pending = clearConfirm();
+    if (!pending || (p.forceClear && !readOnly() && byKey(pending.key))) return;
+    setClearConfirm(undefined);
+    setRefused(p.forceClear && !readOnly() ? "The question changed or ended, so it was not cleared." : "Board membership changed, so the question was not cleared.");
+  });
   const questions = (): WaitQuestion[] | undefined => card()?.waiting_questions?.length ? card()?.waiting_questions : undefined;
   const mineToAnswer = (): boolean => !readOnly() && !!card();
   // The structured wait whose form is shown. It is held after the wait leaves the card,
@@ -274,13 +281,13 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
           </Button>
         </Show>
       </div>
-      <ConfirmDialog open={!!clearConfirm()} title={redactText(`Clear the question to @${clearConfirm()?.name}?`)} action="Clear"
+      <ConfirmDialog open={!!clearConfirm()} title={redactText(clearConfirm()?.asker ? `Clear @${clearConfirm()?.asker}’s question?` : "Clear this question?")} action="Clear"
         onCancel={() => setClearConfirm(undefined)} onConfirm={() => {
           const pending = clearConfirm();
           setClearConfirm(undefined);
           pending?.apply();
         }}>
-        The question will stop waiting for a reply.
+        {redactText(clearConfirm()?.asker ? `@${clearConfirm()?.asker} will not receive an answer.` : "The question will close without an answer.")}
       </ConfirmDialog>
       {/* Not waiting: the heading and "Ask…" alone, one quiet line. */}
       <For each={rows().map(waitIdentity)}>
@@ -291,7 +298,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
           const count = () => row()?.question_count ?? questions()?.length ?? 0;
           const mine = () => on()?.id === p.self;
           const clearAction = () => waitClearAction(row(), p.self, p.features, clear,
-            (apply) => setClearConfirm({ name: on()?.name ?? "", apply }));
+            p.forceClear ? (apply) => setClearConfirm({ key, asker: row()?.waiting_by?.name, apply }) : undefined);
           return (
           <div class="waiting-block" data-testid="waiting-block" data-agent={on()?.id} data-wait={row()?.wait_id}>
             <p class="waiting-who">

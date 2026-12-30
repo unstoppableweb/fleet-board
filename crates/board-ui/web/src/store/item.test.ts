@@ -1393,35 +1393,41 @@ describe("ItemController", () => {
   });
 
   it.each([
-    ["recipient", "agt_me", "Clear", true],
-    ["asker", "agt_h", "Withdraw", true],
-    ["third party", "agt_other", "Clear…", true],
-    ["third party without wait.guard", "agt_other", undefined, false],
-  ] as const)("chooses the wait clear action for the %s", async (_role, self, label, guarded) => {
+    { role: "recipient", self: "agt_me", label: "Clear" },
+    { role: "asker", self: "agt_h", label: "Withdraw" },
+    { role: "third party", label: "Clear…" },
+    { role: "third party who cancels", label: "Clear…", cancel: true },
+    { role: "third party after a live item update", label: "Clear…", update: true },
+    { role: "third party without a wait ID", unnamed: true },
+    { role: "third party without wait.guard", unsupported: true },
+    { role: "third party with unknown membership", unconfirmed: true },
+  ])("chooses the wait clear action for the $role", async ({ self, label, cancel, update, unnamed, unsupported, unconfirmed }) => {
+    const wait = unnamed ? undefined : "wqt_rendered";
     const fake = fakeRpc({
       ...waitReads,
-      get_item: () => ({ item: detail(7, "", asked), cursor: cursor(5) }),
+      get_item: () => ({ item: detail(7, "", { ...asked, wait_id: wait }), cursor: cursor(5) }),
       clear_waiting: () => ({ item: card(8), cursor: cursor(6), replayed: false }),
     });
     const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
     await controller.load();
-    const clear = vi.fn((target: ClearWaitTarget) => controller.clearWaiting(target));
+    const clear = vi.fn((target: ClearWaitTarget, _verb?: string) => controller.clearWaiting(target));
     const confirm = vi.fn<(apply: () => void) => void>();
-    const features = guarded ? ["wait.identity", "wait.guard"] : ["wait.identity"];
-    const wait = "wqt_rendered";
-    const action = waitClearAction(card(7, { ...asked, wait_id: wait }), self, features, clear, confirm);
+    const features = unsupported ? ["wait.identity"] : ["wait.identity", "wait.guard"];
+    const action = waitClearAction(controller.store.card ?? undefined, self ?? "agt_other", features, clear, unconfirmed ? undefined : confirm);
     expect(action?.label).toBe(label);
     action?.run();
     if (label === "Clear…") {
       expect(confirm).toHaveBeenCalledOnce();
       expect(fake.calls.filter((call) => call.method === "clear_waiting")).toEqual([]);
-      confirm.mock.calls[0]?.[0]();
+      if (update) controller.store.applyWritten(card(9, { ...asked, wait_id: "wqt_replacement" }));
+      if (!cancel) confirm.mock.calls[0]?.[0]();
     } else {
       expect(confirm).not.toHaveBeenCalled();
     }
     await clear.mock.results[0]?.value;
     const writes = fake.calls.filter((call) => call.method === "clear_waiting");
-    expect(writes.map(({ params }) => params)).toEqual(label ? [{
+    if (label === "Withdraw") expect(clear).toHaveBeenCalledWith(expect.anything(), "withdraw");
+    expect(writes.map(({ params }) => params)).toEqual(label && !cancel ? [{
       item: itemId, wait, if_version: 7, force: label === "Clear…" ? true : undefined,
     }] : []);
   });

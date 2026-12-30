@@ -812,6 +812,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     self={props.self}
                     account={props.account ?? "signed-in"}
                     readOnly={readOnly()}
+                    forceClear={props.member() === true && props.membershipConfirmed === true && !props.membershipFailed}
                     now={now}
                     directory={directory}
                     features={props.features}

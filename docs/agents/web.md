@@ -2476,9 +2476,11 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   filters and board move previews include every recipient.
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
   kinds): show each open question by ID, who asked whom and when.
-  The recipient sees Clear and the asker sees Withdraw. Other members see
-  Clear… for a named wait with `wait.guard` and must confirm before the web
-  sends `force: true`. Each `clear_waiting` uses the shown wait's ID when
+  The recipient sees Clear and the asker sees Withdraw. Other viewers need
+  confirmed membership and a named wait with `wait.guard` to see Clear….
+  They must confirm before the web sends `force: true`. If membership is
+  lost or the wait changes or ends, the dialog closes with the reason.
+  Each `clear_waiting` uses the shown wait's ID when
   supported and the item version at the press. A replacement invalidates
   that target. "Ask…" opens an agent picker and a question field
   (`set_waiting`). The picker leaves out the signed-in human. With `wait.multi`,
