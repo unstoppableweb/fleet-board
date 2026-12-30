@@ -814,10 +814,11 @@ async fn deliver_batch(
                 Ok(Some(_) | None) | Err(_) => return None,
             }
         }
-        // Hosted mode: the watch on the recipient's grants and on the
-        // boards of the payload's items is registered before the item names
-        // and the comment preview are read for this attempt. A grant end or
-        // an item move after these reads makes the attempt stale.
+        // In hosted mode, register a watch on the recipient's grants and
+        // the payload's items before reading item names and the comment
+        // preview. The attempt becomes stale if a grant ends. If the
+        // recipient reads the source board, the attempt becomes stale
+        // when a watched item leaves that board or is deleted there.
         let reads = if store.admin_grants_only() {
             #[cfg(test)]
             if let Some(pause) = &pause

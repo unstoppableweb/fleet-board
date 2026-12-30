@@ -428,10 +428,12 @@ messages and enforces ownership.
   notice needs no grant: its summary gives the board and the number of the
   claims, with no task key or title. A
   duplicate notice, a move notice and an overflow digest, whose text can
-  name a second board, have no hosted summary. A watch on the recipient's grants and
-  on the boards of those items, registered before these reads and the
-  fleet mention preview, makes an attempt stale when a grant ends or an
-  item moves. A membership removal also removes the board watch. Hosted
+  name a second board, have no hosted summary. The worker registers a watch
+  on the recipient's grants and the payload's items before these reads and
+  the fleet mention preview. The watch makes the attempt stale if a grant
+  ends. If the recipient reads the source board, the watch makes the attempt
+  stale when a watched item leaves that board or is deleted there.
+  A membership removal also removes the board watch. Hosted
   history, activity and event feeds include only events covered by current
   membership grants. HTTP MCP task waits remain unavailable.
   The wiki Store methods have their own access checks and no RPC methods.

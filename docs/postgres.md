@@ -633,16 +633,23 @@ versions, WAL, or backups.
 
 For connection failures, boardd prints fixed text with no connection values.
 A second line can identify a TLS problem. Use the text to select the checks.
+During connection startup, an incomplete server message can also produce
+`PostgreSQL server is unreachable`.
+
 If a host name resolves to several addresses, boardd can try another address
-after a login refusal. If that address accepts the login and the workspace
-check finds a schema or permission error, boardd reports that error.
+after a login refusal. The attempt succeeds if the server accepts the login,
+the session is read-write, and the workspace checks pass. If a workspace
+check finds a terminal error, such as a schema or permission error, boardd
+reports that error. If the attempt ends without either result, boardd can
+report an authentication failure, an unreachable server, or a database
+error.
 
 | Refusal text | Operator action |
 |---|---|
 | `PostgreSQL server is unreachable` | Check that PostgreSQL is running. Check the host and port in the runtime URL. Check network access. If a TLS line appears, check the TLS problem it describes. |
 | `PostgreSQL authentication failed` | Check the runtime role name and password. Check that PostgreSQL permits the role to log in from the daemon's address. |
 | `could not open the database: connection, authentication or server error; check the runtime URL, the role and the network` | Check the database name and password in the runtime URL. Check that PostgreSQL accepts writes and supports the selected TLS mode. If a TLS line appears, check the problem it describes. Check the PostgreSQL server log. |
-| `the server can log bind values` | Apply the runtime logging settings in [Two roles](#two-roles). Check `debug_print_plan` and, if PostgreSQL loads `auto_explain`, check `auto_explain.log_min_duration`. |
+| `the server can log bind values` | Use `ALTER ROLE` to set the logging values for the runtime role as shown in [Two roles](#two-roles). Check `debug_print_plan`. If PostgreSQL loads `auto_explain`, check `auto_explain.log_min_duration`. |
 
 To upgrade, stop boardd and run `boardd migrate` as the owner. Apply the
 [runtime table grants](#runtime-table-grants) as the owner, then start the

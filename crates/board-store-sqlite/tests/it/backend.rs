@@ -4806,9 +4806,10 @@ async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle()
     Ok(())
 }
 
-/// An item change reads the members of its board only while a watch
-/// follows item changes on every board its agent reads, once per board in
-/// a batch, and a failed read ends every such watch, of every agent.
+/// The writer reads source board members for watches on specific items,
+/// watches on item changes across readable boards, and write-reply watches.
+/// The cascade delete needs one member read. A failed member read ends
+/// both agents' watches on item changes.
 #[tokio::test]
 async fn item_watches_read_board_members_once_per_board() -> TestResult {
     use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
