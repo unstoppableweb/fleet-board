@@ -411,7 +411,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   onCleanup(copyToast.dispose);
   createEffect(() => { if (blocked()) copyToast.dispose(); });
   const streamLive = createMemo(() => props.streamState?.() === "live");
-  const liveGeneration = createMemo((generation) => streamLive() ? generation + 1 : generation, 0);
+  const liveGeneration = createMemo<number>((generation) => streamLive() ? generation + 1 : generation, 0);
   const related = (id: () => string | undefined): Accessor<Related | null | undefined> => () => {
     track();
     const key = id();
