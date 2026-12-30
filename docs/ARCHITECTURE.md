@@ -7830,10 +7830,11 @@ pending | retrying → cancelled
 - **Environment.** The CLI keeps `BOARD_AGENT_TOKEN` for its own requests.
   It starts boardd without this variable or any `FLEET_*` or `CLAUDE_*`
   variable. On any other start path (launchd,
-  a direct start), boardd checks its environment in `main` before the
-  runtime or any other thread starts; when such a variable is present, it
-  replaces itself (`exec`, same pid and arguments) with a boardd started
-  without them. For fleet and Claude variables, that process logs `daemon.fleet_env_removed` with the
+  a direct start), boardd checks its environment in `main` before the runtime
+  or any other thread starts. On Linux, a PostgreSQL start sets the process
+  non-dumpable before that check, including after `exec`. If one of those
+  variables is present, boardd replaces itself (`exec`, same pid and arguments)
+  with a boardd started without them. For fleet and Claude variables, that process logs `daemon.fleet_env_removed` with the
   names, never the values (`BOARDD_SCRUBBED_ENV` carries the names; boardd logs it only when it is a list of `FLEET_*` and `CLAUDE_*` names, so a forged marker never reaches the log). No
   delivery process gets a `FLEET_*` or `CLAUDE_*` variable, even one an exec
   channel names. Now `register_agent` and `update_agent`

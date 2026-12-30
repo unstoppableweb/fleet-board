@@ -1712,8 +1712,7 @@ fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
 fn version_fifteen_fixture_sql(schema: &str) -> Result<String, Box<dyn Error>> {
     let board_order_step = include_str!("../../../../docs/postgres.md")
         .split_once("### Downgrade from version 17 to version 16")
-        .and_then(|(_, after)| after.split_once("```sql
-BEGIN;"))
+        .and_then(|(_, after)| after.split_once("```sql\nBEGIN;"))
         .and_then(|(_, after)| after.split_once("COMMIT;"))
         .ok_or("documented downgrade 17 to 16 SQL")?
         .0

@@ -200,7 +200,9 @@ jobs:
       - name: Live boardd cases
         run: |
           for name in boardd_migrate_creates_then_finds_the_schema_current \
+              boardd_reports_postgres_start_refusals \
               boardd_starts_on_postgres_and_one_boardd_serves_a_schema \
+              boardd_exits_1_at_the_postgres_close_deadline \
               boardd_exits_1_when_the_server_ends_its_lock_session \
               start_reports_an_untrusted_postgres_certificate \
               boardd_starts_on_postgres_with_a_loopback_gcs; do
