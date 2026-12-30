@@ -29,7 +29,7 @@ use board_core::{
     AgentId, AttachmentId, BoardId, Cursor, Event, EventBody, ItemId, Seq, StoreId, Timestamp,
 };
 use board_store::{FeedMessage, StoreError, WriteCtx, Written};
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::VecDeque,
@@ -1274,12 +1274,19 @@ fn signal_writer_stop(stopped: &WriterStop, step: &str, sqlite_error_class: Opti
     }
 }
 
-fn rollback_stops_writer(conn: &Connection, stopped: &WriterStop, step: &str) -> bool {
+fn rollback(conn: &Connection) -> std::result::Result<(), Option<ErrorCode>> {
     let rollback = conn.execute_batch("ROLLBACK");
     if conn.is_autocommit() {
-        return false;
+        Ok(())
+    } else {
+        Err(rollback.err().and_then(|error| error.sqlite_error_code()))
     }
-    let class = rollback.err().and_then(|error| error.sqlite_error_code());
+}
+
+fn rollback_stops_writer(conn: &Connection, stopped: &WriterStop, step: &str) -> bool {
+    let Err(class) = rollback(conn) else {
+        return false;
+    };
     signal_writer_stop(stopped, step, class);
     true
 }
@@ -1608,23 +1615,24 @@ fn writer_loop(
         let committed = if let Some(result) = injected {
             result
         } else if (fence.is_some() || redacting) && commit_probe.fails_commit() {
-            Err(rusqlite::Error::InvalidQuery)
+            Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_BUSY),
+                None,
+            ))
         } else {
             conn.execute_batch("COMMIT")
         };
-        let mut transaction_open = false;
-        if committed.is_err() {
-            let _ = conn.execute_batch("ROLLBACK");
-            transaction_open = !conn.is_autocommit();
-        }
-        // Treat disk errors at COMMIT as unknown in either connection state.
-        let unknown = transaction_open
-            || committed.as_ref().is_err_and(|error| {
-                matches!(
-                    error.sqlite_error_code(),
-                    Some(rusqlite::ErrorCode::SystemIoFailure | rusqlite::ErrorCode::DiskFull)
+        // SQLite leaves the transaction active for a busy commit or a
+        // deferred foreign key violation. Check its state before rollback.
+        let commit_rejected = committed.as_ref().is_err_and(|error| {
+            !conn.is_autocommit()
+                && matches!(
+                    error.sqlite_extended_error_code(),
+                    Some(ffi::SQLITE_BUSY | ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
                 )
-            });
+        });
+        let transaction_open = committed.is_err() && rollback(conn).is_err();
+        let unknown = committed.is_err() && (transaction_open || !commit_rejected);
         let may_have_committed = committed.is_ok() || unknown;
         // On panic, these pending replies require replay on both feeds.
         // The guard reports an unknown outcome for each reply.
@@ -2370,6 +2378,8 @@ pub mod test_support {
         PanicBetweenReplies,
         IoAfterCommit,
         Full,
+        Busy,
+        Corrupt,
     }
 
     impl CommitFault {
@@ -2396,6 +2406,8 @@ pub mod test_support {
                     return conn.execute_batch("COMMIT");
                 }
                 Self::Full => ffi::SQLITE_FULL,
+                Self::Busy => ffi::SQLITE_BUSY,
+                Self::Corrupt => ffi::SQLITE_CORRUPT,
             };
             Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
         }

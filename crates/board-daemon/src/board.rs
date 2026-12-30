@@ -1339,8 +1339,11 @@ impl Board {
         let previous_seen = agent.last_seen_at;
         let now = Timestamp::now();
         if touch {
-            if self.store.touch_agent(agent.id, now).await.is_err() {
-                tracing::warn!("agent.touch.failed");
+            if let Err(error) = self.store.touch_agent(agent.id, now).await {
+                tracing::warn!(
+                    error_class = store_error_class(&error),
+                    "agent.touch.failed"
+                );
             }
             agent.last_seen_at = Some(agent.last_seen_at.map_or(now, |seen| seen.max(now)));
         }
