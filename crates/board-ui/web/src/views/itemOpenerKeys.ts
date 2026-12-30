@@ -1,7 +1,7 @@
 // The opener's lazy half (`itemOpener.ts`), loaded right after a
 // view mounts, outside the first load: `Space` toggles the peek on the
-// focused or hovered card, and closing an item focuses the card it came
-// from. Runs under the view's owner, so its effect and cleanups are the view's.
+// focused or hovered card. Closing an item restores the opener when focus
+// would otherwise be lost. The effect and cleanups belong to the view.
 import { createEffect, on, onCleanup } from "solid-js";
 import { registerShortcut } from "../ui/shortcuts";
 import type { Openable, OpenerOptions, OpenerState } from "./itemOpener";
@@ -14,7 +14,9 @@ export function attachOpenerKeys(o: OpenerOptions, s: OpenerState): void {
       s.focus.back = null;
       // Once the view is shown again (it is inert under the page).
       queueMicrotask(() => {
-        if (back?.isConnected && o.drawer() !== "mine") back.focus({ preventScroll: true });
+        if (!back?.isConnected || o.drawer() === "mine") return;
+        const active = document.activeElement;
+        if (!active?.isConnected || active.contains(back) || active.closest("#item-panel")) back.focus({ preventScroll: true });
       });
     }),
   );

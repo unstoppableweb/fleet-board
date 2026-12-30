@@ -117,8 +117,10 @@ offered only when `board.unified_column` is present). Each card or row shows
 its board chip in place of the ref's slug, shows its own status name when it
 differs from the category title (kept visible and truncated on narrow list
 rows), and opens its normal item panel over this view without changing the
-layout or filters. List layout has no drag; closing a peek reveals or restores
-focus to the matching row or the layout control. Like a Linear view across
+layout or filters. List layout has no drag. Closing a peek keeps focus on
+another control in the view. When focus is lost or is on the opener's
+wrapper, the view reveals or restores focus to the matching row or the
+layout control. Like a Linear view across
 teams, each board keeps its own workflow; the departure is that the order
 within a category is fixed (priority, then board, then rank), since rank is
 per board. Wording and keys match the board view.
@@ -203,7 +205,9 @@ view.
 ## Item panel
 
 The panel opens beside the columns and keeps them visible. Esc, Close or
-Back closes it and puts focus back on the card. Order, top to bottom:
+Back closes it. Focus stays on a control in the underlying view while that
+control is still on the page. Otherwise focus returns to the card. Order,
+top to bottom:
 
 1. **Header**: the ref in mono, the title (`--text-xl`, 450, wraps in
    full), the panel's actions at the end ([buttons](buttons.md)), Close

@@ -1,6 +1,6 @@
 // How a view opens its items, shared by the board
 // and the unified view: a click or Enter opens the task page, `Space` the
-// peek (the side panel), and closing either focuses the card it came from.
+// peek (the side panel). Closing either restores focus to the card if needed.
 // The page covers the view, which stays mounted under it, so its scroll,
 // filter and selection are as they were when it closes.
 //
@@ -58,7 +58,7 @@ export interface ItemOpener {
 export interface OpenerState {
   pageOpen: () => boolean;
   open: (item: Openable, as?: ItemLayout) => void;
-  /** The card focused when an item opened, focused again when it closes. */
+  /** The card focused when an item opened, available for focus return on close. */
   focus: { back: HTMLElement | null };
 }
 
