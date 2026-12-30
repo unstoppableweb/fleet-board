@@ -512,7 +512,7 @@ fn delivery_probe_error(error: &ClientError) -> ApiError {
             Some(*method),
         ),
         ClientError::ResponseLost { method, .. } => (
-            ErrorCode::Internal,
+            ErrorCode::Unavailable,
             "the probe response was lost; outcome is unknown",
             Some(*method),
         ),

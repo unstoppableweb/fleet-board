@@ -5203,13 +5203,24 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
     }
 
     // An unconfirmed upload exits 9. Only a keyed upload permits a retry.
-    for (name, key, bytes) in [
-        ("a.txt", None, b"alpha".as_slice()),
-        ("b.txt", Some("upload-key"), b"beta".as_slice()),
-        ("empty-keyed.txt", Some("empty-upload-key"), b"".as_slice()),
-        ("empty.txt", None, b"".as_slice()),
+    for (name, key, bytes, code) in [
+        ("hold.txt", None, b"hold".as_slice(), "timeout"),
+        ("a.txt", None, b"alpha".as_slice(), "unavailable"),
+        (
+            "b.txt",
+            Some("upload-key"),
+            b"beta".as_slice(),
+            "unavailable",
+        ),
+        (
+            "empty-keyed.txt",
+            Some("empty-upload-key"),
+            b"".as_slice(),
+            "unavailable",
+        ),
+        ("empty.txt", None, b"".as_slice(), "unavailable"),
         // The proxy sends the reply head and a cut body for this name.
-        ("cut-empty.txt", None, b"".as_slice()),
+        ("cut-empty.txt", None, b"".as_slice(), "unavailable"),
     ] {
         let source = files.path().join(name);
         fs::write(&source, bytes)?;
@@ -5219,18 +5230,26 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
             args.extend(["--idempotency-key", key]);
         }
         let proxy = TestProxy::start(board.home.path(), ProxyMode::UploadWithoutReply)?;
-        let out = board.cli().run(&args)?;
+        let out = board.cli().with_identity_env(
+            &args,
+            Some("test"),
+            None,
+            9,
+            &[("BOARD_REQUEST_TIMEOUT", "2s")],
+        )?;
         assert_eq!(proxy.uploaded_bytes(), bytes.len());
         drop(proxy);
         let result = serde_json::from_slice::<Value>(&out.stdout)?;
         let error = &result["failed"][0]["error"];
         assert_eq!(
-            (out.status.code(), &error["retryable"]),
-            (Some(9), &json!(key.is_some())),
+            (
+                &error["code"],
+                &error["retryable"],
+                &error["details"]["outcome"]
+            ),
+            (&json!(code), &json!(key.is_some()), &json!("unknown")),
             "{name}: {error}"
         );
-        assert_eq!(error["code"], "timeout");
-        assert_eq!(error["details"]["outcome"], "unknown");
 
         let listed = board.json(&["-b", "web", "attach", "list", item_id])?;
         let attachment = listed["items"]
@@ -7643,13 +7662,12 @@ fn all_channel_probes_report_client_errors_and_continue() -> Result<()> {
     let dir = board.home.path();
     let first_relay = dir.join("first-probe");
     let later_relay = dir.join("later-probe");
-    write_script(&first_relay, "#!/bin/sh\n/bin/cat > /dev/null\n")?;
-    write_script(
-        &later_relay,
-        "#!/bin/sh\n/bin/cat > /dev/null\nprintf 'ran\\n' >> \"$1\"\n",
-    )?;
+    let script = "#!/bin/sh\n/bin/cat > /dev/null\nprintf 'ran\\n' >> \"$1\"\n";
+    write_script(&first_relay, script)?;
+    write_script(&later_relay, script)?;
+    let first_runs = dir.join("first-runs");
     let ran = dir.join("later-runs");
-    let first_spec = format!("exec:{}", json!({"argv": [first_relay]}));
+    let first_spec = format!("exec:{}", json!({"argv": [first_relay, first_runs]}));
     let later_spec = format!("exec:{}", json!({"argv": [later_relay, ran]}));
     let registered = board.json(&[
         "agent",
@@ -7671,7 +7689,7 @@ fn all_channel_probes_report_client_errors_and_continue() -> Result<()> {
     for (failure, code, exit) in [
         ("unauthorized", "unauthorized", 7),
         ("forbidden", "forbidden", 1),
-        ("lost", "internal", 9),
+        ("disconnect", "unavailable", 9),
     ] {
         let _proxy = TestProxy::start(dir, ProxyMode::ProbeError(first.to_owned(), failure))?;
         let args = ["agent", "test-delivery", "worker", "--admin"];
@@ -7681,6 +7699,12 @@ fn all_channel_probes_report_client_errors_and_continue() -> Result<()> {
             .context("all channel results are emitted as JSON")?;
         assert_eq!(value["errors"][0]["channel"], first);
         assert_eq!(value["errors"][0]["error"]["code"], code);
+        if failure == "disconnect" {
+            let error = &value["errors"][0]["error"];
+            assert_eq!(error["details"]["outcome"], "unknown");
+            assert_eq!(error["retryable"], false);
+            assert_eq!(fs::read_to_string(&first_runs)?.lines().count(), 2);
+        }
         assert_eq!(value["results"][0]["channel"], later);
         assert_eq!(value["results"][0]["outcome"], "delivered");
         assert_eq!(output.status.code(), Some(exit));
@@ -9058,7 +9082,7 @@ enum ProxyMode {
     /// endpoint at a closed port: an upload or a download of content is
     /// refused at the connect, so nothing is sent.
     RefuseAttachments,
-    /// Routes an upload to the daemon and closes the client connection after success.
+    /// Routes an upload to the daemon and withholds the reply after success.
     UploadWithoutReply,
     /// Before it forwards the n-th `query_items` request, sends the n-th of
     /// these RPC bodies to the daemon (with the caller's own headers), and
@@ -9288,7 +9312,7 @@ const LOSE_UPLOAD_MAX_HEAD: usize = 16 * 1024;
 /// The most body bytes that `lose_upload` accepts.
 const LOSE_UPLOAD_MAX_BODY: usize = 1024 * 1024;
 
-/// Forwards a complete upload, verifies success, and closes the client connection.
+/// Forwards a complete upload and withholds the reply after success.
 fn upload_without_reply(
     mut client: std::net::TcpStream,
     upstream: &std::path::Path,
@@ -9341,8 +9365,14 @@ fn upload_without_reply(
         return Err(Error::other("expected an upload success reply"));
     }
     uploaded.store(length, Ordering::SeqCst);
-    if String::from_utf8_lossy(&head).contains("cut-empty") {
+    let head = String::from_utf8_lossy(&head);
+    if head.contains("cut-empty") {
         client.write_all(b"HTTP/1.1 201 Created\r\ncontent-length: 64\r\n\r\n{")?;
+    } else if head.contains("hold.txt") {
+        // Keep the socket open and wait for the client to close it.
+        if client.read(&mut byte)? != 0 {
+            return Err(Error::other("expected the client to close the socket"));
+        }
     }
     Ok(())
 }
@@ -9562,8 +9592,12 @@ fn proxy(
             if request["method"] == "test_delivery"
                 && request["params"]["channel"] == channel.as_str()
             {
-                if *failure == "lost" {
-                    return Ok(());
+                if *failure == "disconnect" {
+                    return side_rpc(
+                        upstream,
+                        &head,
+                        std::str::from_utf8(&body).map_err(std::io::Error::other)?,
+                    );
                 }
                 let response = json!({"ok":false,"error":{
                     "code":failure,"message":"the probe is not permitted","retryable":false
