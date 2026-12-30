@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, useContext, type JSX } from "solid-js";
-import { errorReason, type ApiClient } from "../api/client";
+import { errorCode, errorReason, type ApiClient } from "../api/client";
+import type { ResultOf } from "../api/types";
 import { setClipboardData as setTransferText } from "../egress";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash, settingsHash, type BoardRoute } from "../route";
@@ -63,15 +64,17 @@ export default function LeftNav(props: {
   const { list, byId, ids } = boardRows(boards);
   const notify = useContext(Navigation)?.notify;
   const canOrder = client.agent && client.manifest?.features.includes("board.order.v1");
-  const [order, { mutate, refetch }] = createResource(() => canOrder && props.visible && open(), () =>
-    client.rpc("get_board_order", {}).catch(() => undefined));
+  const [order, { mutate, refetch }] = createResource<ResultOf<"get_board_order"> | undefined, boolean>(
+    () => canOrder && props.visible && open(),
+    (_, { value }) => client.rpc("get_board_order", {}).catch(() => value),
+  );
   const ordered = createMemo(() => [...new Set([...(order()?.ids.filter((id) => byId().has(id)) ?? []), ...ids()])]);
   const [saving, setSaving] = createSignal(false);
   const [announcement, announce] = createSignal("");
   const [menu, setMenu] = createSignal<{ id: string; anchor: HTMLButtonElement }>();
   const [dragging, drag] = createSignal<string>();
   const [line, setLine] = createSignal<{ id: string; after: boolean }>();
-  const editable = () => !!order() && !order.loading && ids().length > 1 && ids().length < 10_000;
+  const editable = () => !!order() && !order.loading && !boards.loading && ids().length > 1 && ids().length < 10_000;
   const move = async (id: string, to: number): Promise<void> => {
     const previous = order();
     const next = ordered().slice();
@@ -86,10 +89,12 @@ export default function LeftNav(props: {
       mutate({ ids: next, revision: saved.revision });
       announce(`Moved ${redactText(byId().get(id)?.name ?? "board")} to position ${to + 1} of ${next.length}.`);
     } catch (error) {
-      if (errorReason(error) === "board_order_changed") {
+      const conflict = errorReason(error) === "board_order_changed";
+      if (conflict || errorCode(error) === "not_found") {
+        read();
         await refetch();
-        notify?.("Board order changed in another window.");
-      } else notify?.("Could not save the board order.");
+      }
+      notify?.(conflict ? "Board order changed in another window." : "Could not save the board order.");
     } finally {
       setSaving(false);
       if (document.activeElement === focused || document.activeElement === document.body) {

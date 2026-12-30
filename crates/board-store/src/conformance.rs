@@ -3914,16 +3914,21 @@ pub async fn board_order_contract(store: Arc<dyn Store>) -> CaseResult {
     ));
     let before = store.head().await?;
     let private = store.inbox_head(agent).await?;
-    let saved = save(vec![second, first], a.revision).await?;
+    let (one, two) = tokio::join!(
+        save(vec![second, first], a.revision),
+        save(vec![first, second], b.revision),
+    );
+    let conflict = StoreError::Conflict(ConflictReason::BoardOrderChanged);
+    let (saved, ids) = match (one, two) {
+        (Ok(saved), Err(error)) if error == conflict => (saved, [second, first]),
+        (Err(error), Ok(saved)) if error == conflict => (saved, [first, second]),
+        results => panic!("expected one save and one revision conflict: {results:?}"),
+    };
     assert_eq!(saved.cursor, before);
     assert_eq!(store.inbox_head(agent).await?, private);
     assert_eq!(saved.value, 1);
-    assert_eq!(
-        save(vec![first, second], b.revision).await,
-        Err(StoreError::Conflict(ConflictReason::BoardOrderChanged))
-    );
     let current = read().await?;
-    assert_eq!(current.ids, [second, first]);
+    assert_eq!(current.ids, ids);
     assert_eq!(save(current.ids, current.revision).await?.value, 1);
     assert_eq!(
         store.get_board_order(&owner.actor).await?,
