@@ -3174,6 +3174,8 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
   Owner and Subscribers fields, and Add member in board settings. The caller
   owns the candidate list and the write. Add member only offers candidates
   outside the loaded roster and checks membership again on submit.
+  Pickers with board membership information mark agents outside the board
+  with “Not a member”.
 - **Menus** (`<kind>-menu`), each with the current value(s) checked and
   type-to-filter:
   - **Status** (`status-option`): the item kind's statuses with their
