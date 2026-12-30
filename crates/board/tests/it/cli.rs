@@ -9732,7 +9732,7 @@ fn future_field(
         }
         result["canonical"] = json!(canonical);
         if let Some(classes) = result["classes"].as_array_mut() {
-            classes.push(json!("card"));
+            classes.push(json!(if field { "future" } else { "card" }));
         }
     }
     reply_with(&mut client, status, &serde_json::to_vec(&reply)?)
@@ -10530,6 +10530,11 @@ fn task_query_json_golden_list_parity_and_exit_codes() -> Result<()> {
         "-b", "web", "task", "list", "--label", "bug", "--field", "area=ui",
     ])?;
     assert_eq!(ids(&area_listed), vec![json!(area_card)], "{area_listed}");
+    let explain_base = "label:bug title:\"\x1b[31mred text\"";
+    let known = board.json(&["-b", "web", "filter", "parse", explain_base])?;
+    let canonical = known["canonical"].as_str().context("canonical filter")?;
+    assert!(canonical.contains('\x1b'), "{canonical:?}");
+    let resolved = known.get("resolved").context("resolved filter")?;
     {
         let _proxy = TestProxy::start(board.home.path(), ProxyMode::FutureField)?;
         // The proxy refuses a `query_items` whose filter does not carry its
@@ -10539,28 +10544,32 @@ fn task_query_json_golden_list_parity_and_exit_codes() -> Result<()> {
             plain["message"], "test proxy: query_items without the future term",
             "{plain}"
         );
-        let future_filter = format!("label:bug{FUTURE_TERM}");
+        let explain_filter = format!("{explain_base}{FUTURE_TERM}");
+        let expected = format!("{canonical}{FUTURE_TERM}");
         for args in [
-            &["-b", "web", "filter", "parse", &future_filter][..],
-            &["-b", "web", "task", "query", &future_filter, "--explain"],
+            &["-b", "web", "filter", "parse", &explain_filter][..],
+            &["-b", "web", "task", "query", &explain_filter, "--explain"],
         ] {
             let parsed = board.json(args)?;
-            assert_eq!(parsed["canonical"], future_filter);
+            assert_eq!(parsed["canonical"], expected);
+            assert_eq!(parsed["classes"], json!(["card", "server", "future"]));
             assert_eq!(
-                parsed["filter"]["all"][1],
+                parsed["filter"]["all"][2],
                 json!({"field": "future", "op": "is", "values": ["x"]})
             );
-            assert!(parsed["resolved"].is_object(), "{parsed}");
+            assert_eq!(parsed.get("resolved"), Some(resolved));
             let text = human(args)?;
+            let escaped = expected.replace('\x1b', "\\u{1b}");
             assert!(
-                text.contains(&format!("filter: {future_filter}\n")),
-                "{text}"
+                !text.contains('\x1b') && text.contains(&format!("filter: {escaped}\n")),
+                "{text:?}"
             );
             assert!(
                 text.contains("scope: names resolved on the given boards"),
                 "{text}"
             );
         }
+        let future_filter = format!("label:bug{FUTURE_TERM}");
         let future = board.json(&["-b", "web", "task", "query", &future_filter])?;
         assert_eq!(ids(&future), ids(&bug), "{future}");
         assert_eq!(future["filter"]["canonical"], future_filter, "{future}");

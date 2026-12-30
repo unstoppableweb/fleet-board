@@ -21,8 +21,8 @@ board filter parse [FILTER|-] [--all-boards] [-b B]...
   default.
 - Human output prints the canonical text, then one line per condition with
   its class (`card` or `server`, see below), then the scope. If an older CLI
-  cannot read a newer daemon's conditions, it prints the canonical text and
-  scope. JSON still includes the conditions.
+  cannot read a newer daemon's conditions or classes, it prints the
+  canonical text and scope. JSON still includes the conditions and classes.
 - `--json` prints the `parse_filter` result:
   `{canonical, filter, classes, resolved?}`. `filter` is the structure
   (`{"all": [condition | {"any": [condition, ...]}]}`, each condition
