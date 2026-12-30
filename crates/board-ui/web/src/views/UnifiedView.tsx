@@ -1134,7 +1134,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       }
     };
     const server = favorites ? null : titleSearch("daemon", props.client, { kind, slugOf, describe });
-    return [loadedCards("unified", known, kind), ...(server ? [server] : []), boards("boards", props.client)];
+    return [loadedCards("unified", known, kind), ...(server ? [server] : []), boards("boards")];
   };
 
   let root: HTMLElement | undefined;

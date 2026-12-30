@@ -139,10 +139,16 @@ export function boardResource(props: { client: ApiClient; inbox: InboxUi | null;
   if (props.inbox && !allowsBoardSelfJoin(client.manifest?.features)) {
     onCleanup(props.inbox.onReset(() => mutate(undefined)));
   }
-  return { boards, searchScope: shared.searchScope, resetSearch: shared.resetSearch, reload: () => { if (enabled()) shared.refresh(); } };
+  const read = () => {
+    if (boards.error) shared.ensure();
+    return (boards.state === "ready" ? boards() : undefined) ?? shared.request();
+  };
+  return { boards, read, searchScope: shared.searchScope, resetSearch: shared.resetSearch, reload: () => { if (enabled()) shared.refresh(); } };
 }
-export const useBoardInventory = (nav = useContext(Navigation)!) =>
-  boardRows(boardResource({ client: nav.client, inbox: nav.favoritesInbox, onUnauthorized: () => undefined }).boards).byId;
+export const useBoardInventory = (nav = useContext(Navigation)!) => {
+  const { boards, read } = boardResource({ client: nav.client, inbox: nav.favoritesInbox, onUnauthorized: () => undefined });
+  return { byId: boardRows(boards).byId, read };
+};
 
 export function boardRows(boards: Resource<BoardSummary[]>) {
   const list = () => boards.error ? undefined : boards();
