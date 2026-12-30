@@ -20,7 +20,7 @@ export function writeClipboard(text: string): Promise<void> {
 }
 
 /** Sets plain text on a browser transfer, redacted. */
-export function setTransferText(data: DataTransfer, text: string): void {
+export function setClipboardData(data: DataTransfer, text: string): void {
   data.setData("text/plain", egressText(text));
 }
 

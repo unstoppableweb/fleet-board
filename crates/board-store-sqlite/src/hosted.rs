@@ -516,6 +516,7 @@ impl<'a> HostedGate<'a> {
             | "purge_description_revisions"
             | "favorite"
             | "unfavorite" => checked::<()>(value),
+            "set_board_order" => checked::<i64>(value),
             "update_agent" | "repoint_fleet_channel" | "rotate_agent_token" | "disable_agent" => {
                 checked::<board_core::Agent>(value)
             }

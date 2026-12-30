@@ -9,7 +9,7 @@
 // tells the field's draft. RichInput serialises (and redacts) its own copy;
 // any other contenteditable is left alone. In the entry chunk: small.
 import { redactText } from "./safeLinks";
-import { setTransferText } from "./egress";
+import { setClipboardData } from "./egress";
 
 /** Whether `node` is in a form control or an editable region, which copy for themselves. */
 function inEditor(node: Node | null | undefined): boolean {
@@ -38,7 +38,7 @@ export function installCopyRedaction(doc: Document): void {
       const shown = redactText(text);
       // Nothing to redact: the browser's own copy (and cut) runs.
       if (shown === text) return;
-      setTransferText(e.clipboardData, shown);
+      setClipboardData(e.clipboardData, shown);
       e.preventDefault();
       if (e.type === "cut" && !field.readOnly && !field.disabled) {
         // Deleted through the browser's editing, so Undo brings the cut back
@@ -58,7 +58,7 @@ export function installCopyRedaction(doc: Document): void {
     const shown = redactText(text);
     // Nothing to redact: the browser's default copy runs.
     if (shown === text) return;
-    setTransferText(e.clipboardData, shown);
+    setClipboardData(e.clipboardData, shown);
     e.preventDefault();
   };
   doc.addEventListener("copy", onCopy);

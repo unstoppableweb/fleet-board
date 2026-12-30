@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, useContext, type JSX } from "solid-js";
 import { errorReason, type ApiClient } from "../api/client";
-import { setTransferText } from "../egress";
+import { setClipboardData as setTransferText } from "../egress";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash, settingsHash, type BoardRoute } from "../route";
 import { redactText } from "../safeLinks";
