@@ -55,10 +55,10 @@ use board_daemon::{
 };
 use board_protocol::{
     ApiError, EventEnvelope, HEADER_X_BOARD_ATTACHMENT_NAME, HEADER_X_BOARD_COMMENT,
-    HEADER_X_BOARD_IDEMPOTENCY_KEY, HEADER_X_BOARD_IF_OWNER, HEADER_X_BOARD_ITEM,
-    PATH_ATTACHMENT_CONTENT, PATH_ATTACHMENTS, PATH_EVENTS, PATH_HELLO, PATH_INBOX_EVENTS,
-    PATH_MCP, PATH_RPC, PROTOCOL_MAX, PROTOCOL_MIN, PROTOCOL_VERSION, Request, RequestBody,
-    Response as RpcResponse, Welcome, sse,
+    HEADER_X_BOARD_IDEMPOTENCY_KEY, HEADER_X_BOARD_IF_BOARD, HEADER_X_BOARD_IF_OWNER,
+    HEADER_X_BOARD_ITEM, PATH_ATTACHMENT_CONTENT, PATH_ATTACHMENTS, PATH_EVENTS, PATH_HELLO,
+    PATH_INBOX_EVENTS, PATH_MCP, PATH_RPC, PROTOCOL_MAX, PROTOCOL_MIN, PROTOCOL_VERSION, Request,
+    RequestBody, Response as RpcResponse, Welcome, sse,
 };
 use board_store::{ItemVisibility, VisibilityScope, WriteDependency};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
@@ -2478,13 +2478,17 @@ async fn upload_attachment(
             let error = state.board.membership_error(&actor, error);
             let scoped = error.details.is_some();
             let kind = ReplyKind::scoped_error(&error);
+            let mismatch = error.details.as_ref().and_then(|d| {
+                (d["reason"] == "board_mismatch").then(|| d["board"].as_str()?.parse().ok())?
+            });
             let mut response = attachment_upload_error(error);
             if scoped {
                 let mut last = check(kind, Some(generation), LastCheck::global());
-                last.watch_write(
-                    &[WriteDependency::AllGrants, WriteDependency::AllItems],
-                    false,
+                let deps = mismatch.map_or_else(
+                    || vec![WriteDependency::AllGrants, WriteDependency::AllItems],
+                    |b| vec![WriteDependency::Grant(b)],
                 );
+                last.watch_write(&deps, false);
                 response.extensions_mut().insert(last);
             }
             response
@@ -2757,6 +2761,13 @@ fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, Ap
             }
         })
         .transpose()?;
+    let if_board = optional_header(headers, HEADER_X_BOARD_IF_BOARD)?
+        .map(|value| {
+            value
+                .parse::<BoardId>()
+                .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_IF_BOARD)))
+        })
+        .transpose()?;
     Ok(board_daemon::UploadRequest {
         item,
         comment,
@@ -2765,6 +2776,7 @@ fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, Ap
         content_length,
         idempotency_key,
         if_owner,
+        if_board,
     })
 }
 

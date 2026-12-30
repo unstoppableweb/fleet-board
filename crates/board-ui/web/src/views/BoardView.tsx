@@ -1189,9 +1189,9 @@ export function BoardView(props: {
       <Show when={loaded() && !deleted() && props.item() !== null ? `${props.item()} ${panelMount()}` : null} keyed>
         {(key) => (
           <ItemPanel
-            number={Number(key.split(" ")[0])}
-            mount={Number(key.split(" ")[1])}
-            boardId={store.board()?.id ?? props.slug}
+            number={+key.split(" ")[0]!}
+            mount={+key.split(" ")[1]!}
+            boardId={store.board()?.id ?? props.boardId ?? props.slug}
             hidden={unavailable()}
             routeSlug={props.slug}
             slug={slug}
@@ -1238,7 +1238,7 @@ export function BoardView(props: {
             layout={opener.layout()}
             walk={opener.walk}
             shown={opener.shown}
-            expand={() => opener.open(openable(Number(key.split(" ")[0])))}
+            expand={() => opener.open(openable(+key.split(" ")[0]!))}
             deleted={(ref) => {
               notify(`${ref} was deleted.`);
               closeItem();

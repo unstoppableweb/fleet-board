@@ -51,6 +51,18 @@ pub enum ConflictReason {
         /// Current owner, or none when the item is unowned.
         owner: Option<AgentRef>,
     },
+    /// The item is no longer on the expected board.
+    #[error(
+        "the item is now on {target}",
+        target = .board_name.as_deref().filter(|s| !s.is_empty()).map_or_else(|| format!("board {}", .board), str::to_owned)
+    )]
+    BoardMismatch {
+        /// Current board id.
+        board: BoardId,
+        /// Current board name, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board_name: Option<String>,
+    },
     /// A claim targeted an item in a done status without reopening it.
     #[error("item is done; pass reopen to claim it")]
     ItemDone,

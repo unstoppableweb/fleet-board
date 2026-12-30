@@ -1126,7 +1126,7 @@ describe("ItemController: replies and resolutions", () => {
     const key = "owed-reply-test";
     const ui = keptThreadUi(key);
     const file = new File(["one"], "one.txt");
-    ui.owed.push({ reply: "cmt_mine", files: [{ file, key: "original-file-key" }] });
+    ui.owed.push({ reply: "cmt_mine", board: boardId, files: [{ file, key: "original-file-key" }] });
     let frozen = true;
     const noop = () => undefined;
     const env: ThreadEnv = {
@@ -1141,7 +1141,7 @@ describe("ItemController: replies and resolutions", () => {
       expect(upload).not.toHaveBeenCalled();
       frozen = false;
       await payOwed(env, ui);
-      expect(upload).toHaveBeenCalledExactlyOnceWith([{ name: "one.txt", blob: file, key: "original-file-key" }], "cmt_mine");
+      expect(upload).toHaveBeenCalledExactlyOnceWith([{ name: "one.txt", blob: file, key: "original-file-key" }], "cmt_mine", boardId);
       expect(ui.owed).toEqual([]);
     } finally {
       ui.owed.length = 0;
@@ -1222,6 +1222,20 @@ describe("ItemController: replies and resolutions", () => {
     expect(upload.mock.calls.map(([meta]) => meta.name)).toEqual(["one.txt", "two.txt"]);
     expect(outcome.attached).toHaveLength(2);
     expect(outcome.failed).toEqual([]);
+    c.dispose();
+  });
+
+  it("sends the starting board id on each upload in a batch", async () => {
+    const fake = fakeRpc({ get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }), get_board: () => boardInfo, list_comments: () => page([], 5), item_history: () => page([], 5), list_attachments: () => page([], 5) });
+    const attachment: Attachment = { id: "att_one", board_id: boardId, item_id: itemId, name: "one.txt", size: 3, content_type: "text/plain", sha256: "0".repeat(64), uploader: human, created_at: 9 };
+    const upload = vi.fn<AttachmentTransport["upload"]>(async () => ({ attachment, cursor: cursor(9), replayed: false }));
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { attachments: { upload, download: () => Promise.reject(new Error("unused")) } });
+    await c.load();
+    await c.uploadAttachments([{ name: "one.txt", blob: new Blob(["one"]) }]);
+    expect((upload.mock.calls[0]?.[0] as { if_board?: string })?.if_board).toBe(boardId);
+    const { uploadRequest } = await import("../api/attachmentUpload");
+    const init = uploadRequest({ headers: (e?: Record<string, string>) => e ?? {} } as never, upload.mock.calls[0]![0], new Blob(["one"]));
+    expect((init.headers as Record<string, string>)["X-Board-If-Board"]).toBe(boardId);
     c.dispose();
   });
 });

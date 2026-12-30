@@ -62,6 +62,8 @@ pub const HEADER_X_BOARD_ATTACHMENT_NAME: &str = "X-Board-Attachment-Name";
 pub const HEADER_X_BOARD_IDEMPOTENCY_KEY: &str = "X-Board-Idempotency-Key";
 /// Optional upload owner guard header.
 pub const HEADER_X_BOARD_IF_OWNER: &str = "X-Board-If-Owner";
+/// Optional upload board guard header.
+pub const HEADER_X_BOARD_IF_BOARD: &str = "X-Board-If-Board";
 /// Server-sent event endpoint path.
 pub const PATH_EVENTS: &str = "/api/v1/events";
 /// Private authenticated inbox stream endpoint.

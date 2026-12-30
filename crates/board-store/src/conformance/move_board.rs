@@ -76,6 +76,7 @@ fn attachment_input(item: ItemId, label: &str, size: u64) -> CaseResult<NewAttac
         quota_bytes: u64::MAX,
         total_quota_bytes: u64::MAX,
         if_owner: None,
+        if_board: None,
     })
 }
 

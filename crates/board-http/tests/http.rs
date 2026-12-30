@@ -25598,6 +25598,147 @@ async fn first_run_upload_reply_after_a_delete_before_its_commit_is_sent() -> Te
     h.finish().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_if_board_guard_and_move_during_upload() -> TestResult {
+    let (h, _) = start_reply_gated(1024).await?;
+    let mk_board = |slug, name| json!({"method":"create_board","params":{"slug":slug,"name":name}});
+    let (_, src) = h.rpc(mk_board("upload-src", "Upload Source")).await?;
+    let (_, dst) = h.rpc(mk_board("upload-dst", "Upload Dest")).await?;
+    let src_id = src["result"]["board"]["id"].as_str().ok_or("src")?;
+    let dst_id = dst["result"]["board"]["id"].as_str().ok_or("dst")?;
+    let mk = json!({"method":"create_item","params":{"kind":"task","board":"upload-src","title":"move-upload"}});
+    let item = h.rpc(mk).await?.1["result"]["item"]["id"]
+        .as_str()
+        .ok_or("item")?
+        .to_owned();
+    let req_with = |name: &str, key: Option<&str>, board: Option<&str>| -> TestResult<_> {
+        let mut r = upload_request(
+            &item,
+            name,
+            "text/plain",
+            Some(5),
+            Full::new(Bytes::from_static(b"bytes")),
+        )?;
+        if let Some(k) = key {
+            r.headers_mut()
+                .insert("X-Board-Idempotency-Key", k.parse()?);
+        }
+        if let Some(b) = board {
+            r.headers_mut().insert("X-Board-If-Board", b.parse()?);
+        }
+        Ok(r)
+    };
+    assert_eq!(
+        h.uds(req_with("plain.txt", None, None)?).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.uds(req_with("keyed.txt", Some("k-board-1"), Some(src_id))?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    let (held, release) = h.hold_next_upload_admitted();
+    let mv = json!({"method":"move_item_board","params":{"item":item,"to_board":"upload-dst"}});
+    let (up, driven) = tokio::join!(h.uds(req_with("late.txt", None, Some(src_id))?), async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        assert_eq!(h.rpc(mv).await?.0, StatusCode::OK);
+        let _ = release.send(());
+        TestResult::Ok(())
+    });
+    driven?;
+    let up = up?;
+    assert_eq!(up.status(), StatusCode::CONFLICT);
+    let body: Value = serde_json::from_slice(&up.into_body().collect().await?.to_bytes())?;
+    assert_eq!(body["error"]["details"]["reason"], "board_mismatch");
+    assert_eq!(body["error"]["details"]["board"], dst_id);
+    assert_eq!(body["error"]["details"]["board_name"], "Upload Dest");
+    assert_eq!(body["error"]["message"], "the item is now on Upload Dest");
+
+    assert_eq!(
+        h.uds(req_with("bad.txt", None, Some("not-a-board"))?)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let replay = h
+        .uds(req_with("keyed.txt", Some("k-board-1"), Some(src_id))?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    let rbody: Value = serde_json::from_slice(&replay.into_body().collect().await?.to_bytes())?;
+    assert_eq!(rbody["result"]["replayed"], true);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_upload_if_board_move_and_grant_end() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let id_of = |v: Value, k| v["result"][k]["id"].as_str().map(str::to_owned).ok_or(k);
+    let get = |m, p| h.rpc_as(false, None, json!({"method":m,"params":p}));
+    let g_id = id_of(
+        get("get_board", json!({"board":"granted"})).await?.1,
+        "board",
+    )?;
+    let o_id = id_of(get("get_board", json!({"board":"other"})).await?.1, "board")?;
+    let item = id_of(
+        get("get_item", json!({"item":"granted#1"})).await?.1,
+        "item",
+    )?;
+    let me = h
+        .rpc_as(true, Some(&token), json!({"method":"whoami","params":{}}))
+        .await?
+        .1;
+    let agent = id_of(me, "agent")?;
+    h.create_fixture_board("hidden").await?;
+    let put = |board: &str| {
+        let (addr, auth, b) = (h.address, format!("Bearer {token}"), board.to_owned());
+        let body = Full::new(Bytes::from_static(b"hi"));
+        let r = upload_request(&item, "f.txt", "text/plain", Some(2), body);
+        async move {
+            let mut req = r?;
+            req.headers_mut().insert("Host", addr.to_string().parse()?);
+            req.headers_mut().insert("Authorization", auth.parse()?);
+            req.headers_mut().insert("X-Board-If-Board", b.parse()?);
+            send(TcpStream::connect(addr).await?, req).await
+        }
+    };
+    let move_during = |from: &str, to: &str| {
+        let (held, release) = h.hold_next_upload_admitted();
+        let mv = json!({"method":"move_item_board","params":{"item":item,"to_board":to}});
+        let (req, h) = (put(from), &h);
+        async move {
+            let (res, drv) = tokio::join!(req, async {
+                tokio::time::timeout(Duration::from_secs(10), held).await??;
+                assert_eq!(h.rpc(mv).await?.0, StatusCode::OK);
+                let _ = release.send(());
+                TestResult::Ok(())
+            });
+            drv?;
+            let res = res?;
+            let st = res.status();
+            let body: Value = serde_json::from_slice(&res.into_body().collect().await?.to_bytes())?;
+            TestResult::Ok((st, body))
+        }
+    };
+    let (st, body) = move_during(&g_id, "other").await?;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["details"]["reason"], "board_mismatch");
+    assert_eq!(body["error"]["details"]["board"], o_id);
+    assert_eq!(body["error"]["details"]["board_name"], "other");
+    let (st, hbody) = move_during(&o_id, "hidden").await?;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(hbody["error"].get("details").is_none());
+    let back = json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}});
+    assert_eq!(h.rpc(back).await?.0, StatusCode::OK);
+    let revoke = json!({"method":"remove_member","params":{"board":"other","agent":agent}});
+    let (revoked, status) = at_guard(&h, &gate, put(&g_id), revoke).await?;
+    assert_eq!(status, StatusCode::OK);
+    let rbody: Value = serde_json::from_slice(&revoked.into_body().collect().await?.to_bytes())?;
+    assert_eq!(rbody["error"]["code"], "snapshot_required");
+    h.finish().await
+}
+
 /// A first-run `add_comment` waits in the request guard while its comment
 /// is deleted, and then the guard's unread-count read fails. The failed
 /// read does not replace the last check: the answer is the read-first

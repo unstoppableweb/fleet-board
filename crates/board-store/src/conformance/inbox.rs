@@ -4413,6 +4413,7 @@ pub async fn structured_wait_contract(store: Arc<dyn Store>) -> CaseResult {
                     quota_bytes: u64::MAX,
                     total_quota_bytes: u64::MAX,
                     if_owner: None,
+                    if_board: None,
                 },
             )
             .await?

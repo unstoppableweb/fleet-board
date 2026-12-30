@@ -16,5 +16,6 @@ export function uploadRequest(client: ApiClient, meta: UploadMeta, file: Blob, s
   const type = meta.content_type ?? (csv ? "text/csv" : file.type);
   if (type) extra["Content-Type"] = type;
   if (meta.if_owner !== undefined) extra["X-Board-If-Owner"] = meta.if_owner ?? "none";
+  if (meta.if_board?.startsWith("brd_")) extra["X-Board-If-Board"] = meta.if_board;
   return { method: "PUT", headers: client.headers(extra), body: file, signal };
 }

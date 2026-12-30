@@ -2247,15 +2247,16 @@ Upload: `PUT /api/v1/attachments`
 | `Content-Length` | optional; over the file cap, refused with 413 before any byte is read |
 | `X-Board-Idempotency-Key` | optional; the rules of `meta.idempotency_key` |
 | `X-Board-If-Owner` | optional: an agent ref, or `none` (the item must be unowned) |
+| `X-Board-If-Board` | optional: expected board id (feature `attachment.if_board`); mismatch is `conflict/board_mismatch` with current `board` and `board_name` |
 
 - **Admission before bytes.** Before it reads the body, the daemon authorises
-  the caller and checks the item, the comment's item, `if_owner` and quota
+  the caller and checks the item, the comment's item, `if_board`, `if_owner` and quota
   headroom (using `Content-Length` when sent), all from one store read
   (`attachment_admission`), plus the daemon-wide cap and the free-space
   reserve (`BlobStore::space`). A keyed request whose key the ledger
   already holds for `attachment.add` skips those checks, so the retry of an upload that committed replays
   even where admission would now refuse it (its own bytes fill the quota,
-  the owner changed). It then streams into `stage`; a keyed retry whose
+  the owner or board changed). It then streams into `stage`; a keyed retry whose
   fingerprint the ledger holds is answered from the ledger (after the token
   is rechecked, as for RPC replays) and its staged bytes discarded, and a
   different fingerprint is `idempotency_key_reused`. Otherwise the daemon

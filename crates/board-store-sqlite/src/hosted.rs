@@ -626,6 +626,7 @@ impl<'a> HostedGate<'a> {
                 | ConflictReason::StatusMismatch { .. }
                 | ConflictReason::AlreadyOwned { .. }
                 | ConflictReason::OwnerMismatch { .. }
+                | ConflictReason::BoardMismatch { .. }
                 | ConflictReason::ItemDone
                 | ConflictReason::NotAMember { .. }
                 | ConflictReason::InboxFull { .. }
@@ -699,6 +700,7 @@ impl<'a> HostedGate<'a> {
             StoreError::Conflict(
                 ConflictReason::LastAdmin { board }
                 | ConflictReason::NotAMember { board }
+                | ConflictReason::BoardMismatch { board, .. }
                 | ConflictReason::WikiVaultNotEmpty { board, .. },
             )
             | StoreError::Forbidden(

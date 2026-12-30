@@ -69,7 +69,7 @@ export interface ThreadUi {
    * never loses them. Each keeps the idempotency key of its first upload, so a send again of a file
    * whose cut-off upload still commits replays that upload: the reply never holds it twice.
    */
-  owed: { reply: string; files: OwedFile[]; busy?: boolean }[];
+  owed: { reply: string; board: string; files: OwedFile[]; busy?: boolean }[];
   /** Focus moves into the composer once it renders. */
   focusComposer: boolean;
   /** The thread has shown its card: it stays a card, so a closing composer or a sent reply never swaps it back. */

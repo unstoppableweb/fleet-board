@@ -394,6 +394,7 @@ async fn filter_fixture(
                 quota_bytes: u64::MAX,
                 total_quota_bytes: u64::MAX,
                 if_owner: None,
+                if_board: None,
             },
         )
         .await?;
