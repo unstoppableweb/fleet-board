@@ -847,7 +847,7 @@ pub(crate) fn listed(
 }
 
 /// The methods never exposed through MCP (ADR 0002), with why.
-pub const NEVER_EXPOSED: [&str; 11] = [
+pub const NEVER_EXPOSED: [&str; 13] = [
     "shutdown",
     "register_agent",
     "disable_agent",
@@ -859,6 +859,8 @@ pub const NEVER_EXPOSED: [&str; 11] = [
     "test_delivery",
     "inbox_hook",
     "ack_inbox_hook",
+    "get_board_order", // Personal navigation preference.
+    "set_board_order",
 ];
 
 /// Methods added after ADR 0002 that have no tool yet. Each waits for a
