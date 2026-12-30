@@ -45,6 +45,7 @@ pub fn conformance_store(
     schema: &str,
     expected: Option<board_core::StoreId>,
 ) -> Result<std::sync::Arc<dyn board_store::Store>, RuntimeOpenError> {
-    let store = store::PgStore::open(runtime, postgres::NoTls, schema, expected)?;
+    let store = store::PgStore::open(runtime, postgres::NoTls, schema, expected)?
+        .with_conformance_page_budget();
     Ok(std::sync::Arc::new(store))
 }
