@@ -1,14 +1,15 @@
 //! Owner liveness, stale-item queries and claim release on agent disable.
-use super::{CaseResult, context, context_as, item_input, make_board, make_item};
+use super::{CaseResult, context, context_as, item_input, make_board, make_item, status_input};
 use crate::{
     ActivityQuery, FindItemsQuery, FindItemsSelector, Idempotency, InboxFilter, Store, StoreError,
     WriteCtx,
 };
 use board_core::{
     ActivityScope, ActorRef, AgentId, AgentState, CommentBody, CommentKind, ConflictReason,
-    EventBody, Fingerprint, HandOffReason, IdempotencyKey, ItemCard, ItemSort, LabelAppliesTo,
-    LabelName, LabelRef, Link, LinkKind, LinkTarget, PageRequest, Position, Priority,
-    PullRequestRef, RepoRef, SetOwner, StatusCategory, StatusId, Surface, Timestamp, Topic,
+    EventBody, Fingerprint, HandOffReason, IdempotencyKey, ItemCard, ItemKind, ItemSort,
+    LabelAppliesTo, LabelName, LabelRef, Link, LinkKind, LinkTarget, PageRequest, Position,
+    Priority, PullRequestRef, RepoRef, SetOwner, StatusCategory, StatusId, Surface, Timestamp,
+    Topic,
     input::{ClaimItem, ClaimNext, ItemPatch, MoveTo, Precondition, ReleaseItem},
 };
 use std::sync::Arc;
@@ -123,11 +124,29 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
         )
         .await?;
     assert_eq!(moved.value.owner_active_at, Some(Timestamp(12)));
+    let active = status_id(&board, StatusCategory::Active)?;
     let done = status_id(&board, StatusCategory::Done)?;
-    for (status, now, assigned_at) in [(done, 12, 10), (queued, 13, 13)] {
+    let other_done = store
+        .create_status(
+            &at(&creator, 12),
+            board.board.id,
+            ItemKind::Task,
+            status_input("Archived", StatusCategory::Done)?,
+            Some(done),
+        )
+        .await?
+        .value
+        .id;
+    let mut clocks = Vec::new();
+    for (transition, status) in [
+        ("open to open", active),
+        ("open to done", done),
+        ("done to done", other_done),
+        ("done to open", queued),
+    ] {
         let moved = store
             .move_item(
-                &at(&bystander, now),
+                &at(&bystander, 13),
                 item.id,
                 MoveTo {
                     status,
@@ -137,9 +156,24 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
                 Precondition::default(),
             )
             .await?;
-        assert_eq!(moved.value.owner_assigned_at, Some(Timestamp(assigned_at)));
-        assert_eq!(moved.value.owner_active_at, Some(Timestamp(12)));
+        assert_eq!(moved.value.status_id, status);
+        clocks.push((
+            transition,
+            moved.value.owner_assigned_at,
+            moved.value.owner_active_at,
+        ));
     }
+    let assigned_at = Some(Timestamp(10));
+    let active_at = Some(Timestamp(12));
+    assert_eq!(
+        clocks,
+        [
+            ("open to open", assigned_at, active_at),
+            ("open to done", assigned_at, active_at),
+            ("done to done", assigned_at, active_at),
+            ("done to open", Some(Timestamp(13)), active_at),
+        ]
+    );
 
     let added = store
         .add_subscribers(

@@ -6688,7 +6688,8 @@ to `53`. Both stores preserve the old clock when upgrading.
   child task moved to review without watching the whole board.
 - **Owner liveness: activity, not leases** (maintainer decision, orchestrator
   gaps B2). Claims never expire; whether a delegated owner is still alive is
-  the orchestrator's call. Each new owner tenure starts at `owner_assigned_at`.
+  the orchestrator's call. The store sets `owner_assigned_at` at assignment,
+  claim and reopen.
   The card's `owner_active_at` records the owner's own actions, including taking
   ownership for themselves, owner edits and comments, and `heartbeat_item`
   (owner only; anyone else gets `conflict/owner_mismatch`). A delegated hand-off

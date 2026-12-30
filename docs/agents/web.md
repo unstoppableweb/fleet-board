@@ -2764,7 +2764,9 @@ left and one section at a time, each with its own address.
   edit closes, only when nothing was typed while it was in flight; a kept
   editor continues from the saved status (labels likewise). The Duplicate status (`role: "duplicate"`) shows
   "protected": no Delete, the category picker disabled, and the reason
-  said. `reorder_statuses` sends every status of the kind, the Duplicate one
+  said. When a status category changes from done to open, the tasks in this
+  status become open again and keep their old assignment and owner activity times.
+  `reorder_statuses` sends every status of the kind, the Duplicate one
   included.
 - **Labels.** Rows by name with each group's labels after it (`label-row`,
   `data-group`, `data-applies`); create and edit name, colour, group (a
