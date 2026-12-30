@@ -1417,7 +1417,6 @@ mod tests {
             role: None,
             urgency: None,
             urgent: false,
-            cleared_by_answer: false,
         };
         let p = DeliveryPayload::from_messages(
             a.clone(),
@@ -1463,7 +1462,6 @@ mod tests {
             role: None,
             urgency: None,
             urgent: false,
-            cleared_by_answer: false,
         };
         let first_id = MessageId::new();
         let second_id = MessageId::new();
@@ -1641,7 +1639,6 @@ mod tests {
             role: None,
             urgency: None,
             urgent: false,
-            cleared_by_answer: false,
         };
         let mut payload = DeliveryPayload::from_messages(
             recipient.clone(),

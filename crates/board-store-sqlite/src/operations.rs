@@ -4008,14 +4008,6 @@ impl Store for SqliteStore {
     async fn inbox_counts(&self, agent: board_core::AgentId) -> Result<board_store::InboxCounts> {
         self.read(move |c, _| crate::inbox::counts(c, agent)).await
     }
-    async fn cleared_by_answer_since(
-        &self,
-        agent: board_core::AgentId,
-        since: Timestamp,
-    ) -> Result<u64> {
-        self.read(move |c, _| crate::inbox::cleared_by_answer_since(c, agent, since))
-            .await
-    }
     async fn inbox_after(
         &self,
         agent: board_core::AgentId,

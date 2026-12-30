@@ -8712,7 +8712,6 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
         }
     };
     let cnt = |ag, topic| unread_topic_count(store.as_ref(), ag, topic);
-    let clr = |ag| store.cleared_by_answer_since(ag, Timestamp(0));
     for ctx in [&worker, &owner] {
         store.mark_read(ctx, None).await?;
     }
@@ -8749,7 +8748,7 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
         ..worker.clone()
     };
     say(&w40, t1.id, "answering").await?;
-    assert_eq!(clr(w_id).await?, 2);
+    assert_eq!(store.unread_count(w_id).await?, 3);
     let uf = InboxFilter {
         unread_only: true,
         ..Default::default()
@@ -8771,11 +8770,11 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
     say(&w60, t1.id, "answering again").await?;
     assert_eq!(
         (
-            clr(w_id).await?,
             cnt(w_id, Topic::Mentioned).await?,
             cnt(w_id, Topic::Comment).await?,
+            store.unread_count(w_id).await?,
         ),
-        (3, 1, 1)
+        (1, 1, 2)
     );
 
     // Rule 1: failed/unknown delivery clears nothing; unacked hook stays; acked hook clears.
@@ -8837,7 +8836,6 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
         store.mark_read(ctx, None).await?;
     }
     drain(110, Out::Delivered, None).await?;
-    let before = clr(w_id).await?;
     let status = |c| {
         board
             .task_statuses
@@ -8900,14 +8898,13 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(drain(200, Out::Delivered, None).await? >= 1);
     assert_eq!(
         (
-            clr(w_id).await?,
             cnt(w_id, Topic::Owner).await?,
             cnt(w_id, Topic::DepsCleared).await?,
             cnt(w_id, Topic::Status).await?,
             cnt(w_id, Topic::WaitingOn).await?,
             store.unread_count(w_id).await?,
         ),
-        (before, 1, 0, 2, 1, 5)
+        (1, 0, 2, 1, 5)
     );
     assert!(status_ids(o_id).await?.contains(&o_msg));
     assert!(status_ids(e_id).await?.contains(&e_msg));
@@ -8922,21 +8919,5 @@ pub async fn inbox_auto_read_contract(store: Arc<dyn Store>) -> CaseResult {
     mv(&peer, t3.id, active).await?;
     assert!(drain(300, Out::Dead, None).await? >= 1);
     assert_eq!(cnt(w_id, Topic::Status).await?, 1);
-    // Rule 1 retention: 1h prune keeps answered-today rows until UTC day ends.
-    let mut sp = board_core::SettingsPatch::default();
-    sp.inbox.read_retention = Some(3600);
-    store.set_settings(&admin, sp).await?;
-    let w_later = WriteCtx {
-        now: Timestamp(4_000_000),
-        ..worker.clone()
-    };
-    store.mark_read(&w_later, None).await?;
-    assert_eq!(clr(w_id).await?, before);
-    let w_next = WriteCtx {
-        now: Timestamp(90_000_000),
-        ..worker.clone()
-    };
-    store.mark_read(&w_next, None).await?;
-    assert_eq!(clr(w_id).await?, 0);
     Ok(())
 }

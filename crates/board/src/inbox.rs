@@ -86,9 +86,6 @@ pub(super) async fn run(
                 if let Some(next) = result.next {
                     println!("next: --after {}", crate::output::shell_quote(&next.0));
                 }
-                if let Some(cleared) = result.cleared_by_answer_today.filter(|&n| n > 0) {
-                    println!("cleared by answer today: {cleared}");
-                }
             }
         }
         Some(Inbox::Read { mut ids, unread }) => {

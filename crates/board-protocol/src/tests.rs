@@ -683,7 +683,6 @@ fn inbox_message() -> board_core::Message {
         role: None,
         urgency: None,
         urgent: false,
-        cleared_by_answer: false,
     }
 }
 
@@ -3408,7 +3407,6 @@ fn results() -> Vec<(String, Value)> {
                 items: vec![message_summary],
                 next: None,
                 cursor: private_cursor,
-                cleared_by_answer_today: None,
             })
             .unwrap(),
         ),

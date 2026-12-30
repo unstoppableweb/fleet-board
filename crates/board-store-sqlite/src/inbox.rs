@@ -287,7 +287,6 @@ pub(crate) fn send(m: &mut Mutation<'_>, mut command: SendMessage) -> Result<Mes
             role: Some(board_core::RecipientRole::Direct),
             urgency: None,
             urgent: command.urgent,
-            cleared_by_answer: false,
         };
         ids.push(message.id);
         insert(m, &mut message)?;
@@ -474,14 +473,13 @@ pub(crate) fn mark(m: &mut Mutation<'_>, ids: Option<Vec<MessageId>>) -> Result<
             vec![agent.to_string().into()],
         )?
     };
-    mark_messages(m, agent, messages, false)
+    mark_messages(m, agent, messages)
 }
 
 fn mark_messages(
     m: &mut Mutation<'_>,
     agent: AgentId,
     messages: Vec<Message>,
-    by_answer: bool,
 ) -> Result<Vec<MessageId>> {
     let mut changed = Vec::new();
     for mut message in messages {
@@ -489,9 +487,6 @@ fn mark_messages(
             continue;
         }
         message.read_at = Some(m.ctx.now);
-        if by_answer {
-            message.cleared_by_answer = true;
-        }
         m.conn
             .execute(
                 "UPDATE messages SET read_at=?,data=? WHERE id=?",
@@ -535,7 +530,7 @@ pub(crate) fn clear_answered(m: &mut Mutation<'_>, item: ItemId, agent: AgentId)
         sql,
         vec![agent.to_string().into(), item.to_string().into()],
     )?;
-    mark_messages(m, agent, rows, true).map(|_| ())
+    mark_messages(m, agent, rows).map(|_| ())
 }
 
 pub(crate) fn clear_fleet_delivered(
@@ -562,21 +557,9 @@ pub(crate) fn clear_fleet_delivered(
             m,
         )
     });
-    mark_messages(m, batch.agent.id, rows, false).map(|_| ())
+    mark_messages(m, batch.agent.id, rows).map(|_| ())
 }
 
-pub(crate) fn cleared_by_answer_since(
-    conn: &Connection,
-    agent: AgentId,
-    since: Timestamp,
-) -> Result<u64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE recipient=?1 AND read_at>=?2 AND json_extract(data,'$.cleared_by_answer')=1",
-        params![agent.to_string(), since.0],
-        |r| db::unsigned(r, 0),
-    )
-    .map_err(db::error)
-}
 fn clear_overflow(conn: &Connection, agent: AgentId) -> Result<()> {
     conn.execute(
         "UPDATE agents SET overflow_item_count=0 WHERE id=?",
@@ -826,18 +809,16 @@ pub(crate) fn prune(
         deleted_board_grants: Vec::new(),
         blocker_boards: BTreeMap::new(),
     };
-    let day_start = now.0 - now.0.rem_euclid(86_400_000);
     loop {
         let mut statement = conn
             .prepare(
-                "SELECT recipient,id FROM messages WHERE read_at<?1 AND (read_at<?2 OR json_extract(data,'$.cleared_by_answer') IS NOT 1) ORDER BY read_at LIMIT 1000",
+                "SELECT recipient,id FROM messages WHERE read_at<? ORDER BY read_at LIMIT 1000",
             )
             .map_err(db::error)?;
         let rows = statement
-            .query_map(
-                params![now.0.saturating_sub(retention_ms), day_start],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
+            .query_map([now.0.saturating_sub(retention_ms)], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .map_err(db::error)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db::error)?;
@@ -1337,7 +1318,6 @@ pub(crate) fn notify_event(
                         role: Some(board_core::RecipientRole::Mentioned),
                         urgency: None,
                         urgent: false,
-                        cleared_by_answer: false,
                     },
                     None,
                 )?;
@@ -1383,7 +1363,6 @@ fn notification_message(m: &Mutation<'_>, notification: board_core::Notification
         role: Some(notification.role),
         urgency: None,
         urgent: false,
-        cleared_by_answer: false,
     }
 }
 

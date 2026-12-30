@@ -1529,15 +1529,6 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn unread_count(&self, agent: AgentId) -> Result<u64, StoreError>;
     /// Reads the maintained unread total and grouped topic counts.
     async fn inbox_counts(&self, agent: AgentId) -> Result<InboxCounts, StoreError>;
-    /// Counts notices cleared automatically by `agent`'s comments at or after `since`.
-    async fn cleared_by_answer_since(
-        &self,
-        agent: AgentId,
-        since: Timestamp,
-    ) -> Result<u64, StoreError> {
-        let _ = (agent, since);
-        Ok(0)
-    }
     /// Replays this recipient's log only, validating the cursor and horizon.
     async fn inbox_after(
         &self,

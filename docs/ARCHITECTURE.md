@@ -1500,7 +1500,7 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   (push delivery succeeded or hook acknowledged) before the comment. Notices by
   a human, notices from local-administrator actions (including
   `via=local_admin`), undelivered notices, and failed or unknown deliveries
-  stay unread. `list_inbox` reports `cleared_by_answer_today` (UTC). Likewise,
+  stay unread. Likewise,
   a succeeded `fleet` channel delivery in `text` format marks read
   agent-authored plain `status` notices (when the rendered line carries the
   item reference and transition with no custom move message) and `deps_cleared`
@@ -1521,8 +1521,7 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   same request). The writer prunes at most
   once an hour, in batches of 1,000 rows, writing a `messages_removed`
   (reason `expired`)
-  inbox event for each affected agent. Messages marked read by an answering
-  comment stay retained until the end of their UTC day before pruning.
+  inbox event for each affected agent.
 - **Admission, not eviction.** No unread message is ever dropped. The limit for ordinary admission is 10,000 unread
   rows per agent. Only the overflow digest is exempt from this count.
   - At or above the limit, the store refuses **direct messages** with

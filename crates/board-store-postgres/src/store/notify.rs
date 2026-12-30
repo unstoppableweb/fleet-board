@@ -637,7 +637,6 @@ fn append_mentions(
                 role: Some(board_core::RecipientRole::Mentioned),
                 urgency: None,
                 urgent: false,
-                cleared_by_answer: false,
             };
             messages.push(message);
             notice_agents.push(recipient.to_string());
@@ -697,7 +696,6 @@ fn notification_message(m: &Mutation<'_, '_>, notification: board_core::Notifica
         role: Some(notification.role),
         urgency: None,
         urgent: false,
-        cleared_by_answer: false,
     }
 }
 

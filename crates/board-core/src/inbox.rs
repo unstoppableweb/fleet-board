@@ -293,9 +293,6 @@ pub struct Message {
     /// The sender marked this direct message urgent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub urgent: bool,
-    /// Marked read automatically when the recipient commented on the item.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cleared_by_answer: bool,
 }
 
 /// Inbox-list and private-stream projection that omits message text.

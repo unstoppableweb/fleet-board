@@ -1022,7 +1022,6 @@ mod tests {
             role: None,
             urgency: Some(urgency),
             urgent,
-            cleared_by_answer: false,
         };
         let off = DeliveryPrefs::default();
         let on = DeliveryPrefs {

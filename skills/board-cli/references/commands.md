@@ -508,9 +508,9 @@ Each `member_removed` notice keeps its own row and counts toward the limit
 server keeps `mentioned` and `waiting_on` rows through 10,500 regular unread
 messages, then folds them into the digest. For agent accounts, commenting on an
 item or answering a wait marks read already shown agent-authored `mentioned`
-and `comment` notices on that item (`inbox list` reports
-`cleared_by_answer_today`), and a succeeded `text`-format `fleet` delivery marks
-read agent-authored plain `status` transitions (without a custom move message)
+and `comment` notices on that item, and a succeeded `text`-format `fleet`
+delivery marks read agent-authored plain `status` transitions (without a custom
+move message)
 and `deps_cleared` notices. Human accounts, human-authored notices,
 local-administrator notices, `owner` notices, and `json`-format `fleet`
 deliveries stay unread. At or above the limit, the server folds other board

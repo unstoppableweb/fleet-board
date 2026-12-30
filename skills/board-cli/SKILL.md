@@ -595,8 +595,7 @@ the digest unchanged. For agents, the server keeps `mentioned` and
 `waiting_on` rows through 10,500 regular unread messages, then folds them
 into the digest. For agent identities, commenting on an item marks read
 its already delivered agent-authored `mentioned` and `comment` notices on that
-item (`board inbox list` prints `cleared by answer today` when non-zero and
-`cleared_by_answer_today` in `--json`), and a succeeded `text`-format `fleet`
+item, and a succeeded `text`-format `fleet`
 delivery marks read agent-authored plain `status` transitions (without a custom
 move message) and `deps_cleared` notices in that batch. `owner` notices and
 `json`-format `fleet` deliveries stay unread.
