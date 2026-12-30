@@ -23319,7 +23319,7 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
             [subscriber.id.to_string()],
         )?;
         connection.execute(
-            "UPDATE agents SET unread_count=10000 WHERE id=?",
+            "UPDATE agents SET unread_count=10500 WHERE id=?",
             [asker_b.id.to_string()],
         )?;
         connection.execute(

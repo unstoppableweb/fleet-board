@@ -425,6 +425,7 @@ struct Inbox {
     regular: u64,
     digest: Option<MessageId>,
     seq: i64,
+    is_agent: bool,
 }
 
 fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<AgentId, Inbox>> {
@@ -436,7 +437,8 @@ fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<Ag
         .first()
         .is_some_and(|message| message.kind == MessageKind::Direct);
     let rows = m.c.rows(
-        "SELECT requested.id, a.unread_count, a.inbox_seq, digest.id, CASE WHEN $2 THEN a.data END \
+        "SELECT requested.id, a.unread_count, a.inbox_seq, digest.id, CASE WHEN $2 THEN a.data END, \
+         a.kind='agent' \
          FROM unnest($1::text[]) WITH ORDINALITY requested(id,ord) \
          LEFT JOIN @.agents a ON a.id=requested.id \
          LEFT JOIN @.messages digest ON digest.recipient=a.id AND digest.topic='overflow' AND digest.read_at IS NULL \
@@ -449,6 +451,7 @@ fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<Ag
         let missing = StoreError::NotFound { what: "agent" };
         let unread = unsigned(col::<Option<i64>>(row, 1)?.ok_or(missing)?)?;
         let digest = super::db::parsed(row, 3)?;
+        let is_agent: bool = col(row, 5)?;
         let regular = unread.saturating_sub(u64::from(digest.is_some()));
         if direct {
             let agent: board_core::Agent = decode(col(row, 4)?)?;
@@ -471,6 +474,7 @@ fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<Ag
                 regular,
                 digest,
                 seq: col(row, 2)?,
+                is_agent,
             },
         );
     }
@@ -490,8 +494,15 @@ pub(super) fn insert(m: &mut Mutation<'_, '_>, mut messages: &mut [Message]) -> 
             let inbox = inboxes
                 .get_mut(&message.recipient)
                 .ok_or(StoreError::NotFound { what: "agent" })?;
-            // A removal notice keeps its own row and counts toward the unread limit.
-            if message.topic == Some(Topic::MemberRemoved) || inbox.regular < UNREAD_LIMIT {
+            // A removal notice always keeps its own row. Mentioned and waiting_on
+            // notices keep up to 500 rows above the limit for agents.
+            if message.topic == Some(Topic::MemberRemoved)
+                || inbox.regular < UNREAD_LIMIT
+                || (inbox.is_agent
+                    && matches!(message.topic, Some(Topic::Mentioned | Topic::WaitingOn))
+                    && inbox.regular
+                        < UNREAD_LIMIT + board_core::limits::MAX_OVERFLOW_PRIORITY_NOTICES)
+            {
                 inbox.regular += 1;
             } else if let std::collections::btree_map::Entry::Vacant(entry) =
                 overflow.entry(message.recipient)

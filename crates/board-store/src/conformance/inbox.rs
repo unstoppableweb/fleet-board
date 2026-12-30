@@ -7889,7 +7889,8 @@ pub async fn inbox_retention_horizon_contract(store: Arc<dyn Store>) -> CaseResu
 pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     let a = context(store.as_ref(), 10).await?;
     let b = context_as(store.as_ref(), "full-recipient", 11).await?;
-    let recipient = actor_id(&b)?;
+    let h = human_context(store.as_ref(), "full-human", 11).await?;
+    let (recipient, human) = (actor_id(&b)?, actor_id(&h)?);
     let board = make_board(&store, "overflow", 10).await?;
     let mut items = Vec::new();
     for i in 0..60 {
@@ -7926,6 +7927,8 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?;
     store.mark_read(&subscriber, None).await?;
     store.join_board(&b, board.board.id).await?;
+    store.join_board(&h, board.board.id).await?;
+    store.mark_read(&h, None).await?;
     store
         .set_waiting(
             &b,
@@ -7958,7 +7961,8 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         for _ in 0..100 {
             let store = Arc::clone(&store);
             let a = a.clone();
-            let command = direct(recipient)?;
+            let mut command = direct(recipient)?;
+            command.recipients.push(human);
             jobs.spawn(async move { store.send_message(&a, command).await });
         }
         while let Some(result) = jobs.join_next().await {
@@ -7971,6 +7975,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     assert_eq!(accepted, 10_000);
     assert_eq!(store.unread_count(recipient).await?, 10_000);
+    assert_eq!(store.unread_count(human).await?, 10_000);
     let mut send = direct(other)?;
     send.recipients.push(recipient);
     assert!(matches!(store.send_message(&a, send).await,
@@ -8014,14 +8019,51 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
                 .await?;
         }
     }
-    assert_eq!(store.unread_count(recipient).await?, 10_001);
+    // Rule 4: waiting_on and mentioned keep rows through 10,500 regular unread for agents.
+    let pre = Precondition::default();
+    let body = CommentBody::parse("check @full-recipient @full-human")?;
+    let mention = store
+        .add_comment(&a, items[0], body, CommentKind::Comment, None, pre)
+        .await?
+        .value
+        .comment;
+    assert_eq!(store.unread_count(recipient).await?, 10_003);
+    assert_eq!(
+        (
+            unread_topic_count(store.as_ref(), human, Topic::Mentioned).await?,
+            unread_topic_count(store.as_ref(), human, Topic::Overflow).await?,
+        ),
+        (0, 1)
+    );
     assert_eq!(
         unread_topic_count(store.as_ref(), other, Topic::Comment).await?,
-        1
+        2
     );
     assert_eq!(
         unread_topic_count(store.as_ref(), other, Topic::Overflow).await?,
         0
+    );
+    let by_topic = |t| {
+        let f = InboxFilter {
+            topic: Some(t),
+            unread_only: true,
+            ..Default::default()
+        };
+        store.list_inbox(recipient, f, PageRequest::first())
+    };
+    let kept_wait = by_topic(Topic::WaitingOn).await?.items;
+    let kept_mention = by_topic(Topic::Mentioned).await?.items;
+    assert_eq!((kept_wait.len(), kept_mention.len()), (1, 1));
+    assert!(
+        kept_wait[0]
+            .reference
+            .as_ref()
+            .and_then(|r| r.wait)
+            .is_some()
+    );
+    assert_eq!(
+        kept_mention[0].reference.as_ref().and_then(|r| r.comment),
+        Some(mention.id)
     );
     let page = store
         .list_inbox(
@@ -8039,8 +8081,6 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         digest.answers.is_none(),
         "overflow digest must not retain per-notice answers"
     );
-    // The folds are owner notices (comments) and an asker notice (the
-    // answer, folded last): the aggregate has its own role, not the last one.
     assert_eq!(digest.role, Some(board_core::RecipientRole::Member));
     assert_eq!(digest.urgency, Some(board_core::Urgency::Digest));
     assert!(digest.body.as_str().contains("and 10 more items"));
@@ -8060,20 +8100,20 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
             )
         })
         .count();
-    assert_eq!(superseded, 60);
+    assert_eq!(superseded, 59);
     assert!(store.send_message(&a, direct(recipient)?).await.is_err());
-    let regular = store
-        .list_inbox(
-            recipient,
-            InboxFilter {
-                unread_only: true,
-                sender: Some(actor_id(&a)?),
-                ..InboxFilter::default()
-            },
-            PageRequest::new(Some(1), None)?,
-        )
-        .await?;
-    store.read_messages(&b, vec![regular.items[0].id]).await?;
+    let (a_id, one) = (actor_id(&a)?, PageRequest::new(Some(1), None)?);
+    let first_dm = || {
+        let f = InboxFilter {
+            unread_only: true,
+            sender: Some(a_id),
+            ..Default::default()
+        };
+        store.list_inbox(recipient, f, one.clone())
+    };
+    let regular = first_dm().await?;
+    let to_read = vec![regular.items[0].id, kept_wait[0].id, kept_mention[0].id];
+    store.read_messages(&b, to_read).await?;
     store
         .add_comment(
             &a,
@@ -8115,6 +8155,24 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_ne!(refolded[0].id, folded[0].id, "the human's notice folded");
     assert_eq!(refolded[0].urgency, Some(board_core::Urgency::Digest));
 
+    // Rule 4 cap: 500 waiting_on notices above 10,000 keep own rows; the 501st folds.
+    let wq = board_core::SetWaiting {
+        agent: recipient,
+        question: WaitingQuestion::parse("priority cap")?,
+        questions: None,
+    };
+    for _ in 0..250 {
+        store.set_waiting(&a, items[1], wq.clone(), pre).await?;
+        store.clear_waiting(&a, items[1], None, pre).await?;
+    }
+    assert_eq!(store.unread_count(recipient).await?, 10_501);
+    assert_eq!(overflow().await?.items[0].id, refolded[0].id);
+    store.set_waiting(&a, items[1], wq, pre).await?;
+    let capped = overflow().await?.items;
+    assert_eq!(store.unread_count(recipient).await?, 10_501);
+    assert_ne!(capped[0].id, refolded[0].id, "501st priority notice folded");
+    assert!(capped[0].body.as_str().contains("- waiting_on: 1"));
+
     let before_removal = store.inbox_head(recipient).await?;
     let admin = WriteCtx {
         actor: ActorRef::LocalAdmin,
@@ -8141,15 +8199,13 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         .ok_or_else(|| {
             StoreError::Internal("the unread list includes a removal notice above the limit".into())
         })?;
-    assert!(
-        overflow().await?.items == refolded,
-        "the digest is unchanged"
-    );
-    assert_eq!(store.unread_count(recipient).await?, 10_002);
-    let direct_row = page
+    assert!(overflow().await?.items == capped, "the digest is unchanged");
+    assert_eq!(store.unread_count(recipient).await?, 10_502);
+    let direct_row = first_dm()
+        .await?
         .items
-        .iter()
-        .find(|message| message.kind == board_core::MessageKind::Direct)
+        .into_iter()
+        .next()
         .ok_or_else(|| StoreError::Internal("the unread list has no direct message".into()))?;
     store.read_messages(&b, vec![direct_row.id]).await?;
     assert!(matches!(
@@ -8164,7 +8220,7 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     };
     let marked = store.mark_read(&reader, None).await?;
     assert!(marked.value.contains(&notice.id));
-    assert_eq!(marked.value.len(), 10_001);
+    assert_eq!(marked.value.len(), 10_501);
     assert_eq!(store.unread_count(recipient).await?, 0);
     let all = store
         .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
