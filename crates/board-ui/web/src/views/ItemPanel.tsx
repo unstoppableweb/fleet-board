@@ -447,8 +447,18 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const movedSlugs = new Map<string, string>();
   let relocated = false;
   let discarded: string[] | null = null;
+  let autoLeft: string | null = null;
+  let uploadNotice: string | null = null;
   const itemKey = (): string => `${props.self ?? ""}\n${store.storeId ?? ""}\n${store.id ?? ""}\n`;
-  onCleanup(registerDraft("attachments", () => controller.uploadCount > 0 || (store.id !== null && itemOwed(itemKey())), "leave", () => {
+  const uploading = (): boolean => controller.uploadCount > 0 || (store.id !== null && itemOwed(itemKey()));
+  const onAutoLeave = (): void => {
+    autoLeft = itemRef();
+    discarded ??= [];
+    if (uploadNotice) attachEnv.setNotice(uploadNotice);
+  };
+  window.addEventListener("board:leave-settled", onAutoLeave);
+  onCleanup(() => window.removeEventListener("board:leave-settled", onAutoLeave));
+  onCleanup(registerDraft("attachments", uploading, "leave", () => {
     discarded = [];
     controller.cancelUploads();
     if (store.id !== null) itemOwed(itemKey(), true);
@@ -500,6 +510,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     if (writeFrozen()) return Promise.resolve(false);
     const mark = props.membershipMark();
     setNotice(null);
+    uploadNotice = null;
     busy(true);
     const done = beginWrite();
     return run()
@@ -574,9 +585,15 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     self: props.self,
     admin: () => props.admin?.() === true,
     setNotice: (text) => {
-      if (text && (relocated || discarded)) navigation?.notify(discarded ? (discarded.push(text), discarded.join(" ")) : text);
-      else {
+      if (text && (relocated || discarded)) {
+        uploadNotice = null;
+        if (discarded) discarded.push(text);
+        const body = discarded ? discarded.join(" ") : text;
+        navigation?.notify(autoLeft ? `${autoLeft}: ${body}` : body);
+      } else {
         discarded = null;
+        autoLeft = null;
+        uploadNotice = text && uploading() ? text : null;
         setNotice(text);
       }
     },
@@ -588,7 +605,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       if (isNotMember(error)) {
         props.refusedNotMember(props.membershipMark());
         setJoinRefused(!allowsBoardSelfJoinAfterRefusal(selfJoinAllowed(), error));
-        setNotice(boardMembershipGuidance("Join this board to attach files.", selfJoinAllowed()));
+        attachEnv.setNotice(boardMembershipGuidance("Join this board to attach files.", selfJoinAllowed()));
         return true;
       }
       // The app shows its "Not allowed" toast for a 403.

@@ -58,6 +58,7 @@ export function UnsavedPrompt(props: {
     if (places().length > 0) return;
     const pending = props.leave;
     close(pending, false);
+    window.dispatchEvent(new Event("board:leave-settled"));
     queueMicrotask(() => go(pending));
   });
   onMount(() => box?.querySelector<HTMLElement>("[data-testid=confirm-cancel]")?.focus());
