@@ -308,10 +308,14 @@ async fn main() -> ExitCode {
             });
             let message = if unauthenticated && !local_auth_error {
                 if identity::in_agent_session() {
-                    "only a registered agent with a valid token may act; ask your lead".to_owned()
+                    "only a registered agent with a valid token may act; ask your lead. \
+                     A local administrator can rotate the token of an active agent"
+                        .to_owned()
                 } else {
                     format!(
-                        "{error:#}; run `board agent register <name>` then `export BOARD_AGENT=<name>`"
+                        "{error:#}. Ask the local administrator to rotate the token of an active agent. \
+                         A rotation does not help a disabled or expired agent. For a new agent, run \
+                         `board agent register <name>` with a new name. Then run `export BOARD_AGENT=<name>`."
                     )
                 }
             } else if context == "settings"
@@ -4826,11 +4830,17 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     );
                 }
             } else {
-                let local = local || identity::exists(&app.home, &result.agent.name).await?;
+                let save_error = "The daemon rotated the token. The local credential update failed. \
+                                  Ask the local administrator to rotate the token again";
+                let local = local
+                    || identity::exists(&app.home, &result.agent.name)
+                        .await
+                        .context(save_error)?;
                 let credential_file = if local {
                     Some(
                         identity::save(lock, &app.home, &result.agent.name, result.token.clone())
-                            .await?,
+                            .await
+                            .context(save_error)?,
                     )
                 } else {
                     eprintln!(

@@ -17713,8 +17713,20 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     let response = h.uds(request).await?;
     // The replay meets the row and ends the stream; the body is not checked.
     let _ = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect()).await;
+    board_daemon::test_support::fail_next_revocation_read(&h.board);
+    let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     h.finish().await?;
     let text = String::from_utf8(log.0.lock().map_err(|_| "poisoned")?.clone())?;
+    assert!(
+        text.lines().any(|line| line.contains("WARN")
+            && line.contains("daemon.credential.revocation_read_failed error_class=Internal")),
+        "the revocation warning needs the error code"
+    );
+    assert!(
+        !text.contains("the revocation read failed"),
+        "the log included the revocation error message"
+    );
     assert!(
         text.contains("budgeted page read failed"),
         "the subscriber did not see the failed page read"
@@ -23218,8 +23230,13 @@ async fn a_credential_change_that_panics_leaves_no_pending_state() -> TestResult
     let (status, _) = h.rpc(whoami()).await?;
     assert_eq!(status, StatusCode::OK, "the token before the change");
     board_daemon::test_support::panic_after_next_credential_commit(&h.board);
-    let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
-    assert_ne!(status, StatusCode::OK, "the change did not panic");
+    let (status, reply) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let error = &reply["error"];
+    let unknown = error["code"] == "unavailable" && error["details"]["outcome"] == "unknown";
+    assert!(unknown, "the rotation reply needs an unknown outcome");
+    assert_eq!(error["retryable"].as_bool(), Some(false));
+    assert!(reply.get("result").is_none());
     let fresh = rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
     let (status, _) = h.rpc_as(true, Some(&fresh), whoami()).await?;
     assert_eq!(

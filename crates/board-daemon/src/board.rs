@@ -1480,6 +1480,7 @@ impl Board {
                 .map_err(|_| ApiError::internal("identity lock poisoned"))?;
             Arc::clone(&identities.entry(agent).or_default().credential)
         };
+        let disabling = matches!(&change, CredentialChange::Disable);
         let scope = board_store::write_scope::capture();
         tokio::spawn(board_store::write_scope::resume(scope, async move {
             // The shared side, from before the commit until the signal; an
@@ -1488,7 +1489,6 @@ impl Board {
             let guard = credential.change().await;
             // Flags set before the commit, so a check after it never passes.
             let mut pending = PendingRevocation::begin(&board, agent)?;
-            let disabling = matches!(&change, CredentialChange::Disable);
             // Raise the receiver epoch before the store call.
             let delivery_stop = disabling.then(|| board.disables.begin(agent));
             #[cfg(feature = "test-support")]
@@ -1556,6 +1556,10 @@ impl Board {
                 if disabling || error.code == board_protocol::ErrorCode::Unauthorized {
                     error
                 } else {
+                    tracing::warn!(
+                        error_class = ?error.code,
+                        "daemon.credential.revocation_read_failed"
+                    );
                     ApiError::write_outcome_unknown(false)
                 }
             })?;
@@ -1565,7 +1569,13 @@ impl Board {
             Ok(written)
         }))
         .await
-        .map_err(|_| ApiError::internal("credential operation interrupted"))?
+        .map_err(|_| {
+            if disabling {
+                ApiError::internal("credential operation interrupted")
+            } else {
+                ApiError::write_outcome_unknown(false)
+            }
+        })?
     }
 
     /// Runs an `update_agent` channel change on a detached task, keeping the
