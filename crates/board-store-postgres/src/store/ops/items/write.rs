@@ -984,6 +984,7 @@ pub(in crate::store) fn purge_description_revisions(
         &[&id.to_string()],
     )?;
     if removed > 0 {
+        m.checkpoint = true;
         emit(
             m,
             item.card.board_id,

@@ -1502,9 +1502,34 @@ pub async fn description_revisions_contract(store: Arc<dyn Store>) -> CaseResult
             board_core::ConflictReason::NotAMember { .. }
         ))
     ));
-    let purged = store
+    let before_purge = store.redaction_generation();
+    let settled = store.redaction_settled();
+    let (purged, note) =
+        crate::commit_note::scope(store.purge_description_revisions(&author_ctx, item.id)).await;
+    let purged = purged?;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), settled)
+            .await
+            .is_ok(),
+        "purge_description_revisions must settle redaction waiters"
+    );
+    let after_purge = store.redaction_generation();
+    assert_eq!(after_purge.started, before_purge.started + 1);
+    assert!(after_purge.settled());
+    assert_eq!(after_purge.committed, after_purge.started);
+    assert_eq!(
+        after_purge.committed_except_item_deletes,
+        after_purge.started
+    );
+    assert_eq!(note.expected(), Some(after_purge.started));
+    store
         .purge_description_revisions(&author_ctx, item.id)
         .await?;
+    assert_eq!(
+        store.redaction_generation(),
+        after_purge,
+        "an empty description purge does not raise redaction_generation"
+    );
     assert!(
         purged
             .events

@@ -7539,7 +7539,7 @@ impl Store for SqliteStore {
         .await
     }
     async fn purge_description_revisions(&self, ctx: &WriteCtx, id: ItemId) -> Result<Written<()>> {
-        self.write(ctx, move |m| {
+        self.write_alone(ctx, move |m| {
             let item: ItemDetail = db::one(m.conn, "items", id, "item")?;
             m.require_admin(item.card.board_id)?;
             let removed = m
@@ -7550,7 +7550,7 @@ impl Store for SqliteStore {
                 )
                 .map_err(db::error)?;
             if removed > 0 {
-                m.truncate_wal = true;
+                m.checkpoint = true;
                 m.emit(
                     item.card.board_id,
                     Some(id),
