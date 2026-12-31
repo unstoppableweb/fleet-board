@@ -334,8 +334,9 @@ struct Outcome {
     cursor: Cursor,
     inbox_cursor: Option<Cursor>,
     replayed: bool,
-    /// The writer truncates the WAL after this job's commit.
+    /// The writer raises the redaction generation and truncates the WAL after this job's commit.
     checkpoint: bool,
+    truncate_wal: bool,
     revoked_agents: Vec<AgentId>,
     deleted_board_grants: Vec<(AgentId, BoardId)>,
     /// The redaction generation `started` right after this job's commit
@@ -1102,6 +1103,7 @@ impl SqliteStore {
                         inbox_events: vec![],
                         replayed: true,
                         checkpoint: false,
+                        truncate_wal: false,
                         revoked_agents: Vec::new(),
                         deleted_board_grants: Vec::new(),
                         generation: 0,
@@ -1125,6 +1127,7 @@ impl SqliteStore {
                 mention_notices: Vec::new(),
                 replayed: false,
                 checkpoint: false,
+                truncate_wal: false,
                 revoked_agents: Vec::new(),
                 deleted_board_grants: Vec::new(),
                 blocker_boards: std::collections::BTreeMap::new(),
@@ -1166,7 +1169,7 @@ impl SqliteStore {
             if let Some((gate, scope)) = hosted {
                 value = gate.finish(scope.method, Ok(value))?;
             }
-            let outcome = Outcome {
+            let mut outcome = Outcome {
                 erasure: None,
                 inbox_cursor,
                 value,
@@ -1175,11 +1178,12 @@ impl SqliteStore {
                 inbox_events: mutation.inbox_events,
                 replayed: mutation.replayed,
                 checkpoint: mutation.checkpoint,
+                truncate_wal: mutation.checkpoint || mutation.truncate_wal,
                 revoked_agents: mutation.revoked_agents,
                 deleted_board_grants: mutation.deleted_board_grants,
                 generation: 0,
             };
-            db::remember(
+            outcome.truncate_wal |= db::remember(
                 conn,
                 &ctx,
                 &outcome,
@@ -1384,12 +1388,13 @@ fn writer_loop(
         // precedes replay lookup so an expired key can be used afresh.
         let prune_at = batch_now
             .filter(|now| last_pruned.is_none_or(|last| now.saturating_sub(last) >= 3_600_000));
-        if let Some(now) = prune_at
-            && let Err(error) = conn.execute(
+        let key_prune = prune_at.map(|now| {
+            conn.execute(
                 "DELETE FROM idempotency WHERE created_at < ?",
                 [now.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
             )
-        {
+        });
+        if let Some(Err(error)) = key_prune {
             if rollback_stops_writer(conn, stopped, "key_prune_rollback") {
                 break;
             }
@@ -1400,13 +1405,14 @@ fn writer_loop(
             }
             continue;
         }
+        let mut pruned_rows = matches!(key_prune, Some(Ok(count)) if count > 0);
         let pruning = if let Some(now) = prune_at {
             inbox::prune(conn, Timestamp(now), grants_require_admin)
         } else {
-            Ok(Vec::new())
+            Ok((Vec::new(), false))
         };
-        let pruned = match pruning {
-            Ok(events) => events,
+        let (pruned, inbox_pruned) = match pruning {
+            Ok(result) => result,
             Err(error) => {
                 if rollback_stops_writer(conn, stopped, "inbox_prune_rollback") {
                     break;
@@ -1417,6 +1423,7 @@ fn writer_loop(
                 continue;
             }
         };
+        pruned_rows |= inbox_pruned;
         let mut replies = VecDeque::with_capacity(batch.len());
         let mut fatal: Option<String> = None;
         for job in batch {
@@ -1458,6 +1465,10 @@ fn writer_loop(
         let redacting = replies
             .iter()
             .any(|(_, result)| result.as_ref().is_ok_and(|outcome| outcome.checkpoint));
+        let truncate_wal = pruned_rows
+            || replies
+                .iter()
+                .any(|(_, result)| result.as_ref().is_ok_and(|outcome| outcome.truncate_wal));
         if redacting {
             redaction
                 .started
@@ -1736,7 +1747,7 @@ fn writer_loop(
                         sent_reply = true;
                     }
                 }
-                if redacting {
+                if truncate_wal {
                     truncate.run(conn);
                 } else {
                     truncate.retry_due(conn);

@@ -1943,6 +1943,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
             .transpose()?,
         replayed: true,
         checkpoint: false,
+        truncate_wal: false,
         revoked_agents: Vec::new(),
         deleted_board_grants: Vec::new(),
         generation: 0,
@@ -1953,7 +1954,8 @@ pub(crate) fn remember(
     ctx: &WriteCtx,
     result: &Outcome,
     ledger: &serde_json::Value,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut removed = false;
     if let Some(idem) = &ctx.idempotency {
         let agent = ctx
             .actor
@@ -1963,20 +1965,22 @@ pub(crate) fn remember(
         // Remove an expired row for the same (agent, key) pair before
         // inserting so the UNIQUE constraint does not reject a reuse that
         // falls after the retention window.
-        conn.execute(
-            "DELETE FROM idempotency WHERE agent=? AND key=? AND created_at<?",
-            params![
-                &agent,
-                idem.key.as_str(),
-                ctx.now
-                    .0
-                    .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)
-            ],
-        )
-        .map_err(error)?;
+        let expired = conn
+            .execute(
+                "DELETE FROM idempotency WHERE agent=? AND key=? AND created_at<?",
+                params![
+                    &agent,
+                    idem.key.as_str(),
+                    ctx.now
+                        .0
+                        .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)
+                ],
+            )
+            .map_err(error)?;
+        removed = expired > 0;
         conn.execute("INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",params![agent,idem.key.as_str(),idem.method,idem.fingerprint.to_string(),encode(ledger)?,result.cursor.to_string(),ctx.now.0,result.inbox_cursor.map(|c|c.to_string())]).map_err(error)?;
     }
-    Ok(())
+    Ok(removed)
 }
 
 pub(crate) struct Mutation<'a> {
@@ -1995,6 +1999,8 @@ pub(crate) struct Mutation<'a> {
     /// transaction, and the writer truncates the WAL after the commit and
     /// compacts the store later.
     pub(crate) checkpoint: bool,
+    /// Set when the write removes stored content and needs a WAL truncate.
+    pub(crate) truncate_wal: bool,
     pub(crate) revoked_agents: Vec<AgentId>,
     pub(crate) deleted_board_grants: Vec<(AgentId, BoardId)>,
     /// Boards of the blockers each dependent had earlier in this write.
