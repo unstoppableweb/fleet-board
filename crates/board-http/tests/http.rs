@@ -6031,7 +6031,7 @@ async fn assert_idle_stream_settles(heartbeat: Option<Duration>) -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_wake_scan_restarts_after_a_grant() -> TestResult {
-    use board_store_sqlite::test_support::{set_query_budget, set_query_probe};
+    use board_store_sqlite::test_support::{QueryDeadline, Step, set_query_deadline};
 
     let beat = board_mcp::ManualHeartbeat::new();
     let tuning = manual_heartbeat_tuning(beat);
@@ -6079,25 +6079,17 @@ async fn hosted_mcp_wake_scan_restarts_after_a_grant() -> TestResult {
     }
     let sealed = i64::try_from(h.board.store().head().await?.seq.0)?;
     copy_event(&h, sealed, 4096)?;
-    set_query_budget(&h.sqlite, Duration::from_millis(100));
-    set_query_probe(&h.sqlite, Some(deadline_stop_probe()));
+    set_query_deadline(&h.sqlite, QueryDeadline::AtCheck(Step::EventScan, 3));
     let mut stream = h.open_stream(&token, &params(cursor)).await?;
     stream
         .next_where(|message| notification(message) == "notifications/events/active")
         .await?;
     let settled = wake_scan_end(&mut reads).await;
-    if settled.is_err() {
-        set_query_probe(&h.sqlite, None);
-    }
+    set_query_deadline(&h.sqlite, QueryDeadline::RealTime);
     settled?;
     // The grant commits while the next wake scan waits before its grant
     // snapshot. The grant makes the first recount readable: the scan
     // starts again at the stream's cursor and finds it at its first read.
-    set_query_probe(&h.sqlite, None);
-    set_query_budget(
-        &h.sqlite,
-        Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS),
-    );
     found_after_grant_change(gate.pause_next_wake_grants(), &mut reads, beat, async {
         assert_eq!(
             h.rpc_as(
@@ -6124,7 +6116,7 @@ async fn hosted_mcp_wake_scan_restarts_after_a_grant() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResult {
-    use board_store_sqlite::test_support::{set_query_budget, set_query_probe};
+    use board_store_sqlite::test_support::{QueryDeadline, Step, set_query_deadline};
 
     let beat = board_mcp::ManualHeartbeat::new();
     let tuning = manual_heartbeat_tuning(beat);
@@ -6177,8 +6169,7 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
     );
     let sealed = i64::try_from(h.board.store().head().await?.seq.0)?;
     copy_event(&h, sealed, 4096)?;
-    set_query_budget(&h.sqlite, Duration::from_millis(100));
-    set_query_probe(&h.sqlite, Some(deadline_stop_probe()));
+    set_query_deadline(&h.sqlite, QueryDeadline::AtCheck(Step::EventScan, 3));
     // The pause is armed before the stream opens: the stream's first wake
     // scan pauses after its grant snapshot. During the pause the grant
     // ends, the recount from `hidden` commits, and more withheld recounts
@@ -6217,9 +6208,7 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
         }
         Err(error) => Err(error),
     };
-    if settled.is_err() {
-        set_query_probe(&h.sqlite, None);
-    }
+    set_query_deadline(&h.sqlite, QueryDeadline::RealTime);
     settled?;
     // Regrant the board without sending a heartbeat: the stream wakes from
     // the MemberJoined feed event and reads the recount.
@@ -6227,9 +6216,8 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
     let recount = next_within(&mut stream, Duration::from_secs(20), |message| {
         notification(message) == "notifications/events/event"
     })
-    .await;
-    set_query_probe(&h.sqlite, None);
-    let recount = recount.map_err(|_| "the wake did not see the regranted recount")?;
+    .await
+    .map_err(|_| "the wake did not see the regranted recount")?;
     assert_eq!(recount["params"]["data"]["kind"], "item_updated");
     drop(stream);
     h.finish().await
@@ -18289,6 +18277,10 @@ async fn mcp_task_wait_reads_only_budgeted_pages() -> TestResult {
         }
     });
     board_store_sqlite::test_support::set_query_probe(&h.sqlite, Some(probe));
+    board_store_sqlite::test_support::set_query_deadline(
+        &h.sqlite,
+        board_store_sqlite::test_support::QueryDeadline::Disabled,
+    );
     let message = mcp_call(
         1,
         "board_task_wait",
@@ -18299,13 +18291,13 @@ async fn mcp_task_wait_reads_only_budgeted_pages() -> TestResult {
         tokio::spawn(async move { h.mcp(true, Some(&h.token), &message).await })
     };
     until("the wait read a budgeted page", || {
-        std::future::ready(Ok(reads.load(std::sync::atomic::Ordering::SeqCst) > 0))
+        std::future::ready(Ok(reads.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && board_store_sqlite::test_support::query_permit_users(&h.sqlite) == 0))
     })
     .await?;
     // 150 events that cannot change the task (more than one 128-event page).
     // They do not wake the caught-up wait, so they cost (almost) no reads
     // (#207 review run 1, R1-D01); a lagged feed may cost one.
-    tokio::time::sleep(Duration::from_millis(200)).await;
     let idle = reads.load(std::sync::atomic::Ordering::SeqCst);
     for n in 0..150 {
         let (code, _) = h
@@ -18341,6 +18333,10 @@ async fn mcp_task_wait_reads_only_budgeted_pages() -> TestResult {
         "{after_move} budgeted reads after the move (expected 0)"
     );
     board_store_sqlite::test_support::set_query_probe(&h.sqlite, None);
+    board_store_sqlite::test_support::set_query_deadline(
+        &h.sqlite,
+        board_store_sqlite::test_support::QueryDeadline::RealTime,
+    );
     Arc::try_unwrap(h)
         .map_err(|_| "harness still shared")?
         .finish()
