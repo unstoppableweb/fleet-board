@@ -670,17 +670,7 @@ pub(super) fn redact_comment(
     true
 }
 
-/// Fields next to a comment object (in a keyed result or an event
-/// payload) that come from the comment's text: `MentionOutcome` fields
-/// flattened into `CommentAdded`/`CommentEdited` results, and `changes`.
-const TEXT_DERIVED_SIBLINGS: &[&str] = &[
-    "mentioned",
-    "unresolved_mentions",
-    "unresolved_omitted",
-    "not_subscribed",
-    "mention_notices",
-    "changes",
-];
+use board_store::TEXT_DERIVED_SIBLINGS;
 
 /// What a redaction removes: copies of comment `id` whose body is not
 /// `keep_body` lose their body (replaced by `text`), mentions and
@@ -940,23 +930,22 @@ fn redact_notice_copies(
 }
 
 /// Rewrites the idempotency results that hold the comment.
-fn redact_keyed_results(
+pub(super) fn redact_keyed_results(
     c: &mut Conn<'_, '_>,
-    redaction: &Redaction<'_>,
-    replacement: Option<&Value>,
+    needle: &str,
+    mut edit: impl FnMut(&mut Value) -> bool,
 ) -> Result<usize> {
     let rows = c.rows(
         "SELECT agent,key,result FROM @.idempotency \
          WHERE strpos(result, $1) > 0",
-        &[&redaction.id],
+        &[&needle],
     )?;
     let mut changed = 0;
     for row in &rows {
         let agent: &str = col(row, 0)?;
         let key: &str = col(row, 1)?;
-        if let Some(encoded) = crate::store::hosted::redact_result(col(row, 2)?, |payload| {
-            Ok(redaction.apply(payload, replacement))
-        })? {
+        let res = crate::store::hosted::redact_result(col(row, 2)?, |p| Ok(edit(p)))?;
+        if let Some(encoded) = res {
             c.exec(
                 "UPDATE @.idempotency SET result=$3 WHERE agent=$1 AND key=$2",
                 &[&agent, &key, &encoded],
@@ -1070,7 +1059,9 @@ pub(in crate::store) fn delete_comment(
         text: DELETED_COMMENT_TEXT,
     };
     let redacted_seqs = redact_events(m, item.card.id, &redaction)?;
-    redact_keyed_results(&mut m.c, &redaction, Some(&tombstone))?;
+    redact_keyed_results(&mut m.c, &source_id, |p| {
+        redaction.apply(p, Some(&tombstone))
+    })?;
     redact_notices(&mut m.c, &redaction)?;
     drop_notice_answers(&mut m.c, &redacted_seqs)?;
     redact_notice_copies(&mut m.c, item.card.id, &redaction, &redacted_seqs)?;
@@ -1140,7 +1131,7 @@ pub(in crate::store) fn purge_comment_revisions(
         0
     } else {
         redact_events(m, item.card.id, &redaction)?.len()
-            + redact_keyed_results(&mut m.c, &redaction, None)?
+            + redact_keyed_results(&mut m.c, &source_id, |p| redaction.apply(p, None))?
             + redact_notices(&mut m.c, &redaction)?
     };
     if comment.revision > 0 {

@@ -4292,9 +4292,10 @@ monotonic through retention and purge.
 `previous_text` is revision N−1's text when still retained. This immutable
 revision read returns the revision directly. A missing or removed revision is
 `not_found`. `purge_description_revisions {item}` keeps only the current
-revision, returns a `MutationAck`, raises the redaction generation, and
+revision, clears text-derived mention fields from stored keyed replies for
+the item, returns a `MutationAck`, raises the redaction generation, and
 writes `description_revisions_purged {item: ItemCard}` when it removes older
-revisions.
+revisions or rewrites a stored reply.
 A purge with nothing to remove is a no-op; a keyed retry adds no event. Only a board admin or the local administrator may purge.
 
 ### Collapsed activity

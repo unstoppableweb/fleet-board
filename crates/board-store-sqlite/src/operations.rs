@@ -7549,7 +7549,11 @@ impl Store for SqliteStore {
                     params![id.to_string(), id.to_string()],
                 )
                 .map_err(db::error)?;
-            if removed > 0 {
+            let redacted =
+                crate::comment_edits::redact_keyed_results(m.conn, &id.to_string(), |v| {
+                    board_store::strip_item_text_siblings(v, &id.to_string())
+                })?;
+            if removed > 0 || redacted > 0 {
                 m.checkpoint = true;
                 m.emit(
                     item.card.board_id,

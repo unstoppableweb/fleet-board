@@ -983,7 +983,10 @@ pub(in crate::store) fn purge_description_revisions(
          (SELECT MAX(revision) FROM @.item_description_revisions WHERE item=$1)",
         &[&id.to_string()],
     )?;
-    if removed > 0 {
+    let redacted = super::comment_edits::redact_keyed_results(&mut m.c, &id.to_string(), |p| {
+        board_store::strip_item_text_siblings(p, &id.to_string())
+    })?;
+    if removed > 0 || redacted > 0 {
         m.checkpoint = true;
         emit(
             m,

@@ -4005,3 +4005,27 @@ pub use delivery::{
     BATCH_FAILING_LIMIT_MS, CHANNEL_PROBE_INTERVAL_MS, ChannelExclusion, ChannelProbe,
     DeliveryBatch, DeliveryOutcome, HookMessages, WAIT_BACKOFF_CAP_MS,
 };
+
+/// Text-derived mention and change sibling keys stripped on redaction.
+pub const TEXT_DERIVED_SIBLINGS: &[&str] = &[
+    "mentioned",
+    "unresolved_mentions",
+    "unresolved_omitted",
+    "not_subscribed",
+    "mention_notices",
+    "changes",
+];
+
+/// Removes [`TEXT_DERIVED_SIBLINGS`] from a stored item write reply for `id`.
+pub fn strip_item_text_siblings(value: &mut serde_json::Value, id: &str) -> bool {
+    let Some(map) = value.as_object_mut() else {
+        return false;
+    };
+    let same = map.get("item").and_then(|v| v["id"].as_str()) == Some(id);
+    if !same || map.contains_key("canonical") || map.contains_key("comment") {
+        return false;
+    }
+    TEXT_DERIVED_SIBLINGS
+        .iter()
+        .fold(false, |changed, key| map.remove(*key).is_some() | changed)
+}
