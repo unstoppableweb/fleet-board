@@ -39,7 +39,8 @@ cleared except for `PATH`, `HOME` and names in `env`; timeout is 1–60 seconds
 (30 by default). An argv array uses `notice`; use the JSON object form shown
 above to choose `content`, `cwd`, `env` and `timeout_secs` for a summary
 channel. It also accepts `escalate_to` to override the default notice recipient.
-The object has no `kind` field.
+The object has no `kind` field. Deliveries set `FLEET_NO_START=1`, so an
+`exec` channel that relied on starting fleetd from the board no longer does.
 
 Webhook options are comma-separated after the URL. Supported options are
 `format=board_v1|opencode_v1`, `secret=NAME`, `content=notice|summary` and
@@ -210,7 +211,7 @@ Start boardd outside fleet sessions (under launchd on macOS, see
 [launchd](../../../docs/macos-launchd.md)). The CLI starts boardd without
 `FLEET_*` and `CLAUDE_*` variables. boardd started any other way restarts
 itself without them and logs `daemon.fleet_env_removed` with the names only.
-No delivery process gets a `FLEET_*` or `CLAUDE_*` variable. So `agent
+No delivery process inherits a `FLEET_*` or `CLAUDE_*` variable. So `agent
 register` and `agent update` refuse an exec channel whose `env` names one
 (exit 64, `invalid_request`, naming the variables). An exec channel
 registered before that keeps working without them, and `agent show` prints a

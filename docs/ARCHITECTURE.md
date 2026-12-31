@@ -7840,7 +7840,9 @@ pending | retrying → cancelled
   Only an older CLI's exit 2 with `unexpected argument '--no-start' found`
   repeats that command without the flag. Only then can a session command
   restart fleetd between the status check and the job deadline.
-  Use a `fleet` channel. An `exec` channel that runs `fleet` skips the check and can start fleetd without `--no-start`.
+  Use a `fleet` channel. Each `exec` delivery sets `FLEET_NO_START=1`, so an
+  `exec` channel that relied on starting fleetd from the board no longer does.
+  This needs a Fleet CLI that honors it and a wrapper that keeps its environment.
 - **Failure reasons**. Each failed attempt has a reason:
   `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
   program did not start), `maybe_started` (it may have started and the same
@@ -7890,7 +7892,7 @@ pending | retrying → cancelled
   variables is present, boardd replaces itself (`exec`, same pid and arguments)
   with a boardd started without them. For fleet and Claude variables, that process logs `daemon.fleet_env_removed` with the
   names, never the values (`BOARDD_SCRUBBED_ENV` carries the names; boardd logs it only when it is a list of `FLEET_*` and `CLAUDE_*` names, so a forged marker never reaches the log). No
-  delivery process gets a `FLEET_*` or `CLAUDE_*` variable, even one an exec
+  delivery process inherits a `FLEET_*` or `CLAUDE_*` variable, even one an exec
   channel names. Now `register_agent` and `update_agent`
   refuse an exec channel whose `env` names one (`invalid_request`). A channel
   registered before keeps working without them (`validate`, which the worker

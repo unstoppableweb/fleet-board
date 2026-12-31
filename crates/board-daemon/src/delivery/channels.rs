@@ -211,6 +211,8 @@ impl ExecChannel {
                 command.env(name, value);
             }
         }
+        // Keep exec relays from starting fleetd in the daemon's environment.
+        command.env("FLEET_NO_START", "1");
         for arg in &argv[1..] {
             match arg.as_str() {
                 "{agent}" => {
