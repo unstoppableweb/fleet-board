@@ -3705,7 +3705,8 @@ that vacuum from finishing, the writer takes it over as pending work and
 removes the vacuum marker after it succeeds, with no restart.
 
 **The compaction after a delete.** A comment delete, an
-item or board delete and a comment-revision purge record `meta.vacuum_pending` in
+item or board delete, a comment-revision purge and a description-history
+purge record `meta.vacuum_pending` in
 their own write transaction. The writer runs the compaction when it is idle
 (no job waits) and at least 30 s after the first such write since the last
 compaction: `VACUUM`, which rewrites every table and index, then the verified
@@ -4291,8 +4292,9 @@ monotonic through retention and purge.
 `previous_text` is revision N−1's text when still retained. This immutable
 revision read returns the revision directly. A missing or removed revision is
 `not_found`. `purge_description_revisions {item}` keeps only the current
-revision, returns a `MutationAck`, and writes
-`description_revisions_purged {item: ItemCard}` when it removes older revisions.
+revision, returns a `MutationAck`, raises the redaction generation, and
+writes `description_revisions_purged {item: ItemCard}` when it removes older
+revisions.
 A purge with nothing to remove is a no-op; a keyed retry adds no event. Only a board admin or the local administrator may purge.
 
 ### Collapsed activity
@@ -4514,7 +4516,8 @@ One database file `$BOARD_HOME/board.db`.
   transaction, with a `SAVEPOINT` per job so one job's failure rolls back
   only itself. After `COMMIT` it acks each job and publishes the batch's
   events in order. Under load this turns hundreds of small writes into a few
-  fsyncs. A comment delete and a comment-revision purge **end the batch**:
+  fsyncs. A comment delete, a comment-revision purge and a
+  description-history purge **end the batch**:
   the writer commits, acks and publishes the jobs queued before them, then
   runs the delete or the purge alone in its own transaction. Otherwise an
   earlier job of the same batch (an edit of the same comment) would publish

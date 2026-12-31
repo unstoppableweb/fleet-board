@@ -15490,6 +15490,8 @@ async fn wal_truncates_after_permanent_removals() -> TestResult {
     }
     s.purge_description_revisions(c, item).await?;
     assert!(wal_cleared(&wal, "wal-desc-old-text").await, "description");
+    let gen1 = s.redaction_generation();
+    assert_eq!(gen1.started, gen0.started + 1);
 
     c.now = Timestamp(c.now.0 + 7_200_000);
     s.create_item(c, task_input(board, "wal-empty-keep")?, None)
@@ -15533,7 +15535,7 @@ async fn wal_truncates_after_permanent_removals() -> TestResult {
     drop(reader);
     assert!(wal_cleared(&wal, "wal-busy-att.txt").await, "after reader");
 
-    assert_eq!(s.redaction_generation(), gen0);
+    assert_eq!(s.redaction_generation(), gen1);
     fx.store.close().await?;
     Ok(())
 }
