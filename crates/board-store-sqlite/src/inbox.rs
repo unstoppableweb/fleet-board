@@ -757,7 +757,7 @@ pub(crate) fn prune(
     conn: &Connection,
     now: Timestamp,
     admin_grants_only: bool,
-) -> Result<Vec<Arc<InboxEvent>>> {
+) -> Result<(Vec<Arc<InboxEvent>>, bool)> {
     let retention = settings(conn)?.inbox.read_retention;
     let retention_ms = i64::try_from(retention)
         .map_err(db::invalid)?
@@ -780,6 +780,7 @@ pub(crate) fn prune(
         mention_notices: Vec::new(),
         replayed: false,
         checkpoint: false,
+        truncate_wal: false,
         revoked_agents: Vec::new(),
         deleted_board_grants: Vec::new(),
         blocker_boards: BTreeMap::new(),
@@ -817,13 +818,15 @@ pub(crate) fn prune(
             )?;
         }
     }
-    conn.execute(
-        "DELETE FROM inbox_events WHERE at<?",
-        [now.0.saturating_sub(EVENT_RETENTION)],
-    )
-    .map_err(db::error)?;
-    conn.execute("DELETE FROM instruction_revisions WHERE NOT EXISTS(SELECT 1 FROM boards WHERE boards.id=instruction_revisions.board AND boards.instructions_version=instruction_revisions.version) AND NOT EXISTS(SELECT 1 FROM messages WHERE messages.board=instruction_revisions.board AND messages.instruction_version=instruction_revisions.version)",[]).map_err(db::error)?;
-    Ok(m.inbox_events)
+    let events_removed = conn
+        .execute(
+            "DELETE FROM inbox_events WHERE at<?",
+            [now.0.saturating_sub(EVENT_RETENTION)],
+        )
+        .map_err(db::error)?;
+    let instructions_removed = conn.execute("DELETE FROM instruction_revisions WHERE NOT EXISTS(SELECT 1 FROM boards WHERE boards.id=instruction_revisions.board AND boards.instructions_version=instruction_revisions.version) AND NOT EXISTS(SELECT 1 FROM messages WHERE messages.board=instruction_revisions.board AND messages.instruction_version=instruction_revisions.version)",[]).map_err(db::error)?;
+    let removed_any = !m.inbox_events.is_empty() || events_removed > 0 || instructions_removed > 0;
+    Ok((m.inbox_events, removed_any))
 }
 
 /// Derives messages from the same committed event and transaction state.

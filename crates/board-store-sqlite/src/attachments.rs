@@ -616,6 +616,7 @@ pub(crate) fn delete(
     if let Some(owner) = owner_activity {
         crate::operations::emit_owner_activity(mutation, &item.card, owner)?;
     }
+    mutation.truncate_wal = true;
     Ok(attachment)
 }
 

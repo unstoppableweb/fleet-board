@@ -15408,6 +15408,136 @@ async fn until_no_file_holds(dir: &std::path::Path, secret: &str) -> TestResult 
     }
 }
 
+fn wal_has(wal: &std::path::Path, needle: &str) -> bool {
+    std::fs::read(wal).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+}
+
+async fn wal_cleared(wal: &std::path::Path, needle: &str) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while wal_has(wal, needle) {
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    true
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wal_truncates_after_permanent_removals() -> TestResult {
+    use board_core::{
+        AttachmentName, ContentType, Fingerprint, IdempotencyKey, MessageBody, ReactionName,
+    };
+    use board_store::{NewAttachment, ReactionTarget, SendMessage};
+
+    let mut fx = ScopedReadFixture::new().await?;
+    let (s, c, wal) = (&fx.store, &mut fx.admin, fx.dir.path().join("board.db-wal"));
+    let board = scoped_fixture_board(s, c, "wc").await?;
+    let item = s
+        .create_item(c, task_input(board, "T")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    let pre = Precondition::default();
+    let target = ReactionTarget {
+        item,
+        comment: None,
+    };
+    let att = |name: &str, seed: &str| NewAttachment {
+        item,
+        comment: None,
+        blob: fixture_blob_digest(seed, 4).expect("blob"),
+        name: AttachmentName::sanitize(name),
+        content_type: ContentType::parse("text/plain").expect("type"),
+        quota_bytes: u64::MAX,
+        total_quota_bytes: u64::MAX,
+        if_owner: None,
+        if_board: None,
+    };
+
+    let ctrl = s
+        .add_comment(
+            c,
+            item,
+            CommentBody::parse("wal-ctrl-text")?,
+            CommentKind::Comment,
+            None,
+            pre,
+        )
+        .await?
+        .value
+        .comment
+        .id;
+    s.delete_comment(c, ctrl).await?;
+    assert!(wal_cleared(&wal, "wal-ctrl-text").await, "control");
+    let gen0 = s.redaction_generation();
+
+    let a1 = s
+        .add_attachment(c, att("wal-att-text.txt", "a1"))
+        .await?
+        .value
+        .id;
+    s.delete_attachment(c, a1, None).await?;
+    assert!(wal_cleared(&wal, "wal-att-text.txt").await, "attachment");
+
+    for text in ["wal-desc-old-text", "current"] {
+        let patch = ItemPatch {
+            description: Some(Description::parse(text)?),
+            ..ItemPatch::default()
+        };
+        s.update_item(c, item, patch, pre).await?;
+    }
+    s.purge_description_revisions(c, item).await?;
+    assert!(wal_cleared(&wal, "wal-desc-old-text").await, "description");
+
+    c.now = Timestamp(c.now.0 + 7_200_000);
+    s.create_item(c, task_input(board, "wal-empty-keep")?, None)
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(wal_has(&wal, "wal-empty-keep"), "empty retention");
+
+    let mut keyed = c.clone();
+    keyed.idempotency = Some(Idempotency {
+        key: IdempotencyKey::parse("wal-idem-key")?,
+        method: "react".into(),
+        fingerprint: Fingerprint::from_bytes([9; 32]),
+    });
+    s.react(&keyed, target, ReactionName::Eyes).await?;
+    let agent = c.actor.id().ok_or("agent")?;
+    let msg = SendMessage {
+        recipients: vec![agent],
+        subject: None,
+        body: MessageBody::parse("wal-msg-text")?,
+        reference: None,
+        urgent: false,
+    };
+    s.send_message(c, msg).await?;
+    s.mark_read(c, None).await?;
+    c.now = Timestamp(c.now.0 + 8 * 86_400_000);
+    s.react(c, target, ReactionName::Heart).await?;
+    assert!(wal_cleared(&wal, "wal-idem-key").await, "idempotency");
+    assert!(wal_cleared(&wal, "wal-msg-text").await, "inbox");
+
+    let a2 = s
+        .add_attachment(c, att("wal-busy-att.txt", "a2"))
+        .await?
+        .value
+        .id;
+    let reader = Connection::open(fx.dir.path().join("board.db"))?;
+    reader.execute_batch("BEGIN; SELECT count(*) FROM items;")?;
+    s.delete_attachment(c, a2, None).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(wal_has(&wal, "wal-busy-att.txt"), "busy reader");
+    reader.execute_batch("COMMIT;")?;
+    drop(reader);
+    assert!(wal_cleared(&wal, "wal-busy-att.txt").await, "after reader");
+
+    assert_eq!(s.redaction_generation(), gen0);
+    fx.store.close().await?;
+    Ok(())
+}
+
 /// Security boundary: a truncate that a reader kept from finishing
 /// is not lost when boardd restarts. An external reader holds the WAL across
 /// the delete, the close and the next open; once it ends, the next store

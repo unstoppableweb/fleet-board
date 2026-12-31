@@ -3561,7 +3561,8 @@ generation right before they send:
   each chunk uses the hosted release check with a 5 s deadline for the
   watches, credential and expiry. A timeout, a committed end or a revoked credential ends the body before
   the next chunk. Local downloads
-  still use the redaction generation for each chunk.
+  still use the redaction generation for each chunk; an open local download
+  of a deleted attachment may run to its end (named limit).
 - **Delivery payloads.** The delivery worker notes `finished` before it
   claims a batch, and while `started` differs it reloads the frozen payload
   that the delete rewrote (`deliveries.batch_data`). Each channel checks
@@ -3679,7 +3680,9 @@ titles, fields and other item data, never comments, and there is no FTS
 table. The writer connection runs with `PRAGMA secure_delete=ON`, so freed
 pages are zeroed. That alone does not clear every old byte:
 a compaction step removes leftover bytes after a delete (below). After a
-commit with a delete or a purge the writer runs
+commit with one of these acts (a comment, item or board delete, a comment
+or description-history purge, a standalone attachment delete, or a
+retention pass that removed idempotency or inbox rows), the writer runs
 `PRAGMA wal_checkpoint(TRUNCATE)` with a 100 ms busy limit. When a reader
 holds the WAL past that limit, the truncate stays pending: the writer tries
 it again after a later commit and about once a second while idle (each try

@@ -7548,6 +7548,7 @@ impl Store for SqliteStore {
                 )
                 .map_err(db::error)?;
             if removed > 0 {
+                m.truncate_wal = true;
                 m.emit(
                     item.card.board_id,
                     Some(id),
