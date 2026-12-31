@@ -5763,25 +5763,22 @@ fn comment_threads_reply_resolve_and_list_json() -> Result<()> {
     check_comment_list_last(&board)
 }
 
-fn without_last_seen(value: &Value) -> Value {
-    let mut copy = value.clone();
-    strip_last_seen(&mut copy);
-    copy
-}
-
-fn strip_last_seen(value: &mut Value) {
-    match value {
-        Value::Array(items) => items.iter_mut().for_each(strip_last_seen),
-        Value::Object(map) => {
-            if let Some(Value::Object(presence)) = map.get_mut("presence") {
-                presence.remove("last_seen_at");
-            }
-            for child in map.values_mut() {
-                strip_last_seen(child);
-            }
-        }
-        _ => {}
+fn normalize_comment_last_seen(items: &Value) -> Result<Value> {
+    let mut copy = items.clone();
+    for comment in copy.as_array_mut().context("comment page")? {
+        let presence = comment
+            .get_mut("author")
+            .and_then(|author| author.get_mut("presence"))
+            .and_then(Value::as_object_mut)
+            .context("comment author presence")?;
+        let seen = presence
+            .get("last_seen_at")
+            .and_then(Value::as_i64)
+            .context("comment author presence.last_seen_at")?;
+        assert_eq!(seen % 60_000, 0, "last_seen_at not minute-rounded: {seen}");
+        presence.insert("last_seen_at".into(), json!(0));
     }
+    Ok(copy)
 }
 
 fn check_comment_list_last(board: &Board) -> Result<()> {
@@ -5820,17 +5817,17 @@ fn check_comment_list_last(board: &Board) -> Result<()> {
     let latest = board.json(&["comment", "list", item, "--last", "3"])?;
     let final_page = board.json(&["comment", "list", item, "--after", later])?;
     assert_eq!(
-        without_last_seen(&latest["items"]),
-        without_last_seen(&final_page["items"])
+        normalize_comment_last_seen(&latest["items"])?,
+        normalize_comment_last_seen(&final_page["items"])?
     );
     assert_eq!(latest["cursor"], final_page["cursor"]);
     let older = latest["next"].as_str().context("older page token")?;
     let previous = board.json(&["comment", "list", item, "--last", "3", "--after", older])?;
     assert_eq!(
-        without_last_seen(&previous["items"]),
-        without_last_seen(&Value::Array(
+        normalize_comment_last_seen(&previous["items"])?,
+        normalize_comment_last_seen(&Value::Array(
             forward["items"].as_array().context("comment page")?[97..].to_vec(),
-        )),
+        ))?,
     );
     let latest_text = String::from_utf8(
         board
@@ -9403,14 +9400,6 @@ fn refused_loopback_addr() -> Result<std::net::SocketAddr> {
     // so parallel tests binding `127.0.0.1:0` cannot claim them.
     for port in [4, 6, 1] {
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        if is_port_refused(address) {
-            return Ok(address);
-        }
-    }
-    for _ in 0..8 {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let address = closed.local_addr()?;
-        drop(closed);
         if is_port_refused(address) {
             return Ok(address);
         }
