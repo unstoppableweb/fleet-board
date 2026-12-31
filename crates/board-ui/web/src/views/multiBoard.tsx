@@ -1,6 +1,7 @@
 // Shared helpers for lazy multi-board views: one multiplexed event stream
 // (`MultiBoardStream`) and the hosted item panel (`MultiBoardItemPanel`).
 import { createMemo, createSignal, type Accessor, type JSX } from "solid-js";
+import { reloadOnAccessEnd } from "../accessEnd";
 import { errorCode, isApiError, type ApiClient } from "../api/client";
 import { EventStream, type ConnectionState } from "../api/sse";
 import {
@@ -349,6 +350,7 @@ export class MultiBoardStream<E extends BoardEntry> {
       if (readable) this.refresh(changed, true);
       else {
         this.finish(changed);
+        if (changed.controller.store.board()) reloadOnAccessEnd(this.opts.client.rpc);
         changed.controller.suspendGrant();
       }
     }

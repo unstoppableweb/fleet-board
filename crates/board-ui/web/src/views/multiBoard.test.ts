@@ -3,6 +3,7 @@ import { createRoot, createSignal } from "solid-js";
 import type { ApiClient } from "../api/client";
 import type { Board, BoardInfo, BoardSummary, ItemCard, Status } from "../api/types";
 import { BoardStore } from "../store/board";
+import { setAccessEndView, setHostedRpc } from "../accessEnd";
 import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
@@ -41,7 +42,7 @@ function hostedStream(onBoards?: (boards: BoardSummary[]) => void, count = 201) 
     let reloaded: ((cursor: string) => void) | undefined;
     const controller = {
       onReloaded: (listener: (cursor: string) => void) => { reloaded = listener; return () => {}; },
-      store: { cursor, lastSeq: 1, boardUnavailable: false, roles: true, admin: null, membershipFailed: true },
+      store: { cursor, lastSeq: 1, boardUnavailable: false, roles: true, admin: null, membershipFailed: true, board: (): unknown => null },
       retryMembership: vi.fn(),
       applyEvent: vi.fn(),
       isDisposed: false,
@@ -91,6 +92,34 @@ it("uses the hosted all-board SSE path above 200 loaded boards", async () => {
     expect(entries.get("brd_0")?.controller.suspendGrant).toHaveBeenCalledOnce();
   } finally {
     stream.dispose();
+  }
+});
+
+it.each([true, false])("ends access after a denied grant probe only for a displayed board (%s)", async (displayed) => {
+  vi.useFakeTimers();
+  const showNotice = vi.fn();
+  const { stream, client, entries, missing, omitted } = hostedStream();
+  setAccessEndView(showNotice);
+  setHostedRpc(client.rpc);
+  vi.stubGlobal("location", { reload: vi.fn() });
+  vi.stubGlobal("sessionStorage", {});
+  try {
+    // Outside the capped list but readable, then denied: the scoped probe path.
+    missing.clear();
+    omitted.add("brd_0");
+    const controller = entries.get("brd_0")!.controller;
+    if (displayed) controller.store.board = () => ({}) as Board;
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(showNotice).not.toHaveBeenCalled();
+    missing.add("brd_0");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(controller.suspendGrant).toHaveBeenCalledOnce();
+    expect(showNotice).toHaveBeenCalledTimes(displayed ? 1 : 0);
+  } finally {
+    stream.dispose();
+    setHostedRpc();
+    vi.unstubAllGlobals();
   }
 });
 
