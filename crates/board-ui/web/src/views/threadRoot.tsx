@@ -12,7 +12,7 @@ import { children, createEffect, createMemo, createSignal, on, onCleanup, Show, 
 import { newIdempotencyKey } from "../api/client";
 import type { Agent, AgentRef, Comment } from "../api/types";
 import { DraftKey } from "../draftKey";
-import { registerDraft } from "../navGuard";
+import { notifyDraftsChanged, registerDraft } from "../navGuard";
 import { redactText } from "../safeLinks";
 import type { ItemController } from "../store/itemController";
 import { ago } from "../time";
@@ -70,6 +70,8 @@ export interface ThreadUi {
    * whose cut-off upload still commits replays that upload: the reply never holds it twice.
    */
   owed: { reply: string; board: string; files: OwedFile[]; busy?: boolean }[];
+  pendingFiles?: number;
+  discardGen?: number;
   /** Focus moves into the composer once it renders. */
   focusComposer: boolean;
   /** The thread has shown its card: it stays a card, so a closing composer or a sent reply never swaps it back. */
@@ -108,6 +110,30 @@ export function keptThreadUi(key: string): ThreadUi {
   // composer and expansion).
   ui.carded = ui.focusComposer = false;
   return ui;
+}
+
+export function trackFiles(ui: ThreadUi): (end?: boolean) => boolean {
+  const gen = ui.discardGen ?? 0;
+  ui.pendingFiles = (ui.pendingFiles ?? 0) + 1;
+  return (end) => {
+    const ok = (ui.discardGen ?? 0) === gen;
+    if (end && ok && ui.pendingFiles && !--ui.pendingFiles) notifyDraftsChanged();
+    return ok;
+  };
+}
+
+export function itemOwed(prefix: string, drop?: boolean): boolean {
+  let any = false;
+  for (const [key, ui] of keptUis) {
+    if (!key.startsWith(prefix) || (!ui.owed.length && !ui.pendingFiles)) continue;
+    if (!drop) return true;
+    any = true;
+    ui.discardGen = (ui.discardGen ?? 0) + 1;
+    ui.pendingFiles = 0;
+    for (const owed of ui.owed.splice(0)) owed.files = [];
+  }
+  if (any) notifyDraftsChanged();
+  return any;
 }
 
 /** A panel closed: its threads that hold a draft stay kept, the others are forgotten. */

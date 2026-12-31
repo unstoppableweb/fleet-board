@@ -3135,7 +3135,7 @@ for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon 
   }
   console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (170,254 B cap)").toBeLessThanOrEqual(170_254);
+  expect(content, "task content, gzipped (170,798 B cap)").toBeLessThanOrEqual(170_798);
   expect(itemPanelChunk, "ItemPanel chunk must be measured").toBeGreaterThan(0);
   expect(itemPanelChunk, "ItemPanel chunk, gzipped").toBeLessThanOrEqual(40_960);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
@@ -3282,4 +3282,44 @@ test("following a same-board dependency keeps the board search", async ({ page }
   await expect(itemPanel(page).getByTestId("item-title")).toHaveText("Prepare release notes");
   await expect(search).toHaveValue("Prepare");
   await expect(page).toHaveURL(new RegExp(`#/b/${board}/i/${dep.number}\\?q=Prepare$`));
+});
+
+test("Discard during an upload stops later files and notes what already saved", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "discard-upload");
+  const { item } = await createTask(state, board, "Upload batch");
+  await openItem(page, state, board, item.number);
+  await expect(itemPanel(page).getByTestId("attachments-section")).toBeVisible();
+  const seen: string[] = [];
+  let holdSecond!: () => void;
+  let releaseSecond!: () => void;
+  const secondInFlight = new Promise<void>((r) => { holdSecond = r; });
+  const allowSecond = new Promise<void>((r) => { releaseSecond = r; });
+  await page.route("**/api/v1/attachments", async (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    const name = decodeURIComponent(route.request().headers()["x-board-attachment-name"] ?? "");
+    seen.push(name);
+    if (name === "second.txt") {
+      holdSecond();
+      await allowSecond;
+      return route.abort("aborted").catch(() => undefined);
+    }
+    return route.fallback();
+  });
+  await itemPanel(page).getByTestId("attachment-input").setInputFiles([
+    { name: "first.txt", mimeType: "text/plain", buffer: Buffer.from("one") },
+    { name: "second.txt", mimeType: "text/plain", buffer: Buffer.from("two") },
+    { name: "third.txt", mimeType: "text/plain", buffer: Buffer.from("three") },
+  ]);
+  await secondInFlight;
+  await itemPanel(page).getByTestId("item-close").click();
+  const confirm = page.getByRole("dialog", { name: "Discard unsaved changes?" });
+  await expect(confirm.getByTestId("unsaved-sections")).toContainText("attachments");
+  await confirm.getByRole("button", { name: "Discard changes" }).click();
+  releaseSecond();
+  await expect(itemPanel(page)).toHaveCount(0);
+  await expect(page.getByRole("alert")).toContainText("Attached first.txt. second.txt may still have been saved.");
+  expect(seen).not.toContain("third.txt");
+  const stored = await rpc<{ items: { name: string }[] }>(state, "list_attachments", { item: item.id });
+  expect(stored.items.map((a) => a.name)).toEqual(["first.txt"]);
 });
