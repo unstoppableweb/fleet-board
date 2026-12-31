@@ -211,7 +211,7 @@ Start boardd outside fleet sessions (under launchd on macOS, see
 [launchd](../../../docs/macos-launchd.md)). The CLI starts boardd without
 `FLEET_*` and `CLAUDE_*` variables. boardd started any other way restarts
 itself without them and logs `daemon.fleet_env_removed` with the names only.
-No delivery process gets a `FLEET_*` or `CLAUDE_*` variable. So `agent
+No delivery process inherits a `FLEET_*` or `CLAUDE_*` variable. So `agent
 register` and `agent update` refuse an exec channel whose `env` names one
 (exit 64, `invalid_request`, naming the variables). An exec channel
 registered before that keeps working without them, and `agent show` prints a
