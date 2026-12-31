@@ -579,6 +579,7 @@ fn supersede_unread(m: &mut Mutation<'_>, agent: AgentId, topic: &str) -> Result
     crate::delivery::cancel_message(m.conn, id, m.ctx.now)?;
     let del = "DELETE FROM messages WHERE id=?";
     m.conn.execute(del, [&raw]).map_err(db::error)?;
+    m.truncate_wal_deferred = true;
     let dec = "UPDATE agents SET unread_count=unread_count-1 WHERE id=?";
     m.conn.execute(dec, [&ag]).map_err(db::error)?;
     crate::delivery::cancel_agent(m.conn, agent, m.ctx.now)?;
@@ -781,6 +782,7 @@ pub(crate) fn prune(
         replayed: false,
         checkpoint: false,
         truncate_wal: false,
+        truncate_wal_deferred: false,
         revoked_agents: Vec::new(),
         deleted_board_grants: Vec::new(),
         blocker_boards: BTreeMap::new(),

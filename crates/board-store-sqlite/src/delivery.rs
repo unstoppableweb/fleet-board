@@ -2100,8 +2100,9 @@ pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
     if unreadable + unwritable > 0 {
         tracing::warn!(unreadable, unwritable, "delivery.maintain.rows_skipped");
     }
-    m.conn.execute("DELETE FROM deliveries WHERE (state IN ('delivered','cancelled') AND finished_at<?) OR (state='dead' AND finished_at<?)",params![m.ctx.now.0.saturating_sub(86_400_000),m.ctx.now.0.saturating_sub(7*86_400_000)]).map_err(db::error)?;
-    m.conn.execute("DELETE FROM delivery_channels WHERE active=0 AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel_id=delivery_channels.id)",[]).map_err(db::error)?;
+    let deliveries = m.conn.execute("DELETE FROM deliveries WHERE (state IN ('delivered','cancelled') AND finished_at<?) OR (state='dead' AND finished_at<?)",params![m.ctx.now.0.saturating_sub(86_400_000),m.ctx.now.0.saturating_sub(7*86_400_000)]).map_err(db::error)?;
+    let channels = m.conn.execute("DELETE FROM delivery_channels WHERE active=0 AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel_id=delivery_channels.id)",[]).map_err(db::error)?;
+    m.truncate_wal |= deliveries > 0 || channels > 0;
     Ok(())
 }
 /// One expired row as its relational columns say it is: its channel, its

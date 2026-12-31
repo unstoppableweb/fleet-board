@@ -337,6 +337,7 @@ struct Outcome {
     /// The writer raises the redaction generation and truncates the WAL after this job's commit.
     checkpoint: bool,
     truncate_wal: bool,
+    truncate_wal_deferred: bool,
     revoked_agents: Vec<AgentId>,
     deleted_board_grants: Vec<(AgentId, BoardId)>,
     /// The redaction generation `started` right after this job's commit
@@ -1104,6 +1105,7 @@ impl SqliteStore {
                         replayed: true,
                         checkpoint: false,
                         truncate_wal: false,
+                        truncate_wal_deferred: false,
                         revoked_agents: Vec::new(),
                         deleted_board_grants: Vec::new(),
                         generation: 0,
@@ -1128,6 +1130,7 @@ impl SqliteStore {
                 replayed: false,
                 checkpoint: false,
                 truncate_wal: false,
+                truncate_wal_deferred: false,
                 revoked_agents: Vec::new(),
                 deleted_board_grants: Vec::new(),
                 blocker_boards: std::collections::BTreeMap::new(),
@@ -1179,6 +1182,7 @@ impl SqliteStore {
                 replayed: mutation.replayed,
                 checkpoint: mutation.checkpoint,
                 truncate_wal: mutation.checkpoint || mutation.truncate_wal,
+                truncate_wal_deferred: mutation.truncate_wal_deferred,
                 revoked_agents: mutation.revoked_agents,
                 deleted_board_grants: mutation.deleted_board_grants,
                 generation: 0,
@@ -1469,6 +1473,11 @@ fn writer_loop(
             || replies
                 .iter()
                 .any(|(_, result)| result.as_ref().is_ok_and(|outcome| outcome.truncate_wal));
+        let truncate_deferred = replies.iter().any(|(_, result)| {
+            result
+                .as_ref()
+                .is_ok_and(|outcome| outcome.truncate_wal_deferred)
+        });
         if redacting {
             redaction
                 .started
@@ -1750,6 +1759,9 @@ fn writer_loop(
                 if truncate_wal {
                     truncate.run(conn);
                 } else {
+                    if truncate_deferred {
+                        truncate.mark_pending();
+                    }
                     truncate.retry_due(conn);
                 }
             }
@@ -1777,6 +1789,9 @@ fn writer_loop(
             "elapsed_ms",
             start.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         );
+    }
+    if truncate.pending && !*stopped.borrow() && conn.is_autocommit() {
+        truncate.run(conn);
     }
 }
 
@@ -1870,12 +1885,14 @@ fn next_job(
             compaction.hooks.batches.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
-        if !truncate.pending && compact_in.is_none() {
+        let truncate_in = truncate.due_in();
+        if truncate_in.is_none() && compact_in.is_none() {
             return receiver.blocking_recv();
         }
+        let limit = truncate_in.unwrap_or(Duration::from_secs(1));
         let wait = match compact_in {
-            Some(left) if !left.is_zero() => left.min(Duration::from_secs(1)),
-            _ => Duration::from_secs(1),
+            Some(left) if !left.is_zero() => left.min(limit),
+            _ => limit,
         };
         // The writer is a plain thread: a small runtime gives the receive a
         // timeout without a busy poll.
@@ -2221,6 +2238,19 @@ impl WalTruncate {
             since: now,
             warned: false,
         }
+    }
+
+    fn mark_pending(&mut self) {
+        if !self.pending {
+            self.pending = true;
+            self.since = Instant::now();
+            self.hooks.truncate_pending.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn due_in(&self) -> Option<Duration> {
+        self.pending
+            .then(|| Duration::from_secs(1).saturating_sub(self.last.elapsed()))
     }
 
     /// Retries a pending truncate when the last try is a second old.

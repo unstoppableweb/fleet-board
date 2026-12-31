@@ -69,7 +69,7 @@ pub(crate) fn edit(
         .revision
         .checked_add(1)
         .ok_or_else(|| StoreError::Internal("comment revision overflow".into()))?;
-    save_revision(m.conn, &comment, revision)?;
+    m.truncate_wal_deferred |= save_revision(m.conn, &comment, revision)?;
     let mut reconciled = operations::reconcile_mentions(m, body.as_str(), &comment.mentions)?;
     if let Some(root) = comment.reply_to {
         // As in `add_comment`: a copied root quotation is context, not a
@@ -162,7 +162,7 @@ pub(crate) fn edit(
 
 /// Saves the text that edit `revision` replaces, and keeps the newest
 /// [`limits::MAX_COMMENT_REVISIONS`].
-fn save_revision(conn: &Connection, comment: &Comment, revision: u64) -> Result<()> {
+fn save_revision(conn: &Connection, comment: &Comment, revision: u64) -> Result<bool> {
     let id = comment.id.to_string();
     conn.prepare_cached(
         "INSERT INTO comment_revisions(comment_id,revision,body,mentions,editor,at) \
@@ -188,7 +188,7 @@ fn save_revision(conn: &Connection, comment: &Comment, revision: u64) -> Result<
         db::integer(limits::MAX_COMMENT_REVISIONS as u64)?
     ])
     .map_err(db::error)?;
-    Ok(())
+    Ok(conn.changes() > 0)
 }
 
 /// The comment's author, a board admin or the local administrator; the same

@@ -2485,12 +2485,13 @@ fn item_changes(
 }
 
 fn save_description_revision(
-    conn: &rusqlite::Connection,
+    m: &mut Mutation<'_>,
     item: ItemId,
     text: &Description,
     author: Option<AgentId>,
     at: Timestamp,
 ) -> Result<u64> {
+    let conn = m.conn;
     let current: u64 = conn
         .query_row(
             "SELECT COALESCE(MAX(revision),0) FROM item_description_revisions WHERE item=?",
@@ -2517,6 +2518,7 @@ fn save_description_revision(
         params![item.to_string(), item.to_string()],
     )
     .map_err(db::error)?;
+    m.truncate_wal_deferred |= conn.changes() > 0;
     Ok(revision)
 }
 
@@ -7027,7 +7029,7 @@ impl Store for SqliteStore {
                     None
                 } else {
                     Some(save_description_revision(
-                        m.conn,
+                        m,
                         id,
                         &t.description,
                         m.ctx.actor.id(),
@@ -10566,7 +10568,7 @@ fn create_item(
             .map_err(db::error)?;
     }
     save_description_revision(
-        m.conn,
+        m,
         card.id,
         &detail.description,
         Some(card.created_by.id),

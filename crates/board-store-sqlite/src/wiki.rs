@@ -230,13 +230,14 @@ pub(crate) fn edit(
             params![db::integer(revision)?, markdown.as_ref(), page],
         )
         .map_err(db::error)?;
-    mutation
+    let removed = mutation
         .conn
         .execute(
             "DELETE FROM wiki_revisions WHERE page_id=? AND revision<=?",
             params![page, cutoff],
         )
         .map_err(db::error)?;
+    mutation.truncate_wal_deferred |= removed > 0;
     save_usage(mutation.conn, board, used)?;
     mutation.emit(
         board,
