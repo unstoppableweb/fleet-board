@@ -3360,3 +3360,33 @@ test("a failed upload while leaving still names the file in a notice", async ({ 
   await expect(page).toHaveURL(new RegExp(`#/b/${boardB}$`));
   await expect(page.getByRole("alert")).toContainText(`${boardA}#${item.number}: Could not attach report.txt`);
 });
+
+test("every failed upload before leaving is named even after a comment", async ({ page }) => {
+  const state = readState();
+  const [boardA, boardB] = [await createBoard(state, "multi-fail-a"), await createBoard(state, "multi-fail-b")];
+  const { item } = await createTask(state, boardA, "Two failed uploads");
+  await openItem(page, state, boardA, item.number);
+  const panel = itemPanel(page);
+  await page.getByRole("button", { name: new RegExp(`\\(${boardB}\\)`) }).click();
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  let calls = 0;
+  await page.route("**/api/v1/attachments", async (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    if (++calls === 1) await held;
+    return route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ error: { code: "invalid_request", message: "too large" } }) });
+  });
+  const comment = panel.locator('[data-testid="comment-text"]');
+  const post = panel.getByRole("button", { name: "Post", exact: true });
+  await panel.getByTestId("attachment-input").setInputFiles([{ name: "second.txt", mimeType: "text/plain", buffer: Buffer.from("b") }]);
+  await panel.getByTestId("comment-attach-input").setInputFiles([{ name: "first.txt", mimeType: "text/plain", buffer: Buffer.from("a") }]);
+  await comment.fill("with file");
+  await post.click();
+  await expect(panel.getByTestId("item-notice")).toContainText("first.txt");
+  await comment.fill("noted");
+  await post.click();
+  await page.locator(`a[href="#/b/${boardB}"]`).first().click();
+  release();
+  await expect(page).toHaveURL(new RegExp(`#/b/${boardB}$`));
+  await expect(page.getByRole("alert")).toContainText(new RegExp(`${boardA}#${item.number}.*first\\.txt.*second\\.txt`));
+});
