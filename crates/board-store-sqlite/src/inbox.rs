@@ -195,8 +195,7 @@ pub(crate) fn list(
     // Keyset on (created_at, id) within this recipient: the token names only
     // the caller's own last message, never the global insertion seq.
     if let Some(after) = page.after {
-        let (recipient, created_at, id): (AgentId, i64, MessageId) =
-            serde_json::from_str(&after.0).map_err(db::invalid)?;
+        let (recipient, created_at, id): (AgentId, i64, MessageId) = after.decode_json()?;
         if recipient != agent {
             return Err(StoreError::Invalid(
                 "page token belongs to a different inbox".into(),

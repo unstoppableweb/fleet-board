@@ -12,6 +12,20 @@ use crate::limits;
 #[serde(transparent)]
 pub struct PageToken(pub String);
 
+impl PageToken {
+    /// Decodes a JSON page token, naming an event cursor when one was passed instead.
+    pub fn decode_json<T: serde::de::DeserializeOwned>(&self) -> Result<T, CoreError> {
+        serde_json::from_str(&self.0).map_err(|error| {
+            let reason = if self.0.parse::<Cursor>().is_ok() {
+                "got an event cursor; pass the previous page's `next` token (continue only while `next` holds a token)".into()
+            } else {
+                error.to_string()
+            };
+            CoreError::invalid("after", reason)
+        })
+    }
+}
+
 /// Which page to read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageRequest {
@@ -28,15 +42,6 @@ impl PageRequest {
         let limit = limit.unwrap_or(limits::DEFAULT_PAGE_LIMIT);
         if limit == 0 || limit > limits::MAX_PAGE_LIMIT {
             return Err(CoreError::invalid("limit", "must be between 1 and 500"));
-        }
-        if after
-            .as_ref()
-            .is_some_and(|token| token.0.parse::<Cursor>().is_ok())
-        {
-            return Err(CoreError::invalid(
-                "after",
-                "got an event cursor; pass the previous page's `next` token (absent on the last page)",
-            ));
         }
         Ok(Self { limit, after })
     }

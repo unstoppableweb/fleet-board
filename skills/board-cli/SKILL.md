@@ -287,8 +287,10 @@ not its former text. On an older daemon without `get_comment`, page through
 Use `board comment list <item> --last 20` to read the newest comments in
 creation order. To read an older page, keep `--last` and pass the `next`
 token as `--after`. Add `--json` for a flat page with the same order.
-On any list, `--after` takes `next` (absent on the last page), not `cursor`
-(which is the event cursor for `watch --after` and `--since`).
+On any list, `--after` takes `next` (continue only while `next` holds a
+token), not `cursor` (the board event cursor for `watch --after` and
+`--since`, or the private inbox cursor on `inbox list` for `inbox watch --after`
+and `inbox wait --after`).
 The default text view warns above the page when newer comments exist.
 
 Comment threads use the `comment.threads` feature. Add a reply with
