@@ -1446,8 +1446,7 @@ impl BlobStore for GcsBlobStore {
         .await
         .map_err(|_| unavailable("blob staging task failed"))??;
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        let _ = tests::STAGING_INODE
-            .try_with(|inode| inode.set(file.metadata().ok().map(|meta| meta.ino())));
+        let _ = tests::STAGING_FILE.try_with(|slot| slot.set(file.try_clone().ok()));
         let mut file = File::from_std(file);
         let mut reader = body.take(max_bytes.saturating_add(1));
         let mut hasher = Sha256::new();
@@ -2140,18 +2139,25 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     tokio::task_local! {
-        pub(super) static STAGING_INODE: std::cell::Cell<Option<u64>>;
+        pub(super) static STAGING_FILE: std::cell::Cell<Option<std::fs::File>>;
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn open_staging_handles(inode: u64) -> usize {
+    fn open_staging_handles(file: &std::fs::File) -> usize {
         use std::os::unix::fs::MetadataExt;
 
+        let staging = file.metadata().expect("staging file metadata");
         std::fs::read_dir("/dev/fd")
             .expect("open descriptors")
             .filter_map(Result::ok)
-            .filter_map(|entry| entry.path().metadata().ok())
-            .filter(|meta| meta.is_file() && meta.nlink() == 0 && meta.ino() == inode)
+            .filter_map(|entry| {
+                let path = entry.path();
+                #[cfg(target_os = "macos")]
+                let path = (path.metadata().ok()?.ino() == staging.ino())
+                    .then(|| std::fs::File::open(path).ok())??;
+                path.metadata().ok()
+            })
+            .filter(|meta| (meta.dev(), meta.ino()) == (staging.dev(), staging.ino()))
             .count()
     }
 
@@ -2173,7 +2179,7 @@ mod tests {
             }),
         };
         let (mut writer, mut reader) = tokio::io::duplex(16);
-        STAGING_INODE.scope(Cell::new(None), async {
+        STAGING_FILE.scope(Cell::new(None), async {
             let mut stage = Box::pin(crate::BlobStore::stage(&store, &mut reader, 64));
             tokio::select! {
                 result = &mut stage => panic!("staging completed: {result:?}"),
@@ -2181,17 +2187,17 @@ mod tests {
                     written.expect("staging reads the input").expect("write to reader");
                 }
             }
-            let inode = STAGING_INODE.with(|inode| inode.get().expect("staging inode"));
-            assert_eq!(open_staging_handles(inode), 1);
+            let pin = STAGING_FILE.with(|slot| slot.take().expect("staging file"));
+            assert_eq!(open_staging_handles(&pin), 2);
             drop(stage);
             tokio::time::timeout(Duration::from_secs(5), async {
-                while open_staging_handles(inode) != 0 {
+                while open_staging_handles(&pin) != 1 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
             .expect("cancelled staging releases its file");
-            assert_eq!(open_staging_handles(inode), 0);
+            assert_eq!(open_staging_handles(&pin), 1);
         }).await;
     }
 
