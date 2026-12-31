@@ -348,7 +348,7 @@ pub(crate) struct Page {
     /// Maximum page size (default 100, maximum 500).
     #[arg(long)]
     pub limit: Option<u32>,
-    /// Opaque continuation token from the previous page.
+    /// Opaque `next` page token from the previous page (not `cursor`).
     #[arg(long)]
     pub after: Option<String>,
 }
@@ -367,7 +367,7 @@ pub(crate) enum Favorite {
         /// Maximum page size (default 50, maximum 200).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
         limit: Option<u32>,
-        /// Opaque continuation token from the previous page.
+        /// Opaque `next` page token from the previous page (not `inbox_cursor`).
         #[arg(long)]
         after: Option<String>,
     },
@@ -431,7 +431,7 @@ pub(crate) struct QueryArgs {
     /// Maximum page size (default 50, maximum 200).
     #[arg(long)]
     pub limit: Option<u32>,
-    /// Opaque continuation token from the previous page of the same query.
+    /// Opaque `next` page token from the previous page of the same query (not `cursor`).
     #[arg(long)]
     pub after: Option<String>,
     /// Print the parsed filter (as `board filter parse` does) and do not query.

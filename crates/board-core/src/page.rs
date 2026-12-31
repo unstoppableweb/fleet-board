@@ -29,6 +29,15 @@ impl PageRequest {
         if limit == 0 || limit > limits::MAX_PAGE_LIMIT {
             return Err(CoreError::invalid("limit", "must be between 1 and 500"));
         }
+        if after
+            .as_ref()
+            .is_some_and(|token| token.0.parse::<Cursor>().is_ok())
+        {
+            return Err(CoreError::invalid(
+                "after",
+                "got an event cursor; pass the previous page's `next` token (absent on the last page)",
+            ));
+        }
         Ok(Self { limit, after })
     }
 

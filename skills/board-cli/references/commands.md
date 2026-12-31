@@ -1,6 +1,6 @@
 # Command reference
 
-Commands are noun then verb. Global options may appear before or after subcommands. Lists return one bounded page, default 100, maximum 500; `--limit` selects a size and `--after` uses the returned opaque page token. Human list output (except `agent list`, which prints no footer) ends a page that has more with `next: --after '<token>'`, ready to paste in bash or zsh (`$'<token>'` with `\xHH` escapes when the token holds a control character); `--json` keeps the raw token in `next`. Item history defaults to 50. `--help` describes each command; `--version` prints the CLI version.
+Commands are noun then verb. Global options may appear before or after subcommands. Lists return one bounded page, default 100, maximum 500; `--limit` selects a size and `--after` uses the returned `next` page token (absent on the last page; `cursor` is the event cursor for `watch --after` and `--since`). Human list output (except `agent list`, which prints no footer) ends a page that has more with `next: --after '<token>'`, ready to paste in bash or zsh (`$'<token>'` with `\xHH` escapes when the token holds a control character); `--json` keeps the raw token in `next`. Item history defaults to 50. `--help` describes each command; `--version` prints the CLI version.
 
 ## Globals and identity
 

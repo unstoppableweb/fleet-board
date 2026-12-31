@@ -5870,6 +5870,27 @@ fn check_comment_list_last(board: &Board) -> Result<()> {
         board.output(&args, 64)?;
     }
 
+    let cursor = final_page["cursor"].as_str().context("page cursor")?;
+    assert!(final_page.get("next").is_none());
+    for args in [
+        vec!["--json", "comment", "list", item, "--after", cursor],
+        vec![
+            "--json", "comment", "list", item, "--last", "3", "--after", cursor,
+        ],
+        vec!["--json", "task", "list", "-b", "web", "--after", cursor],
+    ] {
+        let out = board.output(&args, 64)?;
+        let refused: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(refused["error"]["code"], "invalid_request");
+        let message = refused["error"]["message"]
+            .as_str()
+            .context("invalid_request message")?;
+        assert!(
+            message.contains("event cursor") && message.contains("`next`"),
+            "unexpected message for {args:?}: {message}"
+        );
+    }
+
     let _proxy = TestProxy::start(board.home.path(), ProxyMode::NoNewestFirst)?;
     let out = board.output(&["--json", "comment", "list", item, "--last", "3"], 1)?;
     let refused: Value = serde_json::from_slice(&out.stderr)?;
