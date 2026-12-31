@@ -21,14 +21,16 @@ use board_blob::{
     sniff,
 };
 use board_core::{
-    AgentId, AgentLookup, Attachment, AttachmentName, BlobDigest, CommentId, ConflictReason,
-    ContentType, Cursor, IdempotencyKey, ItemId, ItemRef, Sha256Hex, StoreId, Timestamp,
+    AgentId, AgentLookup, AgentState, Attachment, AttachmentName, BlobDigest, CommentId,
+    ConflictReason, ContentType, Cursor, IdempotencyKey, ItemId, ItemRef, Sha256Hex, StoreId,
+    Timestamp, TokenDigest,
 };
 use board_protocol::{ApiError, ErrorCode, rpc::BackupResult};
 use board_store::{
     BlobErasure, Idempotency, NewAttachment, Store, StoredResult, WriteCtx, commit_note::CommitNote,
 };
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use tokio::{
     io::AsyncRead,
     sync::{Notify, OwnedSemaphorePermit, Semaphore},
@@ -37,6 +39,8 @@ use tokio::{
 
 const MAX_PARALLEL_UPLOADS: usize = 4;
 const MAX_PARALLEL_UPLOADS_PER_AGENT: usize = 2;
+const MAX_TEXT_TOKEN_CANDIDATES: usize = 1_000;
+const TEXT_TOKEN_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const UPLOAD_ADMISSION_WAIT: Duration = Duration::from_secs(10);
 /// An upload whose body makes no progress for this long gives up its staging
 /// slot: four stalled uploads must not block uploads on every board.
@@ -491,6 +495,9 @@ impl AttachmentService {
             surface,
             client_session: sanitized_session,
         };
+        let token_check = self
+            .check_text_tokens(staged.head(), &body.scanner, now)
+            .await;
         let quota_permit = Arc::clone(&self.quota_admission)
             .acquire_owned()
             .await
@@ -553,6 +560,17 @@ impl AttachmentService {
         {
             self.blobs.discard(staged).await;
             return Err(error);
+        }
+        match token_check {
+            Ok(None) => {}
+            Ok(Some((line, too_many))) => {
+                self.blobs.discard(staged).await;
+                return Err(refuse_text_token(line, too_many));
+            }
+            Err(error) => {
+                self.blobs.discard(staged).await;
+                return Err(error);
+            }
         }
 
         if let Some(HookSlot(hook)) = &self.admitted_hook {
@@ -1497,6 +1515,40 @@ impl AttachmentService {
         Ok(())
     }
 
+    async fn check_text_tokens(
+        &self,
+        head: &[u8],
+        scanner: &FileTokenScanner,
+        now: Timestamp,
+    ) -> Result<Option<(u64, bool)>, ApiError> {
+        let ty = sniff::content_type(head, None);
+        if !ty.starts_with("text/") && ty != "application/json" {
+            return Ok(None);
+        }
+        if let Some(line) = scanner.overflow {
+            return Ok(Some((line, true)));
+        }
+        timeout(TEXT_TOKEN_CHECK_TIMEOUT, async {
+            for &(line, digest) in &scanner.found {
+                let hit = self
+                    .store
+                    .agent_by_token(&digest)
+                    .await
+                    .map_err(map_store_error)?;
+                if hit.is_some_and(|a| {
+                    a.state == AgentState::Active && a.expires_at.is_none_or(|t| t > now)
+                }) {
+                    return Ok(Some((line, false)));
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|_| {
+            ApiError::unavailable("attachment token check timed out; retry the upload", true)
+        })?
+    }
+
     async fn upload_permit(&self) -> Result<OwnedSemaphorePermit, ApiError> {
         match timeout(
             UPLOAD_ADMISSION_WAIT,
@@ -1946,6 +1998,65 @@ impl Drop for PartialDirectory {
     }
 }
 
+fn refuse_text_token(line: u64, too_many: bool) -> ApiError {
+    tracing::warn!(
+        method = "attachment.add",
+        field = "file",
+        line,
+        "write.token_refused"
+    );
+    let msg = if too_many {
+        format!(
+            "Line {line} exceeds the limit of {MAX_TEXT_TOKEN_CANDIDATES} distinct \
+             token-like strings. Remove them and upload again."
+        )
+    } else {
+        format!("Line {line} holds an agent token. Remove the token and upload again.")
+    };
+    let d =
+        json!({"reason": "token_in_text", "field": "file", "kind": "agent_token", "line": line});
+    ApiError::with_details(ErrorCode::InvalidRequest, msg, Some(d), false)
+}
+
+#[derive(Default)]
+struct FileTokenScanner {
+    line: u64,
+    tail: Vec<u8>,
+    seen: HashSet<TokenDigest>,
+    found: Vec<(u64, TokenDigest)>,
+    overflow: Option<u64>,
+}
+
+impl FileTokenScanner {
+    fn push(&mut self, chunk: &[u8]) {
+        for (i, part) in chunk.split(|&b| b == b'\n').enumerate() {
+            if i > 0 {
+                self.line += 1;
+                self.tail.clear();
+            }
+            if self.overflow.is_some() {
+                continue;
+            }
+            self.tail.extend_from_slice(part);
+            for w in self.tail.windows(56) {
+                let is_b32 = |b: &u8| matches!(b.to_ascii_lowercase(), b'a'..=b'z' | b'2'..=b'7');
+                if w[..4].eq_ignore_ascii_case(b"bat_") && w[4..].iter().all(is_b32) {
+                    let lower = std::array::from_fn::<_, 56, _>(|k| w[k].to_ascii_lowercase());
+                    let digest = TokenDigest::new(Sha256::digest(lower).into());
+                    if self.seen.insert(digest) {
+                        if self.found.len() == MAX_TEXT_TOKEN_CANDIDATES {
+                            self.overflow = Some(self.line + 1);
+                            break;
+                        }
+                        self.found.push((self.line + 1, digest));
+                    }
+                }
+            }
+            self.tail.drain(..self.tail.len().saturating_sub(55));
+        }
+    }
+}
+
 /// A request body with an idle timeout and minimum average transfer rate.
 /// A client that stops or trickles bytes cannot hold a staging slot.
 struct IdleReader<'a> {
@@ -1955,6 +2066,7 @@ struct IdleReader<'a> {
     started: tokio::time::Instant,
     bytes_read: u64,
     stall: Pin<Box<tokio::time::Sleep>>,
+    scanner: FileTokenScanner,
 }
 
 impl<'a> IdleReader<'a> {
@@ -1970,6 +2082,7 @@ impl<'a> IdleReader<'a> {
             started: tokio::time::Instant::now(),
             bytes_read: 0,
             stall: Box::pin(tokio::time::sleep(idle)),
+            scanner: FileTokenScanner::default(),
         }
     }
 }
@@ -1985,6 +2098,7 @@ impl AsyncRead for IdleReader<'_> {
         match Pin::new(&mut *this.inner).poll_read(context, buffer) {
             Poll::Ready(result) => {
                 if result.is_ok() {
+                    this.scanner.push(&buffer.filled()[before..]);
                     let read = buffer.filled().len().saturating_sub(before);
                     this.bytes_read = this
                         .bytes_read

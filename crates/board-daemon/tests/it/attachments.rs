@@ -5707,3 +5707,85 @@ async fn upload_hands_if_board_to_store_on_move_after_admit() -> TestResult {
     assert_eq!(details["board_name"], "Moved Dst");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_text_token_concurrency_limit_split_and_expired() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let blobs: Arc<dyn BlobStore> =
+        Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (_home, normal, actor, item) = setup(Arc::clone(&blobs)).await?;
+    let store = normal.store();
+    let gate = Arc::new(super::retry::GateStore::around(Arc::clone(store)));
+    let limits = AttachmentLimits::new(1024 * 1024, 4 * 1024 * 1024)?;
+    let board =
+        Board::new(gate.clone(), meta()).with_attachments(blobs, BlobLock::default(), limits);
+    let svc = board.attachments().ok_or("att")?;
+    let put = |name: &str, len: usize| UploadRequest {
+        name: name.to_owned(),
+        content_type: Some("text/plain".to_owned()),
+        ..upload_request(item, len as u64)
+    };
+    let dur = Duration::from_secs(2);
+
+    gate.hold_next_token_lookup(true);
+    let look = format!("bat_{}\n", "a".repeat(52));
+    let mut b1 = Cursor::new(look.as_bytes());
+    let mut b2 = Cursor::new(b"ok\n".as_slice());
+    let (r1, r2) = tokio::join!(
+        svc.upload(put("a.txt", look.len()), &actor, None, &mut b1),
+        async {
+            timeout(Duration::from_secs(5), gate.missed.notified()).await?;
+            let fast = timeout(dur, svc.upload(put("b.txt", 3), &actor, None, &mut b2)).await;
+            gate.committed.notify_one();
+            TestResult::Ok(fast)
+        }
+    );
+    r1?;
+    r2??.map_err(|e| e.message)?;
+
+    let (b32, pad) = (b"abcdefghijklmnopqrstuvwxyz234567", "a".repeat(50));
+    let mut over = String::new();
+    for i in 0..1001 {
+        let (a, b) = (b32[i / 32] as char, b32[i % 32] as char);
+        let _ = std::fmt::Write::write_fmt(&mut over, format_args!("bat_{a}{b}{pad}\n"));
+    }
+    gate.hold_next_token_lookup(true);
+    let mut b_over = Cursor::new(over.as_bytes());
+    let err = timeout(
+        dur,
+        svc.upload(put("over.txt", over.len()), &actor, None, &mut b_over),
+    )
+    .await?
+    .err()
+    .ok_or("expected refusal")?;
+    assert!(gate.hold_next_token_lookup(false), "called store");
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(err.message.contains("1000"), "{}", err.message);
+    assert_eq!(err.details.ok_or("details")?["line"], 1001);
+
+    let ctx = board_store::WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    for (name, ttl, ch, want_err) in [
+        ("live-tok", None, "f", true),
+        ("exp-tok", Some(60), "e", false),
+    ] {
+        let tok = format!("bat_{}", ch.repeat(52));
+        let digest = board_core::TokenDigest::new(
+            <sha2::Sha256 as sha2::Digest>::digest(tok.as_bytes()).into(),
+        );
+        let new_agent = serde_json::from_value(json!({"name":name,"ttl_secs":ttl,"kind":"agent"}))?;
+        store.register_agent(&ctx, new_agent, digest).await?;
+        let (p1, p2) = tok.as_bytes().split_at(10);
+        let mut split = tokio::io::AsyncReadExt::chain(Cursor::new(p1), Cursor::new(p2));
+        let res = svc
+            .upload(put(name, tok.len()), &actor, None, &mut split)
+            .await;
+        assert_eq!(res.is_err(), want_err, "{name}");
+    }
+    Ok(())
+}

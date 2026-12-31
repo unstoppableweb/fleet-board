@@ -8605,7 +8605,7 @@ default is a later step.
     and a reader still sees the token. Placeholders (`bat_xxx`,
     `bat_<token>`, a bare `bat_`) and runs of 51 or 53 characters as written
     do not match. The refusal says how to post such text anyway: code spans and
-    quotes do not exempt it; break it (a space after `bat_`) or shorten it. Every token-shaped string is refused,
+    quotes do not exempt it; break it (a space after `bat_`) or shorten it. Every token-shaped string in general text is refused,
     live or not, so the error is no oracle for a token's validity.
   - **Normalization**, so a token is found as a reader reads it: HTML
     character references (numeric, and every named one, to its raw value;
@@ -8669,7 +8669,7 @@ default is a later step.
     and says what to do (remove the token; if it is real, rotate it). The
     path is a schema position (`description`, `questions[2].options[0].label`,
     `set_fields[3].key` for a map, by key order), never caller text. The error
-    and the log event `write.token_refused` (`method` and `field` only) hold
+    and the log event `write.token_refused` (`method` and `field`, plus `line` for file uploads) hold
     no part of the text or the token. A refused request is never stored
     under its idempotency key, so a resend is refused again.
   - **Not checked, and why.** Delivery channel specs (exec `argv`, `env` and
@@ -8679,10 +8679,16 @@ default is a later step.
     local harness. `repoint_fleet_channel`'s session is checked (field
     `session`): a token repoints its own fleet channel, and the store keeps
     that session as `pending_session` before the delivery worker checks it.
-    Attachment contents: they are binary or encoded, a scan of raw bytes
-    gives false confidence, the upload streams up to the
-    file cap, and contents never go into events, notifications, deliveries
-    or MCP results. A scan of `text/*` uploads is a low-priority follow-up.
+    Attachment contents: binary uploads are not scanned. The check reads
+    UTF-8 text. Uploads whose bytes sniff as text (`text/*` or
+    `application/json`, regardless of declared type) stream through a
+    whole-file check for `bat_` + 52 base32 characters matched by digest
+    against active rows in `agents.token_sha256` before the quota gate
+    (5 s time limit; timeout returns retryable `unavailable`); a match or
+    over 1,000 distinct candidates discards the staged file and returns
+    `token_in_text` (`field: "file"`, `kind: "agent_token"`, 1-based
+    `line`, never text). Up to 1,000 look-alikes, rotated and inactive
+    tokens pass.
     Text stored before the guard stays as it is; an edit that keeps such a
     token is refused like a new one, and methods with no stored text (a
     move with no message, a relation, a subscriber change) still work on
@@ -8693,8 +8699,8 @@ default is a later step.
   - **Named limits of the display reading.** The web display and the write
     guard agree on working tokens. Two differences are accepted: the guard
     refuses some texts that the display does not hide, and the display
-    hides some texts that the guard does not refuse. Attachment contents
-    are not scanned at write time (above).
+    hides some texts that the guard does not refuse. Binary and non-UTF-8
+    attachment contents are not scanned at write time (above).
   - **Count of stored tokens.** `boardd redact-tokens --count DB` counts
     the agent tokens in text stored before the guard, in a COPY of a
     database, and exits. This paragraph is its contract; the code and its

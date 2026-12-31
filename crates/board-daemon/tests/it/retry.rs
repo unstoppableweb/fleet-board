@@ -104,6 +104,10 @@ impl GateStore {
         self.ledger.fail_parent.store(true, Ordering::Release);
         self
     }
+
+    pub(super) fn hold_next_token_lookup(&self, armed: bool) -> bool {
+        self.auth_lookup_gate.swap(armed, Ordering::AcqRel)
+    }
 }
 
 #[async_trait::async_trait]

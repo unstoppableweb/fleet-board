@@ -20129,6 +20129,69 @@ async fn token_guard_refuses_every_stored_text_field() -> TestResult {
     h.finish().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_text_file_check_refuses_active_board_token() -> TestResult {
+    let h = Harness::start_with_attachments(1024 * 1024).await?;
+    let item = create_item(&h, "files").await?;
+    let admin = |body| h.rpc_as(false, None, body);
+    let (_, other) = admin(json!({"method":"register_agent","params":{"name":"other"}})).await?;
+    let other_tok = other["result"]["token"].as_str().ok_or("other token")?;
+    let other_id = other["result"]["agent"]["id"].as_str().ok_or("id")?;
+    let put = |n: &str, t: &str, b: Vec<u8>| {
+        upload_request(&item, n, t, Some(b.len() as u64), Full::new(Bytes::from(b)))
+    };
+
+    let head = h.board.store().head().await?;
+    let body = format!("first\nsecond\nkey={other_tok}\nfourth\n");
+    let res = h.uds(put("notes.txt", "text/plain", body.into())?).await?;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let refused: Value = serde_json::from_slice(&res.into_body().collect().await?.to_bytes())?;
+    assert_eq!(refused["error"]["details"]["reason"], "token_in_text");
+    assert_eq!(refused["error"]["details"]["field"], "file");
+    assert_eq!(refused["error"]["details"]["kind"], "agent_token");
+    assert_eq!(refused["error"]["details"]["line"], 3);
+    let msg = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("Remove the token and upload again"), "{msg}");
+    assert!(!msg.contains(other_tok), "reply echoed token");
+    assert_eq!(h.board.store().head().await?, head);
+
+    let big = format!("{}line\n{other_tok}\n", "a\n".repeat(140_000));
+    let yaml = format!("token: {other_tok}\n");
+    for (name, ty, body, line) in [
+        ("big.log", "text/plain", big, 140_002),
+        ("cfg.yaml", "application/x-yaml", yaml, 1),
+    ] {
+        let res = h.uds(put(name, ty, body.into())?).await?;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{name}");
+        let err: Value = serde_json::from_slice(&res.into_body().collect().await?.to_bytes())?;
+        assert_eq!(err["error"]["details"]["line"], line, "{name}");
+    }
+
+    let fake = format!("bat_{}", "a".repeat(52)).into_bytes();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(other_tok.as_bytes());
+    for (name, ty, bytes) in [
+        ("fake.txt", "text/plain", fake),
+        ("img.png", "image/png", png),
+    ] {
+        let res = h.uds(put(name, ty, bytes)?).await?;
+        assert_eq!(res.status(), StatusCode::OK, "{name}");
+    }
+
+    let (_, rot) =
+        admin(json!({"method":"rotate_agent_token","params":{"agent":other_id}})).await?;
+    let fresh = rot["result"]["token"].as_str().ok_or("fresh token")?;
+    let res = h
+        .uds(put("old.txt", "text/plain", other_tok.into())?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    admin(json!({"method":"disable_agent","params":{"agent":other_id}})).await?;
+    let res = h.uds(put("off.txt", "text/plain", fresh.into())?).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    h.finish().await
+}
+
 /// A JSON-RPC request for an `events/*` method.
 fn mcp_events(id: u64, method: &str, params: &Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
