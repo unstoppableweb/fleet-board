@@ -51,6 +51,11 @@ export interface AttachmentsEnv {
 
 /** Shows an upload's outcome: nothing when every file attached. */
 export function reportUpload(env: AttachmentsEnv, outcome: UploadOutcome, prefix = ""): void {
+  if (outcome.discarded !== undefined) {
+    const kept = outcome.attached.length ? `Attached ${outcome.attached.map((a) => a.name).join(", ")}.` : "";
+    const tail = outcome.discarded ? `${outcome.discarded} may still have been saved.` : kept ? "Discarded the rest." : "";
+    return kept || tail ? env.setNotice(`${prefix}${kept}${kept && tail ? " " : ""}${tail}`) : undefined;
+  }
   const first = outcome.failed[0];
   if (first === undefined) return;
   // A refusal the panel words itself (not a member, signed out) says it once.

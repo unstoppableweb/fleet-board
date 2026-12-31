@@ -168,7 +168,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content at most 170,254 B**: what a typical task open loads (the first load,
+- **Task content at most 170,798 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -183,8 +183,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 170,254 B
-  content cap (170,154 B measured, plus 100 B of room).
+  Count all other files against the 170,798 B
+  content cap (170,698 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -1733,8 +1733,8 @@ reply or resolve controls; an old comment (no `reply_to`) is a root.
   by id (`fetchAttachment`), since the file may be removed since then. A
   failure on that panel says "Posted the reply. …". Each panel
   decides the card again, and a panel that closes forgets its threads that
-  hold nothing (so their expansion starts again too). Because nothing is lost, a move, a close
-  or a session switch asks nothing; a reload or closing the tab warns
+  hold nothing (so their expansion starts again too). Because text drafts are kept, a move, a close
+  or a session switch asks only while files are uploading or owed on the open item (Discard drops them); a reload or closing the tab warns
   (`registerDraft("a reply", …, "unload")`, see "Unsaved drafts"). The
   comment box still asks, because it does not keep its draft.
   Linear lets the next reply start while one sends; here the box waits,

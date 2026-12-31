@@ -67,7 +67,7 @@ import { HiddenDialog, keepFocusOnChange, layerContains } from "../ui/layers";
 import { registerShortcut } from "../ui/shortcuts";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
-import { keptThreadUi, Meta, openComposer, releaseThreadUis, resumeReplies, REPLY_KEY, sendOwedFiles, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
+import { itemOwed, keptThreadUi, Meta, openComposer, releaseThreadUis, resumeReplies, REPLY_KEY, sendOwedFiles, ThreadEntry, trackFiles, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import { replaceAddress } from "../egress";
 import type { BoardController } from "../store/controller";
 
@@ -361,7 +361,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     window.removeEventListener("focus", refreshCrossBoard);
     document.removeEventListener("visibilitychange", refreshCrossBoard);
     controller.dispose();
-    attachEnv.setNotice(notice());
+    if (relocated) attachEnv.setNotice(notice());
   });
 
   void runLoad();
@@ -446,6 +446,13 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   /** Board slugs a move from this panel named (its answer may land before the dialog hears it). */
   const movedSlugs = new Map<string, string>();
   let relocated = false;
+  let discarded: string[] | null = null;
+  const itemKey = (): string => `${props.self ?? ""}\n${store.storeId ?? ""}\n${store.id ?? ""}\n`;
+  onCleanup(registerDraft("attachments", () => controller.uploadCount > 0 || (store.id !== null && itemOwed(itemKey())), "leave", () => {
+    discarded = [];
+    controller.cancelUploads();
+    if (store.id !== null) itemOwed(itemKey(), true);
+  }));
   createEffect(() => {
     const c = card();
     // Current only when both the board and the number match: an old number
@@ -566,7 +573,13 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     now,
     self: props.self,
     admin: () => props.admin?.() === true,
-    setNotice: (text) => (text && relocated ? navigation?.notify(text) : setNotice(text)),
+    setNotice: (text) => {
+      if (text && (relocated || discarded)) navigation?.notify(discarded ? (discarded.push(text), discarded.join(" ")) : text);
+      else {
+        discarded = null;
+        setNotice(text);
+      }
+    },
     handled: (error) => {
       if (isApiError(error) && error.code === "unauthorized") {
         props.onUnauthorized();
@@ -2032,6 +2045,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     if (text.trim() === "" || busy() || frozen() || !threadEnv.mayWrite() || commentBytes(text) > MAX_COMMENT_BYTES) return;
     const chosen = p.attach === undefined ? [] : files();
     const uploads = chosen.length === 0 ? undefined : commentUploads();
+    const keepFiles = uploads && trackFiles(uploads);
     let written: Awaited<ReturnType<ItemController["addComment"]>> | undefined;
     setNotes([]);
     // One idempotency key per draft: a retry of the same text after a lost answer replays the first
@@ -2041,6 +2055,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
       .write("add the comment", (value) => {
         setBusy(value);
         uploads?.setSending(value);
+        if (!value) keepFiles?.(true);
       }, async () => {
         // Comments only: the wire's `kind` stays for older clients, always `comment` from here.
         const result = await p.controller.addComment(text, "comment", key);
@@ -2048,7 +2063,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
         written = result;
         setBody("");
         setFiles([]);
-        if (uploads === undefined) return;
+        if (!uploads || !keepFiles?.()) return;
         uploads.owed.push({ reply: result.comment.id, board: p.props.boardId, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
         await sendOwedFiles(threadEnv, uploads);
       })

@@ -13,7 +13,7 @@
 import { createComputed, createEffect, createMemo, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
 import type { Agent, Comment, MentionOccurrence } from "../api/types";
 import { isMentionAt } from "../mentions";
-import { countEdits } from "../navGuard";
+import { countEdits, notifyDraftsChanged } from "../navGuard";
 import { newIdempotencyKey } from "../api/client";
 import { redactText } from "../safeLinks";
 import { errorReason, isNotMember, type UploadOutcome } from "../store/itemController";
@@ -28,7 +28,7 @@ import { addCommentFiles, CommentFiles, reportUpload } from "./Attachments";
 import { CommentSize, commentBytes, MAX_COMMENT_BYTES } from "./commentLimit";
 import { Markdown } from "./Markdown";
 import { LazyRichInput } from "./richInputLazy";
-import { Meta, openComposer, REPLY_KEY, resolveThread, type OwedFile, type ThreadEnv, type ThreadUi } from "./threadRoot";
+import { Meta, openComposer, REPLY_KEY, resolveThread, trackFiles, type OwedFile, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import "../ui/field.css";
 import "../styles/threads.css";
 
@@ -321,6 +321,7 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
     const text = ui.draft();
     if (text.trim() === "" || blocked() || ui.sending() || commentBytes(text) > MAX_COMMENT_BYTES) return;
     const chosen = env.attach === undefined ? [] : ui.files();
+    const keepFiles = chosen.length ? trackFiles(ui) : undefined;
     const key = ui.keys.for(text);
     // Shown at once (pending in the thread); the box closes, no new draft starts while it is in flight,
     // and a refusal brings the text back.
@@ -331,18 +332,19 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
       .write("reply", ui.setSending, async () => {
         const written = await env.controller.addReply(p.root, text, env.self(), key);
         ui.keys.settle(key);
-        if (chosen.length === 0 || env.attach === undefined) return;
+        if (!keepFiles?.()) return;
         ui.owed.push({ reply: written.id, board: env.controller.board, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
         await payOwed(env, ui);
       })
       .then((ok) => {
-        if (ok) return;
+        if (ok) return void keepFiles?.(true);
         // Refused: no ghost reply stays (the store dropped it); the text and files come back (no newer
         // draft can exist: the box stayed closed), and a retry of the same text reuses its key.
         ui.setDraft(text);
-        ui.setFiles(chosen);
+        if (keepFiles?.()) ui.setFiles(chosen);
         if (env.mayWrite()) open();
         else ui.setComposing(true);
+        keepFiles?.(true);
       });
   };
   return (
@@ -419,8 +421,9 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
  * owed to the reply (`ThreadUi.owed`), so the next panel sends them again or reports them, and a close
  * never loses a file with no word.
  */
-async function attachFiles(env: ThreadEnv, reply: string, board: string, files: readonly OwedFile[]): Promise<{ left: OwedFile[]; refusal?: UploadOutcome["failed"][number] }> {
+async function attachFiles(env: ThreadEnv, batch: ThreadUi["owed"][number]): Promise<{ left: OwedFile[]; refusal?: UploadOutcome["failed"][number] }> {
   const controller = env.controller;
+  const files = batch.files;
   const outcome: UploadOutcome = { attached: [], failed: [] };
   const missed: OwedFile[] = [];
   for (const [index, owed] of files.entries()) {
@@ -428,9 +431,15 @@ async function attachFiles(env: ThreadEnv, reply: string, board: string, files: 
     const file = owed.file;
     let one: UploadOutcome;
     try {
-      one = await controller.uploadAttachments([{ name: file.name, blob: file, key: owed.key }], reply, board);
+      one = await controller.uploadAttachments([{ name: file.name, blob: file, key: owed.key }], batch.reply, batch.board);
     } catch (error) {
       one = { attached: [], failed: [{ name: file.name, error }] };
+    }
+    outcome.attached.push(...one.attached);
+    if (!batch.files.length) {
+      outcome.discarded = one.discarded ?? "";
+      if (env.attach) reportUpload(env.attach, outcome, "Posted the comment. ");
+      return { left: [] };
     }
     const failure = one.failed[0];
     if (failure !== undefined) {
@@ -442,7 +451,6 @@ async function attachFiles(env: ThreadEnv, reply: string, board: string, files: 
       }
       missed.push(owed);
     }
-    outcome.attached.push(...one.attached);
     outcome.failed.push(...one.failed);
   }
   if (controller.isDisposed || env.frozen()) return { left: missed };
@@ -463,7 +471,8 @@ export async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
     if (owed.busy === true) continue;
     owed.busy = true;
     while (owed.files.length > 0 && !env.frozen() && !env.controller.isDisposed) {
-      const result = await attachFiles(env, owed.reply, owed.board, owed.files);
+      const result = await attachFiles(env, owed);
+      if (!ui.owed.includes(owed)) break;
       owed.files = result.left;
       if (result.refusal !== undefined) {
         owed.busy = false;
@@ -472,7 +481,10 @@ export async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
       }
     }
     owed.busy = false;
-    if (owed.files.length === 0) ui.owed.splice(ui.owed.indexOf(owed), 1);
+    if (owed.files.length === 0) {
+      ui.owed.splice(ui.owed.indexOf(owed), 1);
+      notifyDraftsChanged();
+    }
   }
 }
 

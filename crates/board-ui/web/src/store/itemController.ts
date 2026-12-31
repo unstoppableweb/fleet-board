@@ -45,6 +45,7 @@ export interface UploadFile {
 export interface UploadOutcome {
   attached: Attachment[];
   failed: Array<{ name: string; error: unknown }>;
+  discarded?: string;
 }
 
 export interface ItemControllerOptions {
@@ -364,6 +365,7 @@ export class ItemController {
   private readonly commentPage: number | undefined;
   private readonly historyPage: number | undefined;
   private uploading = 0;
+  private uploads?: AbortController;
   private failedLoad: unknown = null;
   private revalidation = false;
   private readonly requiresGrant: boolean;
@@ -430,6 +432,11 @@ export class ItemController {
   get attachmentsEnabled(): boolean { return this.transport !== undefined; }
   /** Files of this controller still uploading; draft watchers hear when it is back to 0. */
   get uploadCount(): number { return this.uploading; }
+  cancelUploads(): void {
+    const uploads = this.uploads;
+    this.uploads = undefined;
+    uploads?.abort("discard");
+  }
   get attachmentsLoading(): boolean { return this.attachmentsEpoch === this.epoch; }
 
   get isDisposed(): boolean { return this.disposed; }
@@ -465,6 +472,7 @@ export class ItemController {
     if (this.recoveryTimer !== null) this.clearTimer(this.recoveryTimer);
     this.recoveryTimer = null;
     this.abort.abort();
+    this.uploads?.abort();
     // A save waiting for the reload stops waiting (it then finds the item closed).
     this.reloadPending = false;
     this.settleReload();
@@ -923,23 +931,33 @@ export class ItemController {
     if (transport === undefined) throw new Error("this daemon does not take attachments");
     const id = this.requireId();
     const outcome: UploadOutcome = { attached: [], failed: [] };
+    const signal = (this.uploads ??= new AbortController()).signal;
     this.uploading += files.length;
+    notifyDraftsChanged();
     let stop: unknown;
     for (const file of files) {
       const timeline = this.timelineCount;
       try {
+        if (signal.reason === "discard") {
+          outcome.discarded ??= "";
+          continue;
+        }
         if (stop) throw stop;
         this.requireId(true);
         const result = await transport.upload(
           { item: id, name: file.name, if_board: board, comment, idempotency_key: file.key },
           file.blob,
-          this.abort.signal,
+          signal,
           () => { this.requireId(true); },
         );
         if (result.replayed) void this.fetchAttachment(result.attachment.id);
         else if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyOwnAttachment(result.attachment);
         outcome.attached.push(result.attachment);
       } catch (error) {
+        if (signal.reason === "discard") {
+          outcome.discarded ??= file.name;
+          continue;
+        }
         if (errorReason(error) === "board_mismatch" || (this.disposed && (this.store.card?.board_id ?? this.board) !== this.board && (error = new Error("the item moved")))) stop = error;
         outcome.failed.push({ name: file.name, error });
       } finally {
