@@ -510,7 +510,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     if (writeFrozen()) return Promise.resolve(false);
     const mark = props.membershipMark();
     setNotice(null);
-    uploadNotice = null;
+    if (!uploading()) uploadNotice = null;
     busy(true);
     const done = beginWrite();
     return run()
@@ -593,8 +593,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       } else {
         discarded = null;
         autoLeft = null;
-        uploadNotice = text && uploading() ? text : null;
-        setNotice(text);
+        uploadNotice = text ? (uploadNotice ? `${uploadNotice} ${text}` : text) : null;
+        setNotice(uploadNotice);
+        if (!uploading()) uploadNotice = null;
       }
     },
     handled: (error) => {

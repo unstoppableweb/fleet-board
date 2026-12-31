@@ -2307,6 +2307,46 @@ fn board_update_instruction_retry_stays_on_original_board() -> Result<()> {
 }
 
 #[test]
+fn board_update_instruction_first_call_targets_read_board_id() -> Result<()> {
+    let board = Board::new()?;
+    let original = prepare_instruction_edit(&board)?;
+    board.json(&["board", "create", "other"])?;
+    board.json_with_stdin(
+        &["board", "update", "other", "--instructions", "-"],
+        b"Other instructions.\n",
+    )?;
+    let other = board.json(&["board", "show", "other"])?;
+    assert_eq!(
+        other["board"]["instructions_version"],
+        original["board"]["instructions_version"]
+    );
+    let replacement = "Replacement.\n";
+    let out = replace_instructions_during_edit(
+        &board,
+        replacement,
+        vec![vec![
+            json!({"method":"update_board", "params":{"board":"web", "slug":"original"}})
+                .to_string(),
+            json!({"method":"release_board_alias", "params":{"board":"original", "alias":"web"}})
+                .to_string(),
+            json!({"method":"update_board", "params":{"board":"other", "slug":"web"}}).to_string(),
+        ]],
+        &[],
+        0,
+    )?;
+    let updated: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(updated["board"]["id"], original["board"]["id"]);
+    assert_eq!(updated["board"]["instructions"], replacement);
+    let current = board.json(&["board", "show", "web"])?;
+    assert_eq!(current["board"]["id"], other["board"]["id"]);
+    assert_eq!(
+        current["board"]["instructions"],
+        other["board"]["instructions"]
+    );
+    Ok(())
+}
+
+#[test]
 fn board_appearance_json_text_and_exit_codes() -> Result<()> {
     let board = Board::new()?;
     board.board()?;

@@ -1554,7 +1554,8 @@ async fn dispatch(
                     estimate_scale: estimate_scale.map(Into::into),
                     icon,
                     color,
-                    board,
+                    board: guarded_snapshot
+                        .map_or(board, |snapshot| BoardRef::Id(snapshot.board.id)),
                     slug,
                     name,
                     description,
@@ -1565,7 +1566,7 @@ async fn dispatch(
                     if_instructions_version: guarded_snapshot
                         .map(|snapshot| snapshot.board.instructions_version),
                 };
-                let (updated, retry_baseline) = if let Some(snapshot) = guarded_snapshot {
+                let (updated, retry_baseline) = if guarded_snapshot.is_some() {
                     match call_board_write::<UpdateBoardMethod>(client, params.clone(), appearance)
                         .await
                     {
@@ -1575,7 +1576,6 @@ async fn dispatch(
                                     details.get("reason").and_then(Value::as_str)
                                 }) == Some("instructions_version_mismatch") =>
                         {
-                            params.board = BoardRef::Id(snapshot.board.id);
                             let baseline = match error
                                 .details
                                 .as_ref()
