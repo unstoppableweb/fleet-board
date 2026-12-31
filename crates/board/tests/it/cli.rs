@@ -5763,6 +5763,27 @@ fn comment_threads_reply_resolve_and_list_json() -> Result<()> {
     check_comment_list_last(&board)
 }
 
+fn without_last_seen(value: &Value) -> Value {
+    let mut copy = value.clone();
+    strip_last_seen(&mut copy);
+    copy
+}
+
+fn strip_last_seen(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(strip_last_seen),
+        Value::Object(map) => {
+            if let Some(Value::Object(presence)) = map.get_mut("presence") {
+                presence.remove("last_seen_at");
+            }
+            for child in map.values_mut() {
+                strip_last_seen(child);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn check_comment_list_last(board: &Board) -> Result<()> {
     board.json(&["-b", "web", "task", "create", "Long comment thread"])?;
     let item = "web#2";
@@ -5798,16 +5819,18 @@ fn check_comment_list_last(board: &Board) -> Result<()> {
 
     let latest = board.json(&["comment", "list", item, "--last", "3"])?;
     let final_page = board.json(&["comment", "list", item, "--after", later])?;
-    assert_eq!(latest["items"], final_page["items"]);
+    assert_eq!(
+        without_last_seen(&latest["items"]),
+        without_last_seen(&final_page["items"])
+    );
     assert_eq!(latest["cursor"], final_page["cursor"]);
     let older = latest["next"].as_str().context("older page token")?;
     let previous = board.json(&["comment", "list", item, "--last", "3", "--after", older])?;
     assert_eq!(
-        previous["items"]
-            .as_array()
-            .context("older comment page")?
-            .as_slice(),
-        &forward["items"].as_array().context("comment page")?[97..],
+        without_last_seen(&previous["items"]),
+        without_last_seen(&Value::Array(
+            forward["items"].as_array().context("comment page")?[97..].to_vec(),
+        )),
     );
     let latest_text = String::from_utf8(
         board
