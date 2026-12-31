@@ -3323,3 +3323,40 @@ test("Discard during an upload stops later files and notes what already saved", 
   const stored = await rpc<{ items: { name: string }[] }>(state, "list_attachments", { item: item.id });
   expect(stored.items.map((a) => a.name)).toEqual(["first.txt"]);
 });
+
+test("a failed upload while leaving still names the file in a notice", async ({ page }) => {
+  const state = readState();
+  const boardA = await createBoard(state, "failed-upload-a");
+  const boardB = await createBoard(state, "failed-upload-b");
+  const { item } = await createTask(state, boardA, "Upload fails on leave");
+  await openItem(page, state, boardA, item.number);
+  await expect(itemPanel(page).getByTestId("attachments-section")).toBeVisible();
+  await page.getByRole("button", { name: new RegExp(`\\(${boardB}\\)`) }).click();
+  const otherBoard = page.locator(`a[href="#/b/${boardB}"]`).first();
+  await expect(otherBoard).toBeVisible();
+  let hold!: () => void;
+  let fail!: () => void;
+  const inFlight = new Promise<void>((r) => { hold = r; });
+  const release = new Promise<void>((r) => { fail = r; });
+  await page.route("**/api/v1/attachments", async (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    hold();
+    await release;
+    return route.fulfill({
+      status: 400,
+      contentType: "application/json",
+      body: JSON.stringify({ error: { code: "invalid_request", message: "too large" } }),
+    });
+  });
+  await itemPanel(page).getByTestId("attachment-input").setInputFiles([
+    { name: "report.txt", mimeType: "text/plain", buffer: Buffer.from("data") },
+  ]);
+  await inFlight;
+  await otherBoard.click();
+  const confirm = page.getByRole("dialog", { name: "Discard unsaved changes?" });
+  await expect(confirm.getByTestId("unsaved-sections")).toContainText("attachments");
+  fail();
+  await expect(itemPanel(page)).toHaveCount(0);
+  await expect(page).toHaveURL(new RegExp(`#/b/${boardB}$`));
+  await expect(page.getByRole("alert")).toContainText(`${boardA}#${item.number}: Could not attach report.txt`);
+});
