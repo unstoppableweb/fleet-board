@@ -1944,6 +1944,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         replayed: true,
         checkpoint: false,
         truncate_wal: false,
+        truncate_wal_deferred: false,
         revoked_agents: Vec::new(),
         deleted_board_grants: Vec::new(),
         generation: 0,
@@ -2001,6 +2002,7 @@ pub(crate) struct Mutation<'a> {
     pub(crate) checkpoint: bool,
     /// Set when the write removes stored content and needs a WAL truncate.
     pub(crate) truncate_wal: bool,
+    pub(crate) truncate_wal_deferred: bool,
     pub(crate) revoked_agents: Vec<AgentId>,
     pub(crate) deleted_board_grants: Vec<(AgentId, BoardId)>,
     /// Boards of the blockers each dependent had earlier in this write.

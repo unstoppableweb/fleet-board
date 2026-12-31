@@ -2795,7 +2795,7 @@ bump `version`. Deliberate exceptions:
 ```
 
 **Redaction marker**. An envelope carries `redacted: true` when a
-comment delete or a revision purge rewrote its stored payload (§5 "Comment
+comment delete or a comment-revision purge rewrote its stored payload (§5 "Comment
 deletes"; `events.redacted`, migration 0038). The field is absent on every
 other event. It marks each kind of rewrite in the same way: a comment
 snapshot, an event's mention `changes`, a waiting-on change whose
@@ -3094,7 +3094,7 @@ of every deleted item (below, "What an item or board delete clears").
   replay of an `add_comment` or `edit_comment` key answers the tombstone;
   the mention outcome flattened next to the comment (`mentioned`,
   `unresolved_mentions`, which keeps the raw names, `unresolved_omitted`,
-  `not_subscribed` and `mention_notices`) goes with it. A revision purge
+  `not_subscribed` and `mention_notices`) goes with it. A comment-revision purge
   does the same for each copy of an earlier text, and keeps the fields of a
   copy of the current text;
 - replaces the text of every inbox notice that references the comment with
@@ -3681,9 +3681,14 @@ table. The writer connection runs with `PRAGMA secure_delete=ON`, so freed
 pages are zeroed. That alone does not clear every old byte:
 a compaction step removes leftover bytes after a delete (below). After a
 commit with one of these acts (a comment, item or board delete, a comment
-or description-history purge, a standalone attachment delete, or a
-retention pass that removed idempotency or inbox rows), the writer runs
-`PRAGMA wal_checkpoint(TRUNCATE)` with a 100 ms busy limit. When a reader
+or description-history purge, a standalone attachment delete, delivery
+retention, or a retention pass that removed idempotency or inbox rows),
+the writer runs `PRAGMA wal_checkpoint(TRUNCATE)` with a 100 ms busy
+limit. Edits that trim old comment, description or wiki revisions past
+their cap and a replaced unread notice mark the truncate pending so the
+existing once-a-second retry clears the WAL; that old text can stay in
+the WAL file for about a second, or longer while a long read holds the
+WAL (named limit). When a reader
 holds the WAL past that limit, the truncate stays pending: the writer tries
 it again after a later commit and about once a second while idle (each try
 at most once a second, so steady reads do not slow every write), until it
@@ -3700,7 +3705,7 @@ that vacuum from finishing, the writer takes it over as pending work and
 removes the vacuum marker after it succeeds, with no restart.
 
 **The compaction after a delete.** A comment delete, an
-item or board delete and a revision purge record `meta.vacuum_pending` in
+item or board delete and a comment-revision purge record `meta.vacuum_pending` in
 their own write transaction. The writer runs the compaction when it is idle
 (no job waits) and at least 30 s after the first such write since the last
 compaction: `VACUUM`, which rewrites every table and index, then the verified
@@ -4509,7 +4514,7 @@ One database file `$BOARD_HOME/board.db`.
   transaction, with a `SAVEPOINT` per job so one job's failure rolls back
   only itself. After `COMMIT` it acks each job and publishes the batch's
   events in order. Under load this turns hundreds of small writes into a few
-  fsyncs. A comment delete and a revision purge **end the batch**:
+  fsyncs. A comment delete and a comment-revision purge **end the batch**:
   the writer commits, acks and publishes the jobs queued before them, then
   runs the delete or the purge alone in its own transaction. Otherwise an
   earlier job of the same batch (an edit of the same comment) would publish
@@ -4833,7 +4838,7 @@ One database file `$BOARD_HOME/board.db`.
     unique primary key and cascading foreign keys. It backfills root and
     reply authors and comment mentions. Each new comment maintains its
     participant rows in the same transaction; an edit, a delete and a
-    revision purge derive the thread's set again (§5 "Comment
+    comment-revision purge derive the thread's set again (§5 "Comment
     deletes"). Reply notices read this set
     and join current board membership, rather than scan the thread history.
     The migration preserves data, `store_id` and cursors. Its upgrade

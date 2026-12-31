@@ -15538,6 +15538,120 @@ async fn wal_truncates_after_permanent_removals() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn wal_truncates_after_revision_delivery_and_inbox_cleanup() -> TestResult {
+    use board_core::{MessageBody, MessageId, WikiPath, wiki::WikiLimits};
+    use board_store::{DeliveryOutcome, SendMessage};
+
+    let mut fx = ScopedReadFixture::new().await?;
+    let (s, c, wal) = (&fx.store, &mut fx.admin, fx.dir.path().join("board.db-wal"));
+    let board = scoped_fixture_board(s, c, "wr").await?;
+    let created = s.create_item(c, task_input(board, "T")?, None).await?;
+    let item = created.value.item.id;
+    let pre = Precondition::default();
+    until_counts(s, |c| !c.truncate_pending).await?;
+    let gen0 = s.redaction_generation();
+
+    let row = delivery_row(s, "wal-deliv", 71, 100).await?;
+    let outcome = DeliveryOutcome::Delivered;
+    s.finish_delivery(&row.claimed, outcome, Timestamp(200))
+        .await?;
+    let mut local = c.clone();
+    local.actor = ActorRef::LocalAdmin;
+    s.disable_agent(&local, row.agent).await?;
+    assert!(wal_has(&wal, "wal-deliv"));
+    s.maintain_deliveries(Timestamp(200 + 2 * 86_400_000))
+        .await?;
+    assert!(wal_cleared(&wal, "wal-deliv").await, "delivery");
+
+    for i in 0..21 {
+        let text = format!("wal-desc-trim-{i:02}");
+        let patch = ItemPatch {
+            description: Some(Description::parse(&text)?),
+            ..ItemPatch::default()
+        };
+        s.update_item(c, item, patch, pre).await?;
+    }
+    assert!(wal_has(&wal, "wal-desc-trim-20"), "burst defers truncate");
+    assert!(wal_cleared(&wal, "wal-desc-trim-00").await, "description");
+
+    let orig = CommentBody::parse("wal-cmt-orig")?;
+    let added = s
+        .add_comment(c, item, orig, CommentKind::Comment, None, pre)
+        .await?;
+    let cid = added.value.comment.id;
+    for i in 0..=board_core::limits::MAX_COMMENT_REVISIONS {
+        let text = format!("wal-cmt-edit-{i:02}");
+        let body = CommentBody::parse(&text)?;
+        s.edit_comment(c, cid, body, None).await?;
+    }
+    assert!(wal_cleared(&wal, "wal-cmt-orig").await, "comment");
+
+    let limits = WikiLimits::new(1024, 1, 4096, 10)?;
+    let path = WikiPath::parse("doc.md")?;
+    let created = s
+        .create_wiki_page(c, board, path, "wal-wiki-v1".into(), limits)
+        .await?;
+    let page = created.value.id;
+    s.update_wiki_page(c, board, page, 1, "v2".into(), limits)
+        .await?;
+    s.update_wiki_page(c, board, page, 2, "v3".into(), limits)
+        .await?;
+    assert!(wal_cleared(&wal, "wal-wiki-v1").await, "wiki");
+
+    let agent = c.actor.id().ok_or("agent")?;
+    let raw = Connection::open(fx.dir.path().join("board.db"))?;
+    raw.execute(
+        "INSERT INTO messages(id,recipient,kind,topic,created_at,data,body) VALUES(?,?,'notification','inbox_warning',1,'{}','wal-old-warn')",
+        params![MessageId::new().to_string(), agent.to_string()],
+    )?;
+    raw.execute(
+        "UPDATE agents SET unread_count=8000 WHERE id=?",
+        [agent.to_string()],
+    )?;
+    drop(raw);
+    assert!(wal_has(&wal, "wal-old-warn"));
+    let msg = SendMessage {
+        recipients: vec![agent],
+        subject: None,
+        body: MessageBody::parse("trigger")?,
+        reference: None,
+        urgent: false,
+    };
+    s.send_message(c, msg).await?;
+    s.maintain_deliveries(Timestamp(0)).await?;
+    assert!(wal_has(&wal, "wal-old-warn"), "superseded defers truncate");
+    assert!(wal_cleared(&wal, "wal-old-warn").await, "superseded");
+
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let p_rem = ItemPatch {
+        description: Some(Description::parse("wal-rem-wait")?),
+        ..ItemPatch::default()
+    };
+    s.update_item(c, item, p_rem, pre).await?;
+    let t0 = std::time::Instant::now();
+    assert!(wal_cleared(&wal, "wal-rem-wait").await, "remainder");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(900),
+        "waited full second: {:?}",
+        t0.elapsed()
+    );
+
+    let p_close = ItemPatch {
+        description: Some(Description::parse("wal-close-flush")?),
+        ..ItemPatch::default()
+    };
+    s.update_item(c, item, p_close, pre).await?;
+    assert!(wal_has(&wal, "wal-close-flush"), "pending before close");
+    assert_eq!(s.redaction_generation(), gen0);
+    let idle = Connection::open(fx.dir.path().join("board.db"))?;
+    idle.execute_batch("SELECT 1 FROM meta LIMIT 1;")?;
+    fx.store.close().await?;
+    assert!(!wal_has(&wal, "wal-close-flush"), "flushed on close");
+    drop(idle);
+    Ok(())
+}
+
 /// Security boundary: a truncate that a reader kept from finishing
 /// is not lost when boardd restarts. An external reader holds the WAL across
 /// the delete, the close and the next open; once it ends, the next store
