@@ -2146,7 +2146,7 @@ fn replace_instructions_during_edit(
     fs::write(&path, replacement)?;
     let _proxy = TestProxy::start(
         board.home.path(),
-        ProxyMode::ChangeInstructions(Arc::new(side_updates), Arc::new(AtomicUsize::new(0))),
+        ProxyMode::ChangeInstructions(Arc::new(side_updates), Arc::new(AtomicUsize::new(0)), false),
     )?;
     let mut args = vec![
         "--json",
@@ -2343,6 +2343,31 @@ fn board_update_instruction_first_call_targets_read_board_id() -> Result<()> {
         current["board"]["instructions"],
         other["board"]["instructions"]
     );
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("path")?;
+    let cmd = ["--json", "board", "update", "web", "--instructions", file];
+    let fail = TestProxy::start(
+        board.home.path(),
+        ProxyMode::ChangeInstructions(Arc::new(Vec::new()), Arc::new(AtomicUsize::new(0)), false),
+    )?;
+    let err: Value = serde_json::from_slice(&board.output(&cmd, 1)?.stderr)?;
+    assert_eq!(err["error"]["code"], "unavailable");
+    drop(fail);
+    let shown = board.json(&["board", "show", "web"])?;
+    assert_eq!(shown["board"]["instructions"], "Other instructions.\n");
+    let move_back = vec![vec![
+        r#"{"method":"update_board","params":{"board":"web","slug":"other2"}}"#.into(),
+        r#"{"method":"release_board_alias","params":{"board":"other2","alias":"web"}}"#.into(),
+        r#"{"method":"update_board","params":{"board":"original","slug":"web"}}"#.into(),
+    ]];
+    let _old = TestProxy::start(
+        board.home.path(),
+        ProxyMode::ChangeInstructions(Arc::new(move_back), Arc::new(AtomicUsize::new(0)), true),
+    )?;
+    let old_out: Value = serde_json::from_slice(&board.output(&cmd, 0)?.stdout)?;
+    assert_eq!(old_out["board"]["id"], other["board"]["id"]);
+    let web = board.json(&["board", "show", "web"])?;
+    assert_eq!(web["board"]["id"], original["board"]["id"]);
     Ok(())
 }
 
@@ -9319,7 +9344,7 @@ enum ProxyMode {
     /// counter holds the state (0, 1 after the first, 2 after the second).
     ChangeLabelsMidScan(Arc<Vec<String>>, Arc<AtomicUsize>),
     /// Runs each batch of side RPCs before forwarding the corresponding `update_board`.
-    ChangeInstructions(Arc<Vec<Vec<String>>>, Arc<AtomicUsize>),
+    ChangeInstructions(Arc<Vec<Vec<String>>>, Arc<AtomicUsize>, bool),
 }
 
 /// The state of `ProxyMode::ResetFirstEvents`: the cursor of its reset
@@ -9906,13 +9931,24 @@ fn proxy(
                         side_rpc(upstream, &head, rpc)?;
                     }
                 }
-                ProxyMode::ChangeInstructions(batches, seen) if method == Some("update_board") => {
+                ProxyMode::ChangeInstructions(batches, seen, _)
+                    if method == Some("update_board") =>
+                {
                     let at = seen.fetch_add(1, Ordering::SeqCst);
                     if let Some(batch) = batches.get(at) {
                         for rpc in batch {
                             side_rpc(upstream, &head, rpc)?;
                         }
                     }
+                }
+                ProxyMode::ChangeInstructions(batches, _, _)
+                    if batches.is_empty() && method == Some("get_board") =>
+                {
+                    return reply_with(
+                        &mut client,
+                        b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n",
+                        br#"{"ok":false,"error":{"code":"unavailable","message":"busy","retryable":true}}"#,
+                    );
                 }
                 _ => {}
             }
@@ -9965,6 +10001,9 @@ fn proxy(
         ProxyMode::NoActivityFilters(hellos) => (hellos.fetch_add(1, Ordering::SeqCst) > 0)
             .then_some(board_protocol::feature::ACTIVITY_FILTERS),
         ProxyMode::HostedActivity(_) => Some(board_protocol::feature::ACTIVITY_FILTERS),
+        ProxyMode::ChangeInstructions(_, _, true) => {
+            Some(board_protocol::feature::BOARD_INSTRUCTIONS_EDIT)
+        }
         ProxyMode::MilestoneWriteError(..)
         | ProxyMode::FutureField
         | ProxyMode::BrokenParseFilter(_)
@@ -9978,7 +10017,7 @@ fn proxy(
         | ProxyMode::CutReadReplies(_)
         | ProxyMode::ChangeCatalog(..)
         | ProxyMode::ChangeLabelsMidScan(..)
-        | ProxyMode::ChangeInstructions(..)
+        | ProxyMode::ChangeInstructions(_, _, false)
         | ProxyMode::UploadWithoutReply => None,
     };
     if let (Some(removed), Some(features)) =

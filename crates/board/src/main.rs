@@ -1533,12 +1533,16 @@ async fn dispatch(
                 }
                 let current = if replacement.is_some() {
                     // A keyed retry can replay even after its board ref stops resolving.
-                    client
+                    match client
                         .call::<GetBoardMethod>(GetBoardParams {
                             board: board.clone(),
                         })
                         .await
-                        .ok()
+                    {
+                        Ok(info) => Some(info),
+                        Err(_) if app.idempotency_key.is_some() => None,
+                        Err(error) => return Err(error.into()),
+                    }
                 } else {
                     None
                 };
@@ -1554,7 +1558,9 @@ async fn dispatch(
                     estimate_scale: estimate_scale.map(Into::into),
                     icon,
                     color,
-                    board: guarded_snapshot
+                    board: current
+                        .as_ref()
+                        .filter(|_| app.idempotency_key.is_none())
                         .map_or(board, |snapshot| BoardRef::Id(snapshot.board.id)),
                     slug,
                     name,
