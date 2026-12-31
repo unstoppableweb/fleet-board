@@ -136,12 +136,22 @@ printf '%s\n' "$2" "$3" "$4" > "$1.args"
         format!("delivery-test\n{}\nsession_123\n", payload.unread)
     );
     let env = tokio::fs::read_to_string(format!("{}.env", output.display())).await?;
+    assert!(
+        env.lines().any(|line| line == "FLEET_NO_START=1"),
+        "missing FLEET_NO_START=1 in {env:?}"
+    );
     for line in env.lines() {
         let name = line.split('=').next().ok_or("env name")?;
         assert!(
             matches!(
                 name,
-                "HOME" | "PATH" | "PWD" | "SHLVL" | "_" | "__CF_USER_TEXT_ENCODING"
+                "FLEET_NO_START"
+                    | "HOME"
+                    | "PATH"
+                    | "PWD"
+                    | "SHLVL"
+                    | "_"
+                    | "__CF_USER_TEXT_ENCODING"
             ),
             "unexpected env name {name}"
         );

@@ -7840,7 +7840,8 @@ pending | retrying → cancelled
   Only an older CLI's exit 2 with `unexpected argument '--no-start' found`
   repeats that command without the flag. Only then can a session command
   restart fleetd between the status check and the job deadline.
-  Use a `fleet` channel. An `exec` channel that runs `fleet` skips the check and can start fleetd without `--no-start`.
+  Use a `fleet` channel. Each `exec` delivery sets `FLEET_NO_START=1`, so an
+  `exec` channel that relied on starting fleetd from the board no longer does.
 - **Failure reasons**. Each failed attempt has a reason:
   `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
   program did not start), `maybe_started` (it may have started and the same
