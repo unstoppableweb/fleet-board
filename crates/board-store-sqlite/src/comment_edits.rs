@@ -266,7 +266,7 @@ pub(crate) fn delete(m: &mut Mutation<'_>, id: CommentId) -> Result<CommentDelet
         text: DELETED_COMMENT_TEXT,
     };
     let redacted_seqs = redact_events(m.conn, item.card.id, &redaction)?;
-    redact_keyed_results(m.conn, &redaction, Some(&tombstone))?;
+    redact_keyed_results(m.conn, &source_id, |v| redaction.apply(v, Some(&tombstone)))?;
     redact_notices(m.conn, &redaction)?;
     // A wait-clear notice to the asker references the event, not the
     // comment, and copies the structured answers.
@@ -369,7 +369,7 @@ pub(crate) fn purge_revisions(m: &mut Mutation<'_>, id: CommentId) -> Result<u64
         0
     } else {
         redact_events(m.conn, item.card.id, &redaction)?.len()
-            + redact_keyed_results(m.conn, &redaction, None)?
+            + redact_keyed_results(m.conn, &source_id, |v| redaction.apply(v, None))?
             + redact_notices(m.conn, &redaction)?
     };
     if comment.revision > 0 {
@@ -396,18 +396,7 @@ pub(crate) fn purge_revisions(m: &mut Mutation<'_>, id: CommentId) -> Result<u64
     Ok(purged)
 }
 
-/// Fields next to a comment object, in a keyed result or an event payload,
-/// that come from the comment's text: `MentionOutcome`, flattened into
-/// `CommentAdded` and `CommentEdited` results, and the mention `changes` of
-/// `comment_added` and `comment_edited`.
-const TEXT_DERIVED_SIBLINGS: &[&str] = &[
-    "mentioned",
-    "unresolved_mentions",
-    "unresolved_omitted",
-    "not_subscribed",
-    "mention_notices",
-    "changes",
-];
+use board_store::TEXT_DERIVED_SIBLINGS;
 
 /// Replaces a non-empty `answers` list on a waiting-on event change with an
 /// empty list. Keeping the key present preserves the answered state while
@@ -775,17 +764,17 @@ fn redact_notice_copies(
 /// Rewrites the stored idempotency results that hold the comment, so a
 /// replay of their key answers the tombstone (or the current text), never
 /// the removed text. The ledger keeps at most 7 days of keys.
-fn redact_keyed_results(
+pub(crate) fn redact_keyed_results(
     conn: &Connection,
-    redaction: &Redaction<'_>,
-    replacement: Option<&Value>,
+    needle: &str,
+    mut edit: impl FnMut(&mut Value) -> bool,
 ) -> Result<usize> {
     let rows = {
         let mut statement = conn
             .prepare_cached("SELECT agent,key,result FROM idempotency WHERE instr(result,?)>0")
             .map_err(db::error)?;
         statement
-            .query_map([redaction.id], |row| {
+            .query_map([needle], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -799,7 +788,7 @@ fn redact_keyed_results(
     let mut changed = 0;
     for (agent, key, result) in rows {
         let mut value: Value = db::decode(&result)?;
-        if redaction.apply(&mut value, replacement) {
+        if edit(crate::hosted::payload(&mut value)) {
             conn.prepare_cached("UPDATE idempotency SET result=? WHERE agent=? AND key=?")
                 .map_err(db::error)?
                 .execute(params![db::encode(&value)?, agent, key])

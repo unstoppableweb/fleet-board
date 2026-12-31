@@ -1576,6 +1576,51 @@ pub async fn description_revisions_contract(store: Arc<dyn Store>) -> CaseResult
         store.get_description_revision(item.id, 23).await,
         Err(StoreError::NotFound { .. })
     ));
+
+    let (s, b, a) = (store.as_ref(), board.board.id, &author_ctx);
+    let (empty, pre) = (
+        board_core::MentionOutcome::default(),
+        Precondition::default(),
+    );
+    let mut keys = Vec::new();
+    for (n, d) in [(50_u8, "a @miss_a"), (51, "b @miss_b"), (52, "c @miss_c")] {
+        let fp = board_core::Fingerprint::from_bytes([n; 32]);
+        let ctx =
+            context_with_idempotency(s, n.into(), &format!("dk-{n}"), "create_item", fp).await?;
+        let mut inp = item_input(b, None, &format!("K{n}"), Position::Bottom, None, None)?;
+        inp.description = board_core::Description::parse(d)?;
+        let out = s.create_item(&ctx, inp.clone(), None).await?.value;
+        assert_eq!(out.mentions.unresolved_mentions.len(), 1);
+        keys.push((ctx, inp, out.item.id));
+    }
+    let u_fp = board_core::Fingerprint::from_bytes([53; 32]);
+    let u_ctx = context_with_idempotency(s, 53, "dk-u", "update_item", u_fp).await?;
+    let u_patch = ItemPatch {
+        description: Some(board_core::Description::parse("u @miss_u")?),
+        ..ItemPatch::default()
+    };
+    let u_out = s
+        .update_item(&u_ctx, keys[0].2, u_patch.clone(), pre)
+        .await?
+        .value;
+    assert_eq!(u_out.mentions.unresolved_mentions.len(), 1);
+
+    s.purge_description_revisions(a, keys[0].2).await?;
+    let c0 = s.create_item(&keys[0].0, keys[0].1.clone(), None).await?;
+    assert!(c0.replayed && c0.value.mentions == empty);
+    let u0 = s.update_item(&u_ctx, keys[0].2, u_patch, pre).await?;
+    assert!(u0.replayed && u0.value.mentions == empty);
+
+    let single = s.purge_description_revisions(a, keys[1].2).await?;
+    assert_eq!(single.events.len(), 1);
+    let c1 = s.create_item(&keys[1].0, keys[1].1.clone(), None).await?;
+    assert!(c1.replayed && c1.value.mentions == empty);
+    let again = s.purge_description_revisions(a, keys[1].2).await?;
+    assert_eq!(again.events.len(), 0);
+
+    s.delete_item(a, keys[2].2, false, false, pre).await?;
+    let c2 = s.create_item(&keys[2].0, keys[2].1.clone(), None).await?;
+    assert!(c2.replayed && c2.value.mentions == empty);
     Ok(())
 }
 
