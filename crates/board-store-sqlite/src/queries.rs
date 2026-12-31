@@ -370,7 +370,7 @@ pub(crate) fn token<T: DeserializeOwned>(page: &PageRequest) -> Result<Option<T>
     PageRequest::new(Some(page.limit), page.after.clone()).map_err(db::invalid)?;
     page.after
         .as_ref()
-        .map(|t| serde_json::from_str(&t.0).map_err(db::invalid))
+        .map(|t| t.decode_json().map_err(db::invalid))
         .transpose()
 }
 /// The page token of a newest-first list. It is an object, and a forward

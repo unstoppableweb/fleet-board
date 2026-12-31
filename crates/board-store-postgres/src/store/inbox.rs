@@ -145,8 +145,7 @@ pub(super) fn list(
     let sender_text = filter.sender.map(|s| s.to_string());
     let (keyset_at, keyset_id): (Option<i64>, Option<String>) = if let Some(ref after) = page.after
     {
-        let (r, at, id): (AgentId, i64, MessageId) =
-            serde_json::from_str(&after.0).map_err(invalid)?;
+        let (r, at, id): (AgentId, i64, MessageId) = after.decode_json()?;
         if r != agent {
             return Err(StoreError::Invalid(
                 "page token belongs to a different inbox".into(),
