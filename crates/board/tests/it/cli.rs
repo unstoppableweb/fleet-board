@@ -5763,6 +5763,24 @@ fn comment_threads_reply_resolve_and_list_json() -> Result<()> {
     check_comment_list_last(&board)
 }
 
+fn normalize_comment_last_seen(items: &Value) -> Result<Value> {
+    let mut copy = items.clone();
+    for comment in copy.as_array_mut().context("comment page")? {
+        let presence = comment
+            .get_mut("author")
+            .and_then(|author| author.get_mut("presence"))
+            .and_then(Value::as_object_mut)
+            .context("comment author presence")?;
+        let seen = presence
+            .get("last_seen_at")
+            .and_then(Value::as_i64)
+            .context("comment author presence.last_seen_at")?;
+        assert_eq!(seen % 60_000, 0, "last_seen_at not minute-rounded: {seen}");
+        presence.insert("last_seen_at".into(), json!(0));
+    }
+    Ok(copy)
+}
+
 fn check_comment_list_last(board: &Board) -> Result<()> {
     board.json(&["-b", "web", "task", "create", "Long comment thread"])?;
     let item = "web#2";
@@ -5798,16 +5816,18 @@ fn check_comment_list_last(board: &Board) -> Result<()> {
 
     let latest = board.json(&["comment", "list", item, "--last", "3"])?;
     let final_page = board.json(&["comment", "list", item, "--after", later])?;
-    assert_eq!(latest["items"], final_page["items"]);
+    assert_eq!(
+        normalize_comment_last_seen(&latest["items"])?,
+        normalize_comment_last_seen(&final_page["items"])?
+    );
     assert_eq!(latest["cursor"], final_page["cursor"]);
     let older = latest["next"].as_str().context("older page token")?;
     let previous = board.json(&["comment", "list", item, "--last", "3", "--after", older])?;
     assert_eq!(
-        previous["items"]
-            .as_array()
-            .context("older comment page")?
-            .as_slice(),
-        &forward["items"].as_array().context("comment page")?[97..],
+        normalize_comment_last_seen(&previous["items"])?,
+        normalize_comment_last_seen(&Value::Array(
+            forward["items"].as_array().context("comment page")?[97..].to_vec(),
+        ))?,
     );
     let latest_text = String::from_utf8(
         board
@@ -9368,6 +9388,25 @@ struct TestProxy {
     uploaded: Arc<AtomicUsize>,
 }
 
+fn is_port_refused(address: std::net::SocketAddr) -> bool {
+    matches!(
+        std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+fn refused_loopback_addr() -> Result<std::net::SocketAddr> {
+    // Unassigned privileged loopback ports stay outside the ephemeral range,
+    // so parallel tests binding `127.0.0.1:0` cannot claim them.
+    for port in [4, 6, 1] {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if is_port_refused(address) {
+            return Ok(address);
+        }
+    }
+    bail!("no refused loopback attachment port available")
+}
+
 impl TestProxy {
     /// Number of bytes in the upload the daemon accepted.
     fn uploaded_bytes(&self) -> usize {
@@ -9433,12 +9472,8 @@ impl TestProxy {
             }
             _ => None,
         };
-        // A port that nothing listens on: std has no bound socket that refuses
-        // (a listening one accepts), so `start` checks below that it is refused.
         let refused = if matches!(mode, ProxyMode::RefuseAttachments) {
-            let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let address = closed.local_addr()?;
-            drop(closed);
+            let address = refused_loopback_addr()?;
             info["http_url"] = json!(format!("http://{address}"));
             Some(address)
         } else {
@@ -9490,10 +9525,7 @@ impl TestProxy {
             uploaded,
         };
         if let Some(address) = refused
-            && !matches!(
-                std::net::TcpStream::connect(address),
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
-            )
+            && !is_port_refused(address)
         {
             bail!("the attachment port {address} is not refused");
         }
