@@ -7653,6 +7653,9 @@ async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResul
             invalid_page = Some(response);
         }
     }
+    let (member, member_token) = h.fixture_agent("board-reader").await?;
+    h.fixture_membership("add_member", "z-granted", &member)
+        .await?;
     for (slug, board_id, item_id) in &boards {
         let slug = *slug;
         if slug == "z-granted" {
@@ -7694,8 +7697,27 @@ async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResul
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(denied, missing[1]);
     }
-    let listed = ok(json!({"method":"list_boards","params":{}})).await?;
+    let rename = json!({"board":"z-granted","slug":"z-renamed"});
+    h.fixture_rpc("update_board", rename).await?;
+    for board in [granted_board, "z-granted"] {
+        let request = json!({"method":"get_board","params":{"board":board}});
+        let (status, denied) = run(request.clone()).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{board}");
+        assert_eq!(denied, missing[0]);
+        let (status, result) = h.rpc_as(true, Some(&member_token), request).await?;
+        assert_eq!(status, StatusCode::OK, "{board}");
+        assert_eq!(result["result"]["board"]["slug"], "z-renamed");
+    }
+    let list = json!({"method":"list_boards","params":{}});
+    let listed = ok(list.clone()).await?;
     assert_eq!(listed["result"]["items"], json!([]));
+    let listed = h.fixture_ok(Some(&member_token), list).await?;
+    let items = listed["result"]["items"]
+        .as_array()
+        .ok_or("missing boards")?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], granted_board);
+    assert_eq!(items[0]["slug"], "z-renamed");
 
     h.fixture_ok(
         None,
