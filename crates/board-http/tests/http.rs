@@ -18580,8 +18580,24 @@ async fn mcp_task_wait_reads_again_after_a_budget_stop() -> TestResult {
         .rpc(json!({"method":"move_item","params":{"item":item,"to":{"status":"Done"}}}))
         .await?;
     assert_eq!(code, StatusCode::OK, "move_item failed");
-    // Let the read meet its deadline at least once while the permits are held.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Wait for a budgeted read to reach its permit deadline while the permits
+    // are held, then release them during the backoff sleep so no in-flight read
+    // wakes with an almost-spent deadline.
+    until("the wait's read waited for a query permit again", || {
+        std::future::ready(Ok(board_store_sqlite::test_support::query_permit_users(
+            &h.sqlite,
+        ) > 1))
+    })
+    .await?;
+    until(
+        "the wait's budgeted read stopped while permits were held",
+        || {
+            std::future::ready(Ok(board_store_sqlite::test_support::query_permit_users(
+                &h.sqlite,
+            ) == 1))
+        },
+    )
+    .await?;
     assert!(
         !waiting.is_finished(),
         "the wait ended while every read was busy"
