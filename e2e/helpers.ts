@@ -209,8 +209,11 @@ export async function dragCard(page: Page, reference: string, targetName: string
  * join it; a group that forms later needs another call.
  */
 export async function openFeedGroups(page: Page): Promise<void> {
-  await expect(page.locator('[data-testid="feed"]').first()).toBeVisible();
-  const closed = page.locator('[data-testid="feed-group-toggle"][aria-expanded="false"]');
+  const feed = page.locator('[data-testid="feed"]').first();
+  await expect(feed).toBeVisible();
+  // Comments can render before `item_history` arrives; wait for a history row or group.
+  await expect(feed.locator('[data-testid="history-entry"], [data-testid="feed-group"]').first()).toBeVisible();
+  const closed = feed.locator('[data-testid="feed-group-toggle"][aria-expanded="false"]');
   for (let tries = 0; tries < 50 && (await closed.count()) > 0; tries += 1) await closed.first().click();
 }
 
