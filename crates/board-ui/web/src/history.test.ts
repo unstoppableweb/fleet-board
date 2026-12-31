@@ -292,7 +292,7 @@ describe("describeEvent without changes (events before the history phase)", () =
     expect(describedText(described)).toEqual(["commented"]);
     expect(described.comment?.id).toBe("cmt_1");
     expect(text("item_deleted", { item_id: "tsk_1" })).toEqual(["deleted it"]);
-    expect(text("description_revisions_purged", {})).toEqual(["purged older description revisions"]);
+    expect(text("description_revisions_purged", {})).toEqual(["purged description history"]);
     expect(text("dependency_added", {})).toEqual(["dependency added"]);
   });
 });

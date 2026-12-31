@@ -432,7 +432,7 @@ fn vacuum_within(
                     stops,
                     "sqlite.compaction.over_budget_repeated: the VACUUM did not finish \
                      several times in a row and stopped at its time budget, so old bytes of deleted text stay in free \
-                     pages; the writer keeps trying with back-off, and a VACUUM of the store \
+                     pages; the writer stops trying until the next start, and a VACUUM of the store \
                      while boardd is stopped removes them"
                 );
                 hooks.over_budget_warned();

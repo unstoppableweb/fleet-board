@@ -2146,6 +2146,10 @@ impl CompactionHooks {
     }
 }
 
+/// After this many budget stops without a finished `VACUUM`, the writer stops
+/// retrying compaction until the next start.
+const WRITER_MAX_BUDGET_STOPS: u64 = 3;
+
 impl Compaction {
     fn now(&self) -> Instant {
         Instant::now() + self.hooks.clock()
@@ -2159,8 +2163,12 @@ impl Compaction {
         self.hooks.pending.store(true, Ordering::Relaxed);
     }
 
-    /// How long until a compaction is due; `None` when no marker waits.
+    /// How long until a compaction is due; `None` when no marker waits or
+    /// after [`WRITER_MAX_BUDGET_STOPS`] budget stops.
     fn due_in(&self) -> Option<Duration> {
+        if self.hooks.budget_stops.load(Ordering::Relaxed) >= WRITER_MAX_BUDGET_STOPS {
+            return None;
+        }
         let interval = COMPACTION_INTERVAL * 2_u32.pow(self.failures.min(COMPACTION_BACKOFF_STEPS));
         self.since
             .map(|since| (since + interval).saturating_duration_since(self.now()))
