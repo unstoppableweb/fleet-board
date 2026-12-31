@@ -8,7 +8,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -853,6 +853,16 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         .as_str()
         .context("item id")?
         .to_owned();
+    // Hold post-revocation stream reconnects until `rotate-token` finishes
+    // saving the new token file, so the test exercises the credential retry
+    // without racing the 80 ms reread window against disk fsync (ADR 0002).
+    let seen = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Release(Arc::clone(&gate));
+    relay_event_streams(
+        home.path(),
+        StreamAction::HoldAfter(2, Arc::clone(&seen), gate),
+    )?;
     let mut mcp = home.mcp(Some("alice"))?;
     let pending1 = mcp.send(
         "tools/call",
@@ -873,6 +883,7 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         thread::sleep(Duration::from_millis(20));
     }
     home.ok(Some("alice"), &["agent", "rotate-token"])?;
+    drop(release);
     let mut pending = vec![pending1, pending2];
     while !pending.is_empty() {
         let line = mcp
@@ -893,11 +904,26 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
             );
         }
     }
+    assert!(
+        seen.load(Ordering::SeqCst) >= 6,
+        "both waits must reconnect after revocation and re-subscribe with the rotated token"
+    );
     Ok(())
+}
+
+struct Release(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let mut open = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *open = true;
+        self.0.1.notify_all();
+    }
 }
 
 enum StreamAction {
     Observe(String, mpsc::Sender<()>),
+    HoldAfter(usize, Arc<AtomicUsize>, Arc<(Mutex<bool>, Condvar)>),
 }
 
 fn relay_event_streams(home: &Path, action: StreamAction) -> Result<()> {
@@ -924,21 +950,39 @@ fn relay_until_close(
     let Some((mut head, body)) = read_http(&mut BufReader::new(&client))? else {
         return Ok(());
     };
-    let release = head
+    let mut arrived = None;
+    let mut hold = None;
+    if let Some(line) = head
         .lines()
         .next()
         .filter(|line| line.starts_with("GET ") && line.contains(board_protocol::PATH_EVENTS))
-        .and_then(|line| {
-            let mut action = action.lock().unwrap_or_else(PoisonError::into_inner);
-            action.take_if(|StreamAction::Observe(board, _)| {
-                line.contains(&format!("?board={board}&"))
-            })
-        });
+    {
+        let mut guard = action.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(StreamAction::Observe(board, _)) if line.contains(&format!("?board={board}&")) => {
+                if let Some(StreamAction::Observe(_, tx)) = guard.take() {
+                    arrived = Some(tx);
+                }
+            }
+            Some(StreamAction::HoldAfter(pass, seen, gate))
+                if seen.fetch_add(1, Ordering::SeqCst) >= *pass =>
+            {
+                hold = Some(Arc::clone(gate));
+            }
+            _ => {}
+        }
+    }
+    if let Some(gate) = hold {
+        let mut open = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*open {
+            open = gate.1.wait(open).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
     head.insert_str(head.len() - 2, "connection: close\r\n");
     let mut daemon = UnixStream::connect(upstream)?;
     daemon.write_all(head.as_bytes())?;
     daemon.write_all(&body)?;
-    if let Some(StreamAction::Observe(_, arrived)) = release {
+    if let Some(arrived) = arrived {
         arrived.send(())?;
     }
     std::io::copy(&mut daemon, &mut client)?;
