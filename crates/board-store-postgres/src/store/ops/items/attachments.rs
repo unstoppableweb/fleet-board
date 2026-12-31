@@ -168,10 +168,14 @@ pub(in crate::store) fn admission(
     let card = load(c, item, "item")?.card;
     let row = c.row(
         "SELECT EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$1 AND agent_id=$2),\
-         attachment_bytes FROM @.boards WHERE id=$1",
+         attachment_bytes, name FROM @.boards WHERE id=$1",
         &[&card.board_id.to_string(), &agent.to_string()],
     )?;
-    let (member, used_bytes) = (col::<bool>(&row, 0)?, unsigned(col(&row, 1)?)?);
+    let (member, used_bytes, board_name) = (
+        col::<bool>(&row, 0)?,
+        unsigned(col(&row, 1)?)?,
+        col::<String>(&row, 2)?,
+    );
     let (comment_on_item, comment_deleted) = match comment {
         None => (true, false),
         Some(comment) => c
@@ -190,6 +194,7 @@ pub(in crate::store) fn admission(
         comment_deleted,
         used_bytes,
         total_used_bytes: total_bytes(c)?,
+        board_name,
     })
 }
 
@@ -542,6 +547,18 @@ fn admit(m: &mut Mutation<'_, '_>, new: &NewAttachment) -> Result<board_core::It
         }
     }
     member(m, item.card.board_id, "item")?;
+    let board = item.card.board_id.to_string();
+    let row = m.c.row(
+        "SELECT attachment_bytes, name FROM @.boards WHERE id=$1",
+        &[&board],
+    )?;
+    let (used, board_name) = (unsigned(col(&row, 0)?)?, col::<String>(&row, 1)?);
+    if new.if_board.is_some_and(|b| b != item.card.board_id) {
+        return Err(StoreError::Conflict(ConflictReason::BoardMismatch {
+            board: item.card.board_id,
+            board_name: Some(board_name),
+        }));
+    }
     precondition(
         &item.card,
         Precondition {
@@ -549,13 +566,6 @@ fn admit(m: &mut Mutation<'_, '_>, new: &NewAttachment) -> Result<board_core::It
             ..Precondition::default()
         },
     )?;
-
-    let board = item.card.board_id.to_string();
-    let row = m.c.row(
-        "SELECT attachment_bytes FROM @.boards WHERE id=$1",
-        &[&board],
-    )?;
-    let used = unsigned(col(&row, 0)?)?;
     if used > new.quota_bytes || new.blob.size > new.quota_bytes.saturating_sub(used) {
         return Err(StoreError::Conflict(ConflictReason::QuotaExceeded {
             used,

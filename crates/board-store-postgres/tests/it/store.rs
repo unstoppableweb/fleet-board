@@ -222,7 +222,7 @@ mod items {
         hosted_keyed_board_delete_replay_contract, hosted_delete_replay_after_parent_delete_contract,
         hosted_keyed_item_delete_replay_contract,
         attachment_comment_limit_contract, attachment_crud_contract,
-        attachment_idempotency_contract, attachment_key_contract,
+        attachment_idempotency_contract, attachment_if_board_contract, attachment_key_contract,
         attachment_owner_activity_contract, attachment_permissions_contract,
         attachment_storage_full_contract, attachment_total_usage_contract,
         idempotency_method_contract, move_board_dependencies_and_quota_contract,
@@ -596,6 +596,7 @@ mod erasure {
             quota_bytes: 100,
             total_quota_bytes: 1000,
             if_owner: None,
+            if_board: None,
         })
     }
 
@@ -6764,6 +6765,7 @@ mod query_groups_sub_pair_cap {
                     quota_bytes: 1_000_000,
                     total_quota_bytes: 10_000_000,
                     if_owner: None,
+                    if_board: None,
                 },
             ))?
             .value

@@ -135,6 +135,7 @@ pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) ->
             ConflictReason::SlugReserved { board }
             | ConflictReason::LastAdmin { board }
             | ConflictReason::NotAMember { board }
+            | ConflictReason::BoardMismatch { board, .. }
             | ConflictReason::WikiVaultNotEmpty { board, .. },
         )
         | StoreError::Forbidden(

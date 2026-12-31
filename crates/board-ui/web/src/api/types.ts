@@ -855,6 +855,8 @@ export interface UploadMeta {
   idempotency_key?: string;
   /** An agent ref, or null for "must be unowned" (`none`). */
   if_owner?: string | null;
+  /** Expected board id (`X-Board-If-Board`). */
+  if_board?: BoardId;
 }
 
 /** The daemon's configured limits (manifest `limits`, absent before the feature). */

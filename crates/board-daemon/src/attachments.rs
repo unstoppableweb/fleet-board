@@ -126,6 +126,8 @@ pub struct UploadRequest {
     pub idempotency_key: Option<IdempotencyKey>,
     /// Optional owner guard; an inner `None` requires an unowned item.
     pub if_owner: Option<Option<AgentLookup>>,
+    /// Optional expected board id (`X-Board-If-Board`).
+    pub if_board: Option<board_core::BoardId>,
 }
 
 impl UploadRequest {
@@ -592,6 +594,7 @@ impl AttachmentService {
         let store = Arc::clone(&self.store);
         let limits = self.limits;
         let comment = request.comment;
+        let if_board = request.if_board;
         let service = Arc::clone(self);
         // A spawned task is outside the caller's commit note scope: the
         // write records its commit in a scope of its own, which goes back
@@ -636,6 +639,7 @@ impl AttachmentService {
                         quota_bytes: limits.quota_bytes,
                         total_quota_bytes: limits.total_quota_bytes,
                         if_owner,
+                        if_board,
                     };
                     let write =
                         board_store::write_scope::resume(scope, store.add_attachment(&ctx, new));
@@ -1248,6 +1252,12 @@ impl AttachmentService {
         }
         if admission.comment_deleted {
             return Err(ApiError::conflict(ConflictReason::CommentDeleted));
+        }
+        if request.if_board.is_some_and(|b| b != board) {
+            return Err(ApiError::conflict(ConflictReason::BoardMismatch {
+                board,
+                board_name: Some(admission.board_name),
+            }));
         }
         if let Some(expected) = if_owner
             && admission.card.owner.as_ref().map(|owner| owner.id) != expected

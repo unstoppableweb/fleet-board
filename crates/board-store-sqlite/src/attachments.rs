@@ -332,12 +332,12 @@ pub(crate) fn admission(
 ) -> Result<AttachmentAdmission> {
     let detail: ItemDetail = db::one(conn, "items", item, "item")?;
     let board = detail.card.board_id.to_string();
-    let (member, used_bytes) = conn
+    let (member, used_bytes, board_name) = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=?1 AND agent_id=?2),
-                    attachment_bytes FROM boards WHERE id=?1",
+                    attachment_bytes, name FROM boards WHERE id=?1",
             params![board, agent.to_string()],
-            |row| Ok((row.get::<_, bool>(0)?, db::unsigned(row, 1)?)),
+            |row| Ok((row.get::<_, bool>(0)?, db::unsigned(row, 1)?, row.get(2)?)),
         )
         .map_err(db::error)?;
     let (comment_on_item, comment_deleted) = match comment {
@@ -359,6 +359,7 @@ pub(crate) fn admission(
         comment_deleted,
         used_bytes,
         total_used_bytes: total_bytes(conn)?,
+        board_name,
     })
 }
 
@@ -404,6 +405,20 @@ pub(crate) fn add(mutation: &mut db::Mutation<'_>, new: NewAttachment) -> Result
         }
     }
     crate::operations::item_member(mutation, item.card.board_id)?;
+    let (used, board_name): (u64, String) = mutation
+        .conn
+        .query_row(
+            "SELECT attachment_bytes, name FROM boards WHERE id=?",
+            [item.card.board_id.to_string()],
+            |row| Ok((db::unsigned(row, 0)?, row.get(1)?)),
+        )
+        .map_err(db::error)?;
+    if new.if_board.is_some_and(|b| b != item.card.board_id) {
+        return Err(StoreError::Conflict(ConflictReason::BoardMismatch {
+            board: item.card.board_id,
+            board_name: Some(board_name),
+        }));
+    }
     crate::operations::precondition(
         &item.card,
         Precondition {
@@ -411,15 +426,6 @@ pub(crate) fn add(mutation: &mut db::Mutation<'_>, new: NewAttachment) -> Result
             ..Precondition::default()
         },
     )?;
-
-    let used: u64 = mutation
-        .conn
-        .query_row(
-            "SELECT attachment_bytes FROM boards WHERE id=?",
-            [item.card.board_id.to_string()],
-            |row| db::unsigned(row, 0),
-        )
-        .map_err(db::error)?;
     if used > new.quota_bytes || new.blob.size > new.quota_bytes.saturating_sub(used) {
         return Err(StoreError::Conflict(ConflictReason::QuotaExceeded {
             used,

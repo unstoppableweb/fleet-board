@@ -13441,6 +13441,7 @@ async fn legacy_attachment_blob_key_survives_store_operations() -> TestResult {
         quota_bytes: u64::MAX,
         total_quota_bytes: u64::MAX,
         if_owner: None,
+        if_board: None,
     };
     let written = store.add_attachment(&keyed, input.clone()).await?;
     let attachment = written.value;
@@ -13913,6 +13914,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
             quota_bytes: u64::MAX,
             total_quota_bytes: u64::MAX,
             if_owner: None,
+            if_board: None,
         })
     };
     store.add_attachment(&upload_ctx, upload()?).await?;
@@ -14592,6 +14594,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
             quota_bytes: u64::MAX,
             total_quota_bytes: u64::MAX,
             if_owner: None,
+            if_board: None,
         })
     };
     store
@@ -19412,6 +19415,7 @@ async fn redaction_sweep_steps(seed: u64) -> TestResult {
                             quota_bytes: u64::MAX,
                             total_quota_bytes: u64::MAX,
                             if_owner: None,
+                            if_board: None,
                         },
                     )
                     .await?;
@@ -20486,6 +20490,7 @@ async fn renumbered_rowids_break_no_reference() -> TestResult {
                         quota_bytes: u64::MAX,
                         total_quota_bytes: u64::MAX,
                         if_owner: None,
+                        if_board: None,
                     },
                 )
                 .await?;

@@ -608,6 +608,7 @@ fn upload_request(item: ItemId, size: u64) -> UploadRequest {
         content_length: Some(size),
         idempotency_key: None,
         if_owner: None,
+        if_board: None,
     }
 }
 
@@ -1255,6 +1256,7 @@ async fn keyed_upload_replays_the_stored_path_and_cursor() -> TestResult {
         quota_bytes: 1024,
         total_quota_bytes: 1024,
         if_owner: None,
+        if_board: None,
     };
     let saved = board.store().add_attachment(&ctx, new).await?;
     let request = UploadRequest {
@@ -5659,5 +5661,49 @@ async fn a_stray_entry_after_a_blob_and_an_unreadable_shard_blocks_adoption() ->
     assert!(!root.join("store_id").exists());
     assert_eq!(fs::read(root.join("sha256/ff/stray"))?, b"not a blob");
     assert_eq!(board.store().get_attachment(id).await?.value.id, id);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_hands_if_board_to_store_on_move_after_admit() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let blobs = Arc::new(ControlledBlobStore {
+        publish_before_gate: Some((Arc::clone(&gate), Arc::new(AtomicBool::new(true)))),
+        ..ControlledBlobStore::plain(local)
+    });
+    let (_home, board, actor, item, _) = Box::pin(setup_parts(blobs, None, None)).await?;
+    let call = |m, p| dispatch(&board, &actor, json!({"method":m,"params":p}));
+    let b_id = |v: Value| v["board"]["id"].as_str().map(str::to_owned).ok_or("board");
+    let src: board_core::BoardId =
+        b_id(call("get_board", json!({"board":"attachments-race"})).await?)?.parse()?;
+    let dst = b_id(
+        call(
+            "create_board",
+            json!({"slug":"moved-dst","name":"Moved Dst"}),
+        )
+        .await?,
+    )?;
+    let req = UploadRequest {
+        if_board: Some(src),
+        ..upload_request(item, 4)
+    };
+    let svc = board.attachments().ok_or("att")?;
+    let mut body = Cursor::new(b"data");
+    let mv = json!({"item":item,"to_board":"moved-dst"});
+    let (res, moved) = tokio::join!(svc.upload(req, &actor, None, &mut body), async {
+        timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+        call("move_item_board", mv).await?;
+        gate.release.notify_one();
+        TestResult::Ok(())
+    });
+    moved?;
+    let err = res.err().ok_or("expected board_mismatch")?;
+    assert_eq!(err.code, ErrorCode::Conflict);
+    let details = err.details.ok_or("details")?;
+    assert_eq!(details["reason"], "board_mismatch");
+    assert_eq!(details["board"], dst);
+    assert_eq!(details["board_name"], "Moved Dst");
     Ok(())
 }

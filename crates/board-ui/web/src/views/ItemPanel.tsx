@@ -361,6 +361,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     window.removeEventListener("focus", refreshCrossBoard);
     document.removeEventListener("visibilitychange", refreshCrossBoard);
     controller.dispose();
+    attachEnv.setNotice(notice());
   });
 
   void runLoad();
@@ -565,7 +566,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     now,
     self: props.self,
     admin: () => props.admin?.() === true,
-    setNotice,
+    setNotice: (text) => (text && relocated ? navigation?.notify(text) : setNotice(text)),
     handled: (error) => {
       if (isApiError(error) && error.code === "unauthorized") {
         props.onUnauthorized();
@@ -2048,7 +2049,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
         setBody("");
         setFiles([]);
         if (uploads === undefined) return;
-        uploads.owed.push({ reply: result.comment.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
+        uploads.owed.push({ reply: result.comment.id, board: p.props.boardId, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
         await sendOwedFiles(threadEnv, uploads);
       })
       .then((ok) => {

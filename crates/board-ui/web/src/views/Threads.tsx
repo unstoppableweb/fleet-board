@@ -16,7 +16,7 @@ import { isMentionAt } from "../mentions";
 import { countEdits } from "../navGuard";
 import { newIdempotencyKey } from "../api/client";
 import { redactText } from "../safeLinks";
-import { isNotMember, type UploadOutcome } from "../store/itemController";
+import { errorReason, isNotMember, type UploadOutcome } from "../store/itemController";
 import { collapseReplies, type PendingReply, type Resolution } from "../store/threads";
 import { resolvedExcerpt } from "./threadExcerpt";
 import { ago } from "../time";
@@ -332,7 +332,7 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
         const written = await env.controller.addReply(p.root, text, env.self(), key);
         ui.keys.settle(key);
         if (chosen.length === 0 || env.attach === undefined) return;
-        ui.owed.push({ reply: written.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
+        ui.owed.push({ reply: written.id, board: env.controller.board, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
         await payOwed(env, ui);
       })
       .then((ok) => {
@@ -419,7 +419,7 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
  * owed to the reply (`ThreadUi.owed`), so the next panel sends them again or reports them, and a close
  * never loses a file with no word.
  */
-async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFile[]): Promise<{ left: OwedFile[]; refusal?: UploadOutcome["failed"][number] }> {
+async function attachFiles(env: ThreadEnv, reply: string, board: string, files: readonly OwedFile[]): Promise<{ left: OwedFile[]; refusal?: UploadOutcome["failed"][number] }> {
   const controller = env.controller;
   const outcome: UploadOutcome = { attached: [], failed: [] };
   const missed: OwedFile[] = [];
@@ -428,13 +428,18 @@ async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFi
     const file = owed.file;
     let one: UploadOutcome;
     try {
-      one = await controller.uploadAttachments([{ name: file.name, blob: file, key: owed.key }], reply);
+      one = await controller.uploadAttachments([{ name: file.name, blob: file, key: owed.key }], reply, board);
     } catch (error) {
       one = { attached: [], failed: [{ name: file.name, error }] };
     }
     const failure = one.failed[0];
     if (failure !== undefined) {
       if (isNotMember(failure.error)) return { left: [...missed, ...files.slice(index)], refusal: failure };
+      if (errorReason(failure.error) === "board_mismatch") {
+        for (const rest of files.slice(index)) outcome.failed.push({ name: rest.file.name, error: failure.error });
+        if (env.attach !== undefined) reportUpload(env.attach, outcome, "Posted the comment. ");
+        return { left: [] };
+      }
       missed.push(owed);
     }
     outcome.attached.push(...one.attached);
@@ -458,7 +463,7 @@ export async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
     if (owed.busy === true) continue;
     owed.busy = true;
     while (owed.files.length > 0 && !env.frozen() && !env.controller.isDisposed) {
-      const result = await attachFiles(env, owed.reply, owed.files);
+      const result = await attachFiles(env, owed.reply, owed.board, owed.files);
       owed.files = result.left;
       if (result.refusal !== undefined) {
         owed.busy = false;

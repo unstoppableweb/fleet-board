@@ -116,6 +116,8 @@ pub struct NewAttachment {
     pub total_quota_bytes: u64,
     /// Expected item owner, when the request carries an owner guard.
     pub if_owner: Option<Option<AgentId>>,
+    /// Expected board id, when the request carries a board guard.
+    pub if_board: Option<BoardId>,
 }
 
 /// What upload admission needs to know before reading an upload's body.
@@ -134,6 +136,8 @@ pub struct AttachmentAdmission {
     pub used_bytes: u64,
     /// Attachment bytes already counted across every board.
     pub total_used_bytes: u64,
+    /// Current name of the item's board.
+    pub board_name: String,
 }
 
 /// Builds the canonical fingerprint used for `attachment.add` idempotency.

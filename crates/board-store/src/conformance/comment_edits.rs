@@ -1408,6 +1408,7 @@ pub(super) async fn assert_comment_write_hydration_and_events(
                 quota_bytes: u64::MAX,
                 total_quota_bytes: u64::MAX,
                 if_owner: None,
+                if_board: None,
             },
         )
         .await?

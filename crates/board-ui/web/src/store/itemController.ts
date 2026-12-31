@@ -399,7 +399,7 @@ export class ItemController {
   constructor(
     private readonly rpc: Rpc,
     private readonly ref: string,
-    private readonly board: string,
+    readonly board: string,
     options: ItemControllerOptions = {},
   ) {
     this.setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
@@ -918,18 +918,20 @@ export class ItemController {
    * replayed answer is read again by id (`fetchAttachment`), since the
    * attachment may be removed since then.
    */
-  async uploadAttachments(files: readonly UploadFile[], comment?: string): Promise<UploadOutcome> {
+  async uploadAttachments(files: readonly UploadFile[], comment?: string, board = this.board): Promise<UploadOutcome> {
     const transport = this.transport;
     if (transport === undefined) throw new Error("this daemon does not take attachments");
     const id = this.requireId();
     const outcome: UploadOutcome = { attached: [], failed: [] };
     this.uploading += files.length;
+    let stop: unknown;
     for (const file of files) {
       const timeline = this.timelineCount;
       try {
+        if (stop) throw stop;
         this.requireId(true);
         const result = await transport.upload(
-          { item: id, name: file.name, ...(comment !== undefined ? { comment } : {}), ...(file.key !== undefined ? { idempotency_key: file.key } : {}) },
+          { item: id, name: file.name, if_board: board, comment, idempotency_key: file.key },
           file.blob,
           this.abort.signal,
           () => { this.requireId(true); },
@@ -938,6 +940,7 @@ export class ItemController {
         else if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyOwnAttachment(result.attachment);
         outcome.attached.push(result.attachment);
       } catch (error) {
+        if (errorReason(error) === "board_mismatch" || (this.disposed && (this.store.card?.board_id ?? this.board) !== this.board && (error = new Error("the item moved")))) stop = error;
         outcome.failed.push({ name: file.name, error });
       } finally {
         this.uploading -= 1;

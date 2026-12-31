@@ -48,6 +48,7 @@ pub(super) fn attachment_input(
         quota_bytes,
         total_quota_bytes: u64::MAX,
         if_owner,
+        if_board: None,
     })
 }
 
@@ -1327,6 +1328,7 @@ pub async fn attachment_idempotency_contract(store: Arc<dyn Store>) -> CaseResul
         quota_bytes: 100,
         total_quota_bytes: 100,
         if_owner: None,
+        if_board: None,
     };
     let first = store.add_attachment(&actor, new.clone()).await?;
     assert!(!first.replayed);
@@ -1719,5 +1721,77 @@ pub async fn hosted_delete_replay_after_parent_delete_contract(
         "kept replay: answered without a grant"
     );
     store.set_admin_grants_only(false);
+    Ok(())
+}
+
+#[doc(hidden)]
+pub async fn attachment_if_board_contract(store: Arc<dyn Store>) -> CaseResult {
+    let src = make_board(&store, "att-ifb-src", 1).await?.board;
+    let dst = make_board(&store, "att-ifb-dst", 2).await?.board;
+    let owner = context(store.as_ref(), 3).await?;
+    let outsider = context_as(store.as_ref(), "att-ifb-src-only", 4).await?;
+    store.join_board(&outsider, src.id).await?;
+    let item = make_item(&store, src.id, None, "if-board item", 5)
+        .await?
+        .item;
+    let mk = |l, n, b| -> CaseResult<NewAttachment> {
+        let mut a = attachment_input(item.id, None, l, n, 4, 1_000, None)?;
+        a.if_board = b;
+        Ok(a)
+    };
+    store
+        .add_attachment(&owner, mk("ifb-plain", "plain.bin", None)?)
+        .await?;
+    let matching = mk("ifb-same", "same.bin", Some(src.id))?;
+    let mut keyed_ctx = context(store.as_ref(), 6).await?;
+    let fp = crate::attachment_add_fingerprint(
+        item.id,
+        None,
+        &matching.name,
+        Some(&matching.content_type),
+        &matching.blob.sha256,
+        matching.blob.size,
+    );
+    keyed_ctx.idempotency = Some(Idempotency {
+        key: IdempotencyKey::parse("att-ifb-replay")?,
+        method: "attachment.add".into(),
+        fingerprint: fp,
+    });
+    let saved = store.add_attachment(&keyed_ctx, matching.clone()).await?;
+    assert!(!saved.replayed);
+
+    store
+        .move_item_board(
+            &owner,
+            item.id,
+            dst.id,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            1_000,
+        )
+        .await?;
+    let unauth = store
+        .add_attachment(&outsider, mk("ifb-u", "u.bin", Some(src.id))?)
+        .await;
+    assert!(
+        matches!(unauth, Err(StoreError::Conflict(ConflictReason::NotAMember { board })) if board == dst.id)
+    );
+
+    let Err(err) = store
+        .add_attachment(&owner, mk("ifb-same", "again.bin", Some(src.id))?)
+        .await
+    else {
+        return Err(StoreError::Internal("expected board mismatch".into()));
+    };
+    assert!(
+        matches!(&err, StoreError::Conflict(ConflictReason::BoardMismatch { board, board_name }) if *board == dst.id && board_name.as_deref() == Some(dst.name.as_str())),
+        "{err:?}"
+    );
+    assert!(!err.to_string().contains("same.bin") && !err.to_string().contains("already"));
+
+    let replayed = store.add_attachment(&keyed_ctx, matching).await?;
+    assert!(replayed.replayed && replayed.value == saved.value);
     Ok(())
 }
