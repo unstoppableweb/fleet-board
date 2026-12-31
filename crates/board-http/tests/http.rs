@@ -6208,7 +6208,9 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
         }
         Err(error) => Err(error),
     };
-    set_query_deadline(&h.sqlite, QueryDeadline::RealTime);
+    if settled.is_err() {
+        set_query_deadline(&h.sqlite, QueryDeadline::RealTime);
+    }
     settled?;
     // Regrant the board without sending a heartbeat: the stream wakes from
     // the MemberJoined feed event and reads the recount.
@@ -6216,8 +6218,9 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
     let recount = next_within(&mut stream, Duration::from_secs(20), |message| {
         notification(message) == "notifications/events/event"
     })
-    .await
-    .map_err(|_| "the wake did not see the regranted recount")?;
+    .await;
+    set_query_deadline(&h.sqlite, QueryDeadline::RealTime);
+    let recount = recount.map_err(|_| "the wake did not see the regranted recount")?;
     assert_eq!(recount["params"]["data"]["kind"], "item_updated");
     drop(stream);
     h.finish().await
