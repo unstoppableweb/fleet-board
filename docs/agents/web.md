@@ -1107,7 +1107,7 @@ Every board UI response except the fixed report shell carries
   splits shows there; PR #173's write-time guard refuses such text in a new
   write, and a one-time stored-text pass (a follow-up) covers text stored
   before it. The attachment preview reads in both readings, complete and
-  capped, because the daemon does not scan attachment contents. The only extra hiding is the pending table: its load fails
+  capped, because the daemon checks uploaded UTF-8 text only against active board tokens. The only extra hiding is the pending table: its load fails
   after 10 seconds or on an error (`TABLE_LOAD_TIMEOUT_MS`), and a failed
   load keeps that text hidden until a page reload. The spec
   also covers these cases: a mark run counts the gaps next to it, the
