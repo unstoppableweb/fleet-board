@@ -9391,6 +9391,33 @@ struct TestProxy {
     uploaded: Arc<AtomicUsize>,
 }
 
+fn is_port_refused(address: std::net::SocketAddr) -> bool {
+    matches!(
+        std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+fn refused_loopback_addr() -> Result<std::net::SocketAddr> {
+    // Unassigned privileged loopback ports stay outside the ephemeral range,
+    // so parallel tests binding `127.0.0.1:0` cannot claim them.
+    for port in [4, 6, 1] {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if is_port_refused(address) {
+            return Ok(address);
+        }
+    }
+    for _ in 0..8 {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = closed.local_addr()?;
+        drop(closed);
+        if is_port_refused(address) {
+            return Ok(address);
+        }
+    }
+    bail!("no refused loopback attachment port available")
+}
+
 impl TestProxy {
     /// Number of bytes in the upload the daemon accepted.
     fn uploaded_bytes(&self) -> usize {
@@ -9456,12 +9483,8 @@ impl TestProxy {
             }
             _ => None,
         };
-        // A port that nothing listens on: std has no bound socket that refuses
-        // (a listening one accepts), so `start` checks below that it is refused.
         let refused = if matches!(mode, ProxyMode::RefuseAttachments) {
-            let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let address = closed.local_addr()?;
-            drop(closed);
+            let address = refused_loopback_addr()?;
             info["http_url"] = json!(format!("http://{address}"));
             Some(address)
         } else {
@@ -9513,10 +9536,7 @@ impl TestProxy {
             uploaded,
         };
         if let Some(address) = refused
-            && !matches!(
-                std::net::TcpStream::connect(address),
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
-            )
+            && !is_port_refused(address)
         {
             bail!("the attachment port {address} is not refused");
         }
