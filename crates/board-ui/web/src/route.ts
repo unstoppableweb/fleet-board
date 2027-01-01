@@ -42,7 +42,7 @@ export function settingsHash(slug: string, section?: string): string {
 }
 
 /** Longest search a view takes (code points), typed or from the address. */
-export const QUERY_MAX = 256;
+const QUERY_MAX = 256;
 
 /**
  * The search a hash carries (`…?q=login`): the omni-search's
@@ -50,26 +50,26 @@ export const QUERY_MAX = 256;
  * One criterion today; the filter text can carry it later.
  */
 export function hashQuery(hash: string): string {
-  const at = hash.indexOf("?");
-  if (hostedRpc || at < 0) return "";
-  try {
-    // Capped like the search field: a crafted link's query never gets longer
-    // than one a human can type, so the filter's cost stays bounded.
-    // Redacted (gate G3): the search box, the filter and the address it
-    // rewrites never carry a token from a crafted link. The whole value
-    // first, so the cap never cuts a token into a part the redactor can't
-    // see, and again after the cut.
-    const value = new URLSearchParams(hash.slice(at + 1)).get("q") ?? "";
-    return redactText(Array.from(redactText(value)).slice(0, QUERY_MAX).join(""));
-  } catch {
-    return "";
-  }
+  const path = pathOf(hash);
+  if (hostedRpc || path === hash) return "";
+  // Capped like the search field: a crafted link's query never gets longer
+  // than one a human can type, so the filter's cost stays bounded.
+  // Redacted (gate G3): the search box, the filter and the address it
+  // rewrites never carry a token from a crafted link. The whole value
+  // first, so the cap never cuts a token into a part the redactor can't
+  // see, and again after the cut.
+  return cleanQuery(new URLSearchParams(hash.slice(path.length + 1)).get("q") ?? "");
 }
 
 /** `hash` with its search replaced by `query` (none when blank). */
 export function withQuery(hash: string, query: string): string {
   const path = pathOf(hash);
-  return hostedRpc || !query.trim() ? path : `${path}?${new URLSearchParams({ q: query })}`;
+  return hostedRpc || !query.trim() ? path : `${path}?${new URLSearchParams({ q: cleanQuery(query) })}`;
+}
+
+/** Redacts and caps a route search value to `QUERY_MAX` code points. */
+function cleanQuery(value: string): string {
+  return redactText([...redactText(value)].slice(0, QUERY_MAX).join(""));
 }
 
 /** The hash without its search, for the route patterns. */
