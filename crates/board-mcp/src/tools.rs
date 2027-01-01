@@ -782,7 +782,7 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         ToolSpec::rpc_with_schema::<rpc::ListFavoritesMethod, ListFavoritesSchema>(Items, "board_favorites_list", "List your readable favorite task and project IDs in ID order."),
         // board_admin
         ToolSpec::rpc::<CreateBoardMethod>(BoardAdmin, "board_create", "Create a board, optionally with its statuses, instructions, icon and color.").gate_any(BOARD_APPEARANCE_ARGS),
-        ToolSpec::rpc::<UpdateBoardMethod>(BoardAdmin, "board_update", "Change a board's name, slug, description, instructions, move policy, estimate scale, icon or color (board admins). Null clears the icon or color. A scale change keeps stored estimates.").gate(&[("estimate_scale", board_protocol::feature::ITEM_ESTIMATE)]).gate_any(BOARD_APPEARANCE_ARGS),
+        ToolSpec::rpc::<UpdateBoardMethod>(BoardAdmin, "board_update", "Change a board's name, slug, description, instructions, move policy, estimate scale, icon or color (board admins). Null clears the icon or color. A scale change keeps stored estimates. To replace `instructions`, pass the board `id` in `board` (not the slug) and `if_instructions_version` from the read's `instructions_version`. A slug can move to another board.").gate(&[("estimate_scale", board_protocol::feature::ITEM_ESTIMATE)]).gate_any(BOARD_APPEARANCE_ARGS),
         ToolSpec::rpc::<DeleteBoardMethod>(BoardAdmin, "board_delete", "Delete a board (board admins).").destructive(),
         ToolSpec::rpc::<AddMemberMethod>(BoardAdmin, "board_member_add", "Add an agent to a board (board admins)."),
         ToolSpec::rpc::<RemoveMemberMethod>(BoardAdmin, "board_member_remove", "Remove an agent from a board (board admins).").destructive(),

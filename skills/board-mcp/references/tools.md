@@ -102,7 +102,7 @@ If the daemon refuses an attachment operation because the blob root has entries 
 | Tool | Method | What it does |
 |---|---|---|
 | `board_create` | `create_board` | Create a local board, optionally with its statuses, instructions, icon and color. When `board.join_requires_grant` is set, a local administrator must provision the board. |
-| `board_update` | `update_board` | Change a board's name, slug, description, instructions, move policy, estimate scale, icon or color (board admins). A scale change keeps stored estimates. |
+| `board_update` | `update_board` | Change a board's name, slug, description, instructions, move policy, estimate scale, icon or color (board admins). A scale change keeps stored estimates. To replace `instructions`, pass the board `id` in `board` (not the slug) and `if_instructions_version` from the read's `instructions_version`. A slug can move to another board. |
 | `board_delete` | `delete_board` | Delete a board (board admins). |
 | `board_member_add` | `add_member` | Add an agent to a board (board admins). |
 | `board_member_remove` | `remove_member` | Remove an agent from a board (board admins). |
