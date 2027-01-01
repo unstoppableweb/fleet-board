@@ -4761,12 +4761,12 @@ async fn boardd_compact_refuses_live_skips_unmarked_and_survives_mid_kill() -> T
 
     let mut victim = compact_cmd("sqlite").kill_on_drop(true).spawn()?;
     let wal = home.join("board.db-wal");
+    let wal_len = || std::fs::metadata(&wal).map_or(0, |m| m.len());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while std::fs::metadata(&wal).map_or(0, |m| m.len()) == 0
-        && tokio::time::Instant::now() < deadline
-    {
+    while wal_len() == 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    assert!(wal_len() > 0, "no WAL write before kill");
     victim.kill().await?;
     let killed = victim.wait().await?;
     assert!(!killed.success(), "process killed before completion");
