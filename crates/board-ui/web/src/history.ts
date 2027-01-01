@@ -772,7 +772,7 @@ function describeRows(event: EventEnvelope, context: DescribeContext, viewKind: 
       return { rows: [head] };
     }
     case "description_revisions_purged":
-      return { rows: [[text("purged older description revisions")]] };
+      return { rows: [[text("purged description history")]] };
     case "thread_resolved":
       return { rows: [[text("resolved a comment thread")]] };
     case "thread_reopened":

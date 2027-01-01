@@ -21586,6 +21586,12 @@ async fn an_open_compaction_over_its_budget_opens_and_backs_off() -> TestResult 
         "the stop at open counts as a failure: the next try waits 60 s"
     );
     compact_now(&store, &path, Duration::from_secs(61)).await?;
+    let counts = board_store_sqlite::test_support::compaction_counts(&store);
+    assert_eq!(
+        (counts.unfinished, counts.budget_stops),
+        (0, 0),
+        "a finished VACUUM resets the run"
+    );
     assert_eq!(free_pages(&path)?, 0, "the writer compacts later");
     store.close().await?;
     Ok(())
@@ -21600,7 +21606,6 @@ async fn an_open_compaction_over_its_budget_opens_and_backs_off() -> TestResult 
 async fn repeated_budget_stops_log_one_maintenance_warning() -> TestResult {
     use board_store_sqlite::test_support::{
         CompactionSetup, compaction_counts, open_with_compaction, set_compaction_clock,
-        set_compaction_vacuum_budget,
     };
     use std::time::Duration;
     let dir = tempfile::tempdir()?;
@@ -21636,21 +21641,21 @@ async fn repeated_budget_stops_log_one_maintenance_warning() -> TestResult {
     assert_eq!(counts.runs, 0);
     assert!(vacuum_marker(&path)?, "the marker stays");
     set_compaction_clock(&store, Duration::from_secs(61 + 121 + 241));
-    let counts = until_counts(&store, |counts| counts.skips == 3).await?;
-    assert_eq!(counts.budget_stops, 4);
+    let counts = idle_pass(&store, 2).await?;
     assert_eq!(
-        counts.over_budget_warnings, 1,
-        "one warning, not one per stop"
+        (counts.skips, counts.budget_stops, counts.runs),
+        (2, 3, 0),
+        "no fourth try after 3 budget stops and writes do not wait"
     );
-
-    set_compaction_vacuum_budget(&store, None);
-    compact_now(&store, &path, Duration::from_secs(61 + 121 + 241 + 481)).await?;
-    assert_eq!(
-        compaction_counts(&store).budget_stops,
-        0,
-        "a finished VACUUM resets the count"
+    drop(store);
+    assert!(
+        vacuum_marker(&path)?,
+        "the marker survives a crash after the third stop"
     );
-    store.close().await?;
+    let reopened = SqliteStore::open(&path)?;
+    assert!(!vacuum_marker(&path)?, "the next start clears the marker");
+    assert_eq!(free_pages(&path)?, 0, "the next start compacts");
+    reopened.close().await?;
     Ok(())
 }
 
@@ -21722,14 +21727,13 @@ async fn an_error_between_budget_stops_keeps_the_unfinished_run() -> TestResult 
     assert_eq!(counts.runs, 0);
 
     set_compaction_vacuum_budget(&store, None);
-    compact_now(&store, &path, Duration::from_secs(61 + 121 + 241 + 481)).await?;
-    let counts = compaction_counts(&store);
-    assert_eq!(
-        (counts.unfinished, counts.budget_stops),
-        (0, 0),
-        "a finished VACUUM resets the run"
-    );
+    set_compaction_clock(&store, Duration::from_secs(61 + 121 + 241 + 481));
+    assert_eq!(idle_pass(&store, 2).await?.runs, 0, "writer stays stopped");
     store.close().await?;
+    let reopened = SqliteStore::open(&path)?;
+    assert!(!vacuum_marker(&path)?, "next start clears the marker");
+    assert_eq!(free_pages(&path)?, 0);
+    reopened.close().await?;
     Ok(())
 }
 

@@ -1434,7 +1434,7 @@ pub(crate) fn event_line(event: &EventEnvelope) -> String {
                 format!("@{}", text(value, "name"))
             })
         }
-        "description_revisions_purged" => "older description revisions purged".to_owned(),
+        "description_revisions_purged" => "description history purged".to_owned(),
         "member_joined" if data["admin"].as_bool() == Some(true) => {
             let role = if data["role"] == "admin" {
                 " as admin"

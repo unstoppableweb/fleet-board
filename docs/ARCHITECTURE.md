@@ -2891,7 +2891,7 @@ loaded on the first hover or focus of a badge, so a task opens without it.
 | `item_released` | `item` (card), `from_status`, `previous_owner`, `message?`, `reason?` (`HandOffReason`), `detail?` (`expired` when a delegate's expiry released it), `changes?` | payload |
 | `owner_changed` | `item` (card), `previous_owner?`, `reason?` (`HandOffReason`), `message?` | payload |
 | `subscribers_changed` | `item` (card), `added`, `removed` | payload |
-| `description_revisions_purged` | `item` (card) | payload; written only when a purge removed revisions (§5 "Description revisions") |
+| `description_revisions_purged` | `item` (card) | payload; written when a purge removed revisions or rewrote a stored reply (§5 "Description revisions") |
 | `item_deleted` | `item_id`, `kind`, `status_id`, `version`, `parent_id?`, `project_id?` | tombstone |
 | `item_counters` | `item_id`, `comment_count`, `child_count?`, `open_child_count?`, `task_count?`, `open_task_count?` | counter |
 | `comment_added` | `comment` (optional structured wait answers), `comment_count`, `reply_to?` | payload (counter); `reply_to` names the thread root for a reply |
@@ -3754,8 +3754,10 @@ finish (a budget stop or any other error), and only a finished `VACUUM`
 resets that count. The first budget stop at three or more unfinished
 attempts logs one maintenance warning for that run,
 `sqlite.compaction.over_budget_repeated` (the sizes, `unfinished` and
-`stops` only; no path, key or text). The writer keeps trying with the
-back-off (at most every 16 min).
+`stops` only; no path, key or text). After three budget stops in a row, the
+writer stops trying until the next start (a finished `VACUUM` resets the
+count); the marker stays and the next start runs it. On a large store the
+deleted bytes stay until a start finishes the compaction within its time limit.
 A `VACUUM` of the store while `boardd` is stopped removes those bytes.
 
 **The delay rule.** Deleted text is in no byte of `board.db`, `-wal` or
@@ -4295,7 +4297,8 @@ revision read returns the revision directly. A missing or removed revision is
 revision, clears text-derived mention fields from stored keyed replies for
 the item, returns a `MutationAck`, raises the redaction generation, and
 writes `description_revisions_purged {item: ItemCard}` when it removes older
-revisions or rewrites a stored reply.
+revisions or rewrites a stored reply. A purge removes text. The record of who
+was mentioned stays.
 A purge with nothing to remove is a no-op; a keyed retry adds no event. Only a board admin or the local administrator may purge.
 
 ### Collapsed activity
@@ -5841,10 +5844,11 @@ One database file `$BOARD_HOME/board.db`.
 
   The step also refuses while `meta.vacuum_pending` exists. Start the
   daemon again to finish compaction. The store tries when it opens.
-  If it cannot finish then, the writer tries again when idle. The store removes the
-  marker only after `VACUUM` and a verified WAL truncate. Do not remove
-  the marker by hand. Wait for the store to remove it. Then stop the
-  daemon and run the downgrade from the current schema version.
+  If it cannot finish then, the writer tries when idle (stopping after three
+  budget stops until the next start). The store removes the marker only after
+  `VACUUM` and a verified WAL truncate. Do not remove the marker by hand:
+  finish compaction (restart the daemon) first.
+  Then stop the daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
   above. To return to the schema-37 binary, run 50 → 49, 49 → 48, 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
