@@ -264,7 +264,7 @@ pub fn compact_pending(path: &Path, limit: Duration) -> std::result::Result<bool
         return Ok(true);
     }
     let wal = "PRAGMA journal_mode=WAL";
-    let mode: String = conn.query_row(wal, [], |r| r.get(0)).map_err(sql)?;
+    let mode: String = conn.query_one(wal, [], |r| r.get(0)).map_err(sql)?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err("WAL mode refused".into());
     }
