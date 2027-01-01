@@ -524,7 +524,7 @@ board agent test-delivery orch-w1 --admin
 ```
 
 - The worker probes a degraded channel every 15 minutes, and at once on the
-  agent's next request. A successful probe, or your `test-delivery`,
+  agent's next authenticated RPC or stream (not `hello` alone). A successful probe, or your `test-delivery`,
   recovers the channel and re-arms every unread message that has no active
   delivery.
 - `agent show` gives the health and next probe time. `daemon status` shows

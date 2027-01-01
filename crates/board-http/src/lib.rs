@@ -598,6 +598,7 @@ async fn guard(
                 .strip_prefix("/api/v1/attachments/")
                 .is_some_and(|path| path.ends_with("/content"));
         let sse = matches!(request.uri().path(), PATH_EVENTS | PATH_INBOX_EVENTS);
+        let is_hello = request.uri().path() == PATH_HELLO && request.method() == http::Method::GET;
         let supplied = request.headers().get(header::AUTHORIZATION);
         let authentication = if let Some(header) = supplied {
             match header
@@ -606,17 +607,18 @@ async fn guard(
                 .and_then(|s| s.strip_prefix("Bearer "))
                 .filter(|s| !s.is_empty())
             {
-                Some(token) => state.board.authenticate(token).await.map(Some),
+                Some(token) => state
+                    .board
+                    .authenticate_mode(token, !is_hello)
+                    .await
+                    .map(Some),
                 None => Err(ApiError::unauthorized("a valid agent token is required")),
             }
         } else if mcp {
             // On both listeners: a tokenless `/mcp` request is never the
             // local administrator.
             Err(ApiError::unauthorized("an agent token is required"))
-        } else if matches!(state.policy, Policy::Tcp(_))
-            && api
-            && !(request.uri().path() == PATH_HELLO && request.method() == http::Method::GET)
-        {
+        } else if matches!(state.policy, Policy::Tcp(_)) && api && !is_hello {
             Err(ApiError::unauthorized("an agent token is required"))
         } else {
             Ok(None)

@@ -6205,6 +6205,30 @@ fn test_board(store: Arc<board_store_sqlite::SqliteStore>) -> crate::Board {
     crate::Board::new(store as Arc<dyn Store>, meta)
 }
 
+#[tokio::test]
+async fn readonly_auth_skips_activity_and_delivery_nudges() -> TestResult {
+    let (dir, now) = (tempfile::tempdir()?, Timestamp::now());
+    let spec = serde_json::json!({"kind": "exec", "argv": ["/bin/true"]});
+    let (store, batch) = claimed_channel(dir.path(), registration(spec)).await?;
+    let fail = Some(channels::failure(DeliveryFailureReason::UnauthorizedCaller));
+    let done = store.finish_delivery_with_failure(&batch, DeliveryOutcome::Dead, fail, now);
+    done.await?;
+    let (board, id) = (test_board(store), batch.agent.id);
+    let (tx, mut rx) = mpsc::channel(4);
+    board.delivery_nudges.set(tx).unwrap();
+    let admin = board_core::ActorRef::LocalAdmin;
+    let req = serde_json::json!({"method": "rotate_agent_token", "params": {"agent": id}});
+    let out = board.dispatch(serde_json::from_value(req)?, &admin).await?;
+    let tok = out["token"].as_str().ok_or("token")?;
+    let seen = || board.presence_for(id, Timestamp::now());
+    let ro = board.authenticate_mode(tok, false).await?;
+    assert!(ro.agent.last_seen_at.is_none() && seen().is_none() && rx.try_recv().is_err());
+    let rw = board.authenticate(tok).await?;
+    assert!(rw.agent.last_seen_at.is_some() && rx.try_recv().ok() == Some(id));
+    assert_eq!(seen().unwrap().state, board_core::PresenceState::Active);
+    Ok(())
+}
+
 async fn paused_exec_update(
     dir: &Path,
     initial: DeliveryChannelRegistration,

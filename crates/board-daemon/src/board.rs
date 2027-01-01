@@ -1284,6 +1284,15 @@ impl Board {
 
     /// Authenticates a bearer credential; digest resolution uses a unique index.
     pub async fn authenticate(&self, token: &str) -> Result<Authenticated, ApiError> {
+        self.authenticate_mode(token, true).await
+    }
+
+    /// Authenticates a bearer credential, optionally recording activity and nudging probes.
+    pub async fn authenticate_mode(
+        &self,
+        token: &str,
+        record: bool,
+    ) -> Result<Authenticated, ApiError> {
         let digest = TokenDigest::new(Sha256::digest(token.as_bytes()).into());
         let agent = self
             .store
@@ -1301,7 +1310,8 @@ impl Board {
             state.harness_ref.clone_from(&agent.harness_ref);
             let touch = state
                 .last_touch
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                && record;
             if touch {
                 state.last_touch = Some(Instant::now());
             }
@@ -1350,12 +1360,14 @@ impl Board {
         if *revoked.borrow() {
             return Err(flag_refusal(&confirmed));
         }
-        self.presence.touch_agent(&agent, previous_seen, now);
+        if record {
+            self.presence.touch_agent(&agent, previous_seen, now);
+        }
         if agent
             .delivery_channels
             .iter()
             .any(|channel| channel.state == board_core::DeliveryChannelState::Degraded)
-            && let Some(sender) = self.delivery_nudges.get()
+            && let Some(sender) = self.delivery_nudges.get().filter(|_| record)
         {
             let should_nudge = {
                 let mut identities = self

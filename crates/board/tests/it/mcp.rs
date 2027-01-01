@@ -646,6 +646,9 @@ fn mcp_refuses_a_credential_file_that_names_another_agent() -> Result<()> {
     };
     // After `unauthorized`: the re-read token is carol's.
     refused(&mcp.call("board_whoami", json!({}))?);
+    let carol = &home.ok(None, &["agent", "list"])?["items"][1];
+    assert_eq!(carol["last_seen_at"], Value::Null);
+    assert_eq!(carol["presence"]["state"], "inactive");
     // On a reconnect after the daemon stopped (the call starts it again).
     home.stop();
     refused(&mcp.call("board_whoami", json!({}))?);

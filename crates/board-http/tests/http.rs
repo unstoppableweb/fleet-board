@@ -14908,9 +14908,14 @@ async fn hello_identity_self_rotation_and_last_seen_throttle() -> TestResult {
     let hello = h
         .tcp("/api/v1/hello", &[("Authorization", &h.bearer)])
         .await?;
+    assert_eq!(hello.headers()["x-board-unread"], "0");
     let hello: Value = serde_json::from_slice(&hello.into_body().collect().await?.to_bytes())?;
     assert_eq!(hello["agent"]["name"], "test-agent");
+    let id: AgentId = serde_json::from_value(hello["agent"]["id"].clone())?;
+    let state = || h.board.presence_for(id, Timestamp::now()).unwrap().state;
+    assert!(hello["agent"]["last_seen_at"].is_null() && state() == PresenceState::Inactive);
     let (_, first) = h.rpc(json!({"method":"whoami","params":{}})).await?;
+    assert_eq!(state(), PresenceState::Active);
     let seen = first["result"]["agent"]["last_seen_at"].clone();
     assert!(seen.is_number());
     tokio::time::sleep(Duration::from_millis(5)).await;

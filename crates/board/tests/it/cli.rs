@@ -11836,13 +11836,19 @@ fn token_env_mismatch_and_require_token_env_refuse_wrong_identity() -> Result<()
         .with_identity(&["--json", "agent", "register", "beta"], None, None, 0)?;
     assert!(board.home.path().join("agents/beta.token").is_file());
 
+    let cli = board.cli();
+    cli.with_identity(&["inbox", "send", "alpha", "hi"], Some("beta"), None, 0)?;
     let selection = format!("{}_{}", "bat", "c".repeat(52));
+    let notice = [("BOARD_NOTICE", "1")];
     for args in [&["whoami"][..], &["--json", "whoami"]] {
-        let out = board
-            .cli()
-            .with_identity(args, Some(&selection), Some(&alpha_token), 7)?;
-        assert!(!String::from_utf8_lossy(&out.stderr).contains(&selection));
+        let out = cli.with_identity_env(args, Some(&selection), Some(&alpha_token), 7, &notice)?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains(&selection) && !err.contains("unread"));
     }
+    let out = cli.with_identity(&["--json", "agent", "list"], None, None, 0)?;
+    let alpha = &serde_json::from_slice::<Value>(&out.stdout)?["items"][0];
+    assert_eq!(alpha["last_seen_at"], Value::Null);
+    assert_eq!(alpha["presence"]["state"], "inactive");
 
     let _ = board.cli().with_identity(
         &["--json", "board", "create", "sec"],
