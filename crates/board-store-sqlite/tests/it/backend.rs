@@ -21862,6 +21862,14 @@ async fn compact_pending_reports_true_cause_without_paths() -> TestResult {
     let corrupt = compact_pending(&path, lim).unwrap_err();
     assert!(corrupt.contains("malformed"), "{corrupt}");
     assert!(!corrupt.contains("compact-err.db"), "{corrupt}");
+
+    let no_meta = dir.path().join("no-meta.db");
+    let cur = board_store_sqlite::SCHEMA_VERSION;
+    Connection::open(&no_meta)?.pragma_update(None, "user_version", cur)?;
+    assert_eq!(compact_pending(&no_meta, lim).unwrap_err(), "SQLite error");
+    std::fs::write(&no_meta, b"not a sqlite file")?;
+    let bad = compact_pending(&no_meta, lim).unwrap_err();
+    assert!(bad.contains("file is not a database"), "{bad}");
     Ok(())
 }
 

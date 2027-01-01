@@ -254,12 +254,14 @@ pub fn compact_pending(path: &Path, limit: Duration) -> std::result::Result<bool
         "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
     )
     .map_err(sql)?;
-    let ver: u32 = conn
+    let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sql)?;
-    if ver != CURRENT_SCHEMA_VERSION {
+    if ver != i64::from(CURRENT_SCHEMA_VERSION) {
         return Err(format!("schema {ver} != {CURRENT_SCHEMA_VERSION}"));
     }
+    conn.execute_batch("PRAGMA journal_mode=WAL;")
+        .map_err(sql)?;
     let hooks = crate::CompactionHooks::default();
     match finish_pending_vacuum(&mut conn, path, &hooks, limit).map_err(|e| store_reason(&e))? {
         (_, None) => Ok(true),
@@ -269,9 +271,19 @@ pub fn compact_pending(path: &Path, limit: Duration) -> std::result::Result<bool
 }
 
 fn store_reason(error: &StoreError) -> String {
-    match error {
-        StoreError::Unavailable(s) | StoreError::Internal(s) | StoreError::Invalid(s) => s.clone(),
-        other => other.to_string(),
+    let (StoreError::Unavailable(s) | StoreError::Internal(s)) = error else {
+        return "SQLite error".into();
+    };
+    match s.as_str() {
+        "database disk image is malformed"
+        | "database or disk is full"
+        | "disk I/O error"
+        | "database is locked"
+        | "attempt to write a readonly database"
+        | "unable to open database file"
+        | "file is not a database"
+        | "access permission denied" => s.clone(),
+        _ => "SQLite error".into(),
     }
 }
 
