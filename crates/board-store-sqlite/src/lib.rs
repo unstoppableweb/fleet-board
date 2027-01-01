@@ -48,6 +48,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 /// The schema version this build migrates a database to; migration files
 /// `0001` through this number run in order.
 pub const SCHEMA_VERSION: u32 = db::CURRENT_SCHEMA_VERSION;
+pub use db::compact_pending;
 
 /// The read connections of the pool.
 const READERS: usize = 5;
@@ -757,7 +758,8 @@ impl SqliteStore {
             .map_err(db::error)?;
         db::migrate(&mut connection, path, existing_nonempty)?;
         // After the migration commits and before any reader opens.
-        let vacuum = db::finish_pending_vacuum(&mut connection, path, &compaction)?;
+        let (vacuum, _) =
+            db::finish_pending_vacuum(&mut connection, path, &compaction, db::OPEN_VACUUM_BUDGET)?;
         delivery::recover(&connection)?;
         let store_id = db::store_id(&connection)?;
         let mut readers = Vec::with_capacity(READERS);
@@ -2184,7 +2186,7 @@ impl Compaction {
         let budget = self.hooks.vacuum_budget(db::WRITER_VACUUM_BUDGET);
         let result = db::compact(conn, &self.path, &self.hooks, budget);
         match result {
-            Ok(true) => {
+            Ok(None) => {
                 self.since = None;
                 self.failures = 0;
                 self.hooks.pending.store(false, Ordering::Relaxed);
@@ -2196,7 +2198,7 @@ impl Compaction {
                 truncate.run(conn);
                 self.hooks.runs.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(false) => self.skipped(),
+            Ok(Some(_)) => self.skipped(),
             Err(error) => {
                 tracing::warn!(error = %error, "sqlite.compaction.failed");
                 self.failures = self.failures.saturating_add(1);

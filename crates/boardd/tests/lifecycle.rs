@@ -4654,3 +4654,128 @@ fn boardd_starts_on_postgres_with_a_loopback_gcs() -> TestResult {
     })?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boardd_compact_refuses_live_skips_unmarked_and_survives_mid_kill() -> TestResult {
+    let temp = tempfile::Builder::new()
+        .prefix("fb-cmp-")
+        .tempdir_in("/tmp")?;
+    let home = temp.path();
+    let compact_cmd = |store: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_boardd"));
+        c.args(["--home"])
+            .arg(home)
+            .args(["--store", store, "compact"]);
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    };
+    let (pg_code, pg_out, _) = finished(compact_cmd("postgres")).await?;
+    assert_eq!(
+        (pg_code, pg_out.trim()),
+        (Some(0), "nothing to do: PostgreSQL store")
+    );
+    let (code, _, err) = finished(compact_cmd("sqlite")).await?;
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.starts_with("not done: ") && err.contains("unable to open database file"),
+        "{err}"
+    );
+    assert!(!err.contains(&*home.to_string_lossy()), "{err}");
+
+    let mut live = start(home)?;
+    let info = ready(home, &mut live).await?;
+    for store in ["sqlite", "postgres"] {
+        let (code, _, err) = finished(compact_cmd(store)).await?;
+        assert_eq!(code, Some(3), "{store}: {err}");
+        assert!(err.contains("already running"), "{store}: {err}");
+    }
+
+    let reg = rpc(
+        &info.socket,
+        json!({"method":"register_agent","params":{"name":"cmp"}}),
+    )
+    .await?;
+    let tok = reg["result"]["token"].as_str().ok_or("token")?.to_owned();
+    rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+    assert_eq!(live.wait().await?.code(), Some(0));
+
+    let db = home.join("board.db");
+    let before = std::fs::read(&db)?;
+    let (code, out, _) = finished(compact_cmd("sqlite")).await?;
+    assert_eq!((code, out.trim()), (Some(0), "done"));
+    assert_eq!(std::fs::read(&db)?, before, "unmarked DB unchanged");
+
+    let mut older = before.clone();
+    let cur = board_store_sqlite::SCHEMA_VERSION;
+    older[60..64].copy_from_slice(&(cur - 1).to_be_bytes());
+    std::fs::write(&db, &older)?;
+    let (code, _, err) = finished(compact_cmd("sqlite")).await?;
+    let want = format!("not done: schema {} != {cur}", cur - 1);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains(&want), "{err}");
+    assert_eq!(&std::fs::read(&db)?[60..64], &(cur - 1).to_be_bytes());
+    std::fs::write(&db, &before)?;
+
+    let mut live = start(home)?;
+    let info = ready(home, &mut live).await?;
+    let send = |body: Value| {
+        let (sock, tok) = (info.socket.clone(), tok.clone());
+        async move {
+            as_agent(
+                &sock,
+                &tok,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rpc")
+                    .header("Content-Type", "application/json"),
+                serde_json::to_vec(&body)?,
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        send(json!({"method":"create_board","params":{"slug":"cmp"}})).await?["ok"],
+        true
+    );
+    let big = "x".repeat(60_000);
+    let mut last_id = Value::Null;
+    for i in 0..300 {
+        let r = send(json!({"method":"create_item","params":{"board":"cmp","kind":"task","title":format!("t{i}"),"description":big}})).await?;
+        assert_eq!(r["ok"], true, "{r}");
+        last_id = r["result"]["item"]["id"].clone();
+    }
+    assert_eq!(
+        send(json!({"method":"delete_item","params":{"item":last_id}})).await?["ok"],
+        true
+    );
+    rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+    assert_eq!(live.wait().await?.code(), Some(0));
+    let has_marker = || -> std::io::Result<bool> {
+        Ok(std::fs::read(&db)?
+            .windows(14)
+            .any(|w| w == b"vacuum_pending"))
+    };
+    assert!(has_marker()?, "marker written before kill test");
+
+    let mut victim = compact_cmd("sqlite").kill_on_drop(true).spawn()?;
+    let wal = home.join("board.db-wal");
+    let wal_len = || std::fs::metadata(&wal).map_or(0, |m| m.len());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while wal_len() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(wal_len() > 0, "no WAL write before kill");
+    victim.kill().await?;
+    let killed = victim.wait().await?;
+    assert!(!killed.success(), "process killed before completion");
+    assert!(has_marker()?, "marker survives mid-vacuum kill");
+
+    let mut next = start(home)?;
+    let info = ready(home, &mut next).await?;
+    assert!(!has_marker()?, "next start clears marker cleanly");
+    rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+    assert_eq!(next.wait().await?.code(), Some(0));
+    Ok(())
+}
