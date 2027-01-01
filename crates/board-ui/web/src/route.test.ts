@@ -51,11 +51,11 @@ describe("routes", () => {
     }
   });
 
-  it("normalizes search values before writing them into the hash", () => {
+  it("normalizes search values in the hash", () => {
     vi.stubGlobal("location", { origin: "http://127.0.0.1:4567", port: "4567", protocol: "http:" });
     try {
       const sample = "opaque_route_sample_123456";
-      const token = `bat_${"e6".repeat(26)}`;
+      const prefixed = `bat_${"e6".repeat(26)}`;
       expect(withQuery("#/b/web", "login")).toBe("#/b/web?q=login");
       expect(withQuery("#/b/web", "   ")).toBe("#/b/web");
       expect(decodeURIComponent(withQuery("#/b/web", "a=b"))).toBe("#/b/web?q=a=b");
@@ -63,7 +63,7 @@ describe("routes", () => {
       expect(decodeURIComponent(withQuery("#/b/web", `/?token=${sample}`))).toBe("#/b/web?q=/?token=…");
       expect(hashQuery(withQuery("#/b/web", `/?token=${sample}`))).toBe("/?token=…");
       expect(decodeURIComponent(withQuery("#/b/web", `http://127.0.0.1:4567/#token=${sample}`))).toBe("#/b/web?q=http://127.0.0.1:4567/#token=…");
-      expect(decodeURIComponent(withQuery("#/b/web", token))).toBe("#/b/web?q=bat_…");
+      expect(decodeURIComponent(withQuery("#/b/web", prefixed))).toBe("#/b/web?q=bat_…");
     } finally {
       vi.unstubAllGlobals();
     }
