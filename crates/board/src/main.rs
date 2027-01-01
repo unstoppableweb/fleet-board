@@ -5,9 +5,6 @@ macro_rules! print {
 macro_rules! println {
     ($($a:tt)*) => { crate::write_stdio(false, format_args!("{}\n", format_args!($($a)*))) };
 }
-macro_rules! eprint {
-    ($($a:tt)*) => { crate::write_stdio(true, format_args!($($a)*)) };
-}
 macro_rules! eprintln {
     ($($a:tt)*) => { crate::write_stdio(true, format_args!("{}\n", format_args!($($a)*))) };
 }

@@ -13566,5 +13566,23 @@ fn closed_stdout_exits_without_panicking_and_preserves_exit_codes() -> Result<()
         .stderr(Stdio::from(writer))
         .status()?;
     assert_eq!(status.code(), Some(5));
+    let pty = "import os,pty,subprocess,sys;m,s=pty.openpty();os.write(m,b'y\\n');\
+               r,w=os.pipe();os.close(r);\
+               p=subprocess.run(sys.argv[1:],stdin=s,stdout=subprocess.PIPE,stderr=w);\
+               os.close(w);os.close(m);os.close(s);sys.exit(p.returncode)";
+    let mut prompt = Command::new("python3");
+    for (k, v) in board.cli().command().get_envs() {
+        match v {
+            Some(v) => prompt.env(k, v),
+            None => prompt.env_remove(k),
+        };
+    }
+    let out = prompt
+        .args(["-c", pty, env!("CARGO_BIN_EXE_board")])
+        .args("agent register --admin p1 --deliver fleet:s1".split(' '))
+        .output()?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    board.output(&["agent", "show", "p1"], 5)?;
     Ok(())
 }
