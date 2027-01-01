@@ -21802,40 +21802,66 @@ async fn a_checkpoint_error_after_the_marker_at_open_defers_the_truncate() -> Te
 /// once `VACUUM` and WAL truncation finish.
 #[tokio::test(flavor = "multi_thread")]
 async fn compact_pending_respects_schema_marker_and_budget() -> TestResult {
-    use std::time::Duration;
+    use board_store_sqlite::compact_pending;
+    let lim = std::time::Duration::from_secs(60);
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("compact-cmd.db");
     marked_store_file(&path).await?;
     let ver: u32 =
         Connection::open(&path)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
     Connection::open(&path)?.pragma_update(None, "user_version", ver - 1)?;
-    assert!(board_store_sqlite::compact_pending(&path, Duration::from_secs(60)).is_err());
+    assert!(compact_pending(&path, lim).is_err());
     let after: u32 =
         Connection::open(&path)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
     assert_eq!(after, ver - 1, "never migrates");
     Connection::open(&path)?.pragma_update(None, "user_version", ver)?;
 
     Connection::open(&path)?.execute("DELETE FROM meta WHERE key='vacuum_pending'", [])?;
-    assert!(board_store_sqlite::compact_pending(
-        &path,
-        Duration::from_secs(60)
-    )?);
+    assert!(compact_pending(&path, lim)?);
     assert!(free_pages(&path)? > 0, "unmarked store unchanged");
 
     Connection::open(&path)?.execute(
         "INSERT INTO meta(key,value) VALUES('vacuum_pending','delete')",
         [],
     )?;
-    assert!(!board_store_sqlite::compact_pending(&path, Duration::ZERO)?);
+    assert!(!compact_pending(&path, std::time::Duration::ZERO)?);
     assert!(vacuum_marker(&path)?, "budget stop keeps marker");
     assert!(free_pages(&path)? > 0);
 
-    assert!(board_store_sqlite::compact_pending(
-        &path,
-        Duration::from_secs(60)
-    )?);
+    assert!(compact_pending(&path, lim)?);
     assert!(!vacuum_marker(&path)?, "done clears marker");
     assert_eq!(free_pages(&path)?, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_pending_reports_true_cause_without_paths() -> TestResult {
+    use board_store_sqlite::compact_pending;
+    let lim = std::time::Duration::from_secs(60);
+    let dir = tempfile::tempdir()?;
+    let err = compact_pending(&dir.path().join("missing.db"), lim).unwrap_err();
+    assert!(err.contains("unable to open database file"), "{err}");
+    assert!(!err.contains("missing.db"), "{err}");
+
+    let path = dir.path().join("compact-err.db");
+    marked_store_file(&path).await?;
+    let reader = Connection::open(&path)?;
+    reader.execute_batch("BEGIN; SELECT count(*) FROM meta;")?;
+    assert_eq!(compact_pending(&path, lim).unwrap_err(), "WAL busy");
+    drop(reader);
+
+    let c = Connection::open(&path)?;
+    let sql = "SELECT rootpage FROM sqlite_master WHERE name='kept'";
+    let root: u32 = c.query_row(sql, [], |r| r.get(0))?;
+    let page: u32 = c.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    drop(c);
+    let mut bytes = std::fs::read(&path)?;
+    let off = usize::try_from((root - 1) * page)?;
+    bytes[off..off + 16].fill(0xFF);
+    std::fs::write(&path, &bytes)?;
+    let corrupt = compact_pending(&path, lim).unwrap_err();
+    assert!(corrupt.contains("malformed"), "{corrupt}");
+    assert!(!corrupt.contains("compact-err.db"), "{corrupt}");
     Ok(())
 }
 

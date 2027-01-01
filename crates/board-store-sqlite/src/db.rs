@@ -166,8 +166,6 @@ pub(crate) enum PendingVacuum {
     /// The vacuum did not run (a pending or failed truncate, low disk or an
     /// unknown size): the marker waits for the writer's next compaction.
     Compaction,
-    /// Free disk was too low or a size probe failed.
-    LowDisk,
     /// The vacuum failed or used up its time budget: the marker waits for
     /// the writer's next compaction, after the back-off of one failure.
     Failed,
@@ -213,68 +211,73 @@ pub(crate) fn finish_pending_vacuum(
     path: &Path,
     hooks: &crate::CompactionHooks,
     budget: Duration,
-) -> Result<PendingVacuum> {
+) -> Result<(PendingVacuum, Option<String>)> {
     if !vacuum_pending(conn)? {
-        return Ok(PendingVacuum::None);
+        return Ok((PendingVacuum::None, None));
     }
-    if !open_truncate(conn, hooks, crate::OPEN_TRUNCATE_FIRST) {
+    if let Some(why) = open_truncate(conn, hooks, crate::OPEN_TRUNCATE_FIRST) {
         tracing::warn!("sqlite.vacuum.wal_busy: the writer compacts after its truncate");
-        return Ok(PendingVacuum::Compaction);
+        return Ok((PendingVacuum::Compaction, Some(why)));
     }
     match compact(conn, path, hooks, hooks.vacuum_budget(budget)) {
-        Ok(true) => {}
-        Ok(false) => return Ok(PendingVacuum::LowDisk),
+        Ok(None) => {}
+        Ok(Some(why)) => return Ok((PendingVacuum::Compaction, Some(why))),
         Err(error) => {
             tracing::warn!(error = %error, "sqlite.compaction.failed");
-            return Ok(PendingVacuum::Failed);
+            return Ok((PendingVacuum::Failed, Some(store_reason(&error))));
         }
     }
-    if !checkpoint_done(truncate_wal_now(conn)) {
+    if let Some(why) = checkpoint_done(truncate_wal_now(conn)) {
         tracing::warn!("sqlite.vacuum.wal_busy: the writer retries the truncate");
-        return Ok(PendingVacuum::Truncate);
+        return Ok((PendingVacuum::Truncate, Some(why)));
     }
     // The truncate after the marker removal: when it does not finish (a
     // reader came back, or an error), the writer's own truncate takes it.
     clear_vacuum_marker(conn)?;
     Ok(
-        if open_truncate(conn, hooks, crate::OPEN_TRUNCATE_AFTER_MARKER) {
-            PendingVacuum::None
-        } else {
-            PendingVacuum::Truncate
+        match open_truncate(conn, hooks, crate::OPEN_TRUNCATE_AFTER_MARKER) {
+            None => (PendingVacuum::None, None),
+            Some(why) => (PendingVacuum::Truncate, (why != "WAL busy").then_some(why)),
         },
     )
 }
 
 /// One-shot compaction for a stopped SQLite store; never migrates.
 pub fn compact_pending(path: &Path, limit: Duration) -> std::result::Result<bool, String> {
-    let s = |e: rusqlite::Error| e.to_string();
+    let sql = |e: rusqlite::Error| {
+        e.sqlite_error()
+            .map_or_else(|| "SQLite error".into(), ToString::to_string)
+    };
     let mut conn =
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(s)?;
-    conn.execute_batch("PRAGMA busy_timeout=5000;").map_err(s)?;
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(sql)?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
+    )
+    .map_err(sql)?;
     let ver: u32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(s)?;
+        .map_err(sql)?;
     if ver != CURRENT_SCHEMA_VERSION {
         return Err(format!("schema {ver} != {CURRENT_SCHEMA_VERSION}"));
     }
-    if !vacuum_pending(&conn).map_err(|e| e.to_string())? {
-        return Ok(true);
-    }
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
-        .map_err(s)?;
     let hooks = crate::CompactionHooks::default();
-    match finish_pending_vacuum(&mut conn, path, &hooks, limit).map_err(|e| e.to_string())? {
-        PendingVacuum::None => Ok(true),
-        PendingVacuum::Failed if hooks.budget_stops.load(Relaxed) > 0 => Ok(false),
-        PendingVacuum::LowDisk => Err("too little free disk".into()),
-        PendingVacuum::Compaction | PendingVacuum::Truncate => Err("WAL busy".into()),
-        PendingVacuum::Failed => Err("VACUUM failed".into()),
+    match finish_pending_vacuum(&mut conn, path, &hooks, limit).map_err(|e| store_reason(&e))? {
+        (_, None) => Ok(true),
+        (PendingVacuum::Failed, _) if hooks.budget_stops.load(Relaxed) > 0 => Ok(false),
+        (_, Some(why)) => Err(why),
     }
 }
 
-/// One truncate at open; whether it finished (see [`checkpoint_done`]).
+fn store_reason(error: &StoreError) -> String {
+    match error {
+        StoreError::Unavailable(s) | StoreError::Internal(s) | StoreError::Invalid(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// One truncate at open; `None` when it finished, else its reason.
 /// `at` names it for a test's one-time fault.
-fn open_truncate(conn: &Connection, hooks: &crate::CompactionHooks, at: u8) -> bool {
+fn open_truncate(conn: &Connection, hooks: &crate::CompactionHooks, at: u8) -> Option<String> {
     checkpoint_done(if hooks.open_checkpoint_fault(at) {
         Err(StoreError::Unavailable("test fault: checkpoint I/O".into()))
     } else {
@@ -282,13 +285,16 @@ fn open_truncate(conn: &Connection, hooks: &crate::CompactionHooks, at: u8) -> b
     })
 }
 
-/// Whether a truncate at open finished. A checkpoint error does not stop the
-/// open: like a busy WAL, it leaves the truncate to the writer.
-fn checkpoint_done(result: Result<bool>) -> bool {
-    result.unwrap_or_else(|error| {
-        tracing::warn!(error = %error, "sqlite.wal_checkpoint.failed");
-        false
-    })
+/// Whether a truncate at open finished (`None`), else its reason.
+fn checkpoint_done(result: Result<bool>) -> Option<String> {
+    match result {
+        Ok(true) => None,
+        Ok(false) => Some("WAL busy".into()),
+        Err(error) => {
+            tracing::warn!(error = %error, "sqlite.wal_checkpoint.failed");
+            Some(store_reason(&error))
+        }
+    }
 }
 
 /// Whether `meta` holds the vacuum marker.
@@ -323,7 +329,7 @@ pub(crate) fn compact(
     path: &Path,
     hooks: &crate::CompactionHooks,
     budget: std::time::Duration,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let size: u64 = conn
         .query_row(
             "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
@@ -347,7 +353,7 @@ pub(crate) fn compact(
                 "sqlite.compaction.wal_size_unknown: the marker stays and a later idle \
                  pass tries again"
             );
-            return Ok(false);
+            return Ok(Some(format!("WAL size unknown: {}", error.kind())));
         }
     };
     let needed = size.saturating_mul(2).saturating_add(wal);
@@ -365,7 +371,7 @@ pub(crate) fn compact(
                 "sqlite.compaction.free_disk_unknown: the marker stays and a later idle \
                  pass tries again"
             );
-            return Ok(false);
+            return Ok(Some(format!("free disk unknown: {error}")));
         }
     };
     if free < needed {
@@ -376,10 +382,10 @@ pub(crate) fn compact(
             "sqlite.compaction.low_disk: free disk is less than twice the database \
              plus the WAL; the marker stays and a later idle pass tries again"
         );
-        return Ok(false);
+        return Ok(Some("too little free disk".into()));
     }
     vacuum_within(conn, hooks, budget, size)?;
-    Ok(true)
+    Ok(None)
 }
 
 /// Unfinished `VACUUM` attempts in a row (budget stops or other errors)

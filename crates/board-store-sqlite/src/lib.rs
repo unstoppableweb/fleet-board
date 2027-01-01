@@ -758,7 +758,7 @@ impl SqliteStore {
             .map_err(db::error)?;
         db::migrate(&mut connection, path, existing_nonempty)?;
         // After the migration commits and before any reader opens.
-        let vacuum =
+        let (vacuum, _) =
             db::finish_pending_vacuum(&mut connection, path, &compaction, db::OPEN_VACUUM_BUDGET)?;
         delivery::recover(&connection)?;
         let store_id = db::store_id(&connection)?;
@@ -800,7 +800,7 @@ impl SqliteStore {
         };
         if matches!(
             vacuum,
-            db::PendingVacuum::Compaction | db::PendingVacuum::LowDisk | db::PendingVacuum::Failed
+            db::PendingVacuum::Compaction | db::PendingVacuum::Failed
         ) {
             writer_compaction.mark();
         }
@@ -2186,7 +2186,7 @@ impl Compaction {
         let budget = self.hooks.vacuum_budget(db::WRITER_VACUUM_BUDGET);
         let result = db::compact(conn, &self.path, &self.hooks, budget);
         match result {
-            Ok(true) => {
+            Ok(None) => {
                 self.since = None;
                 self.failures = 0;
                 self.hooks.pending.store(false, Ordering::Relaxed);
@@ -2198,7 +2198,7 @@ impl Compaction {
                 truncate.run(conn);
                 self.hooks.runs.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(false) => self.skipped(),
+            Ok(Some(_)) => self.skipped(),
             Err(error) => {
                 tracing::warn!(error = %error, "sqlite.compaction.failed");
                 self.failures = self.failures.saturating_add(1);

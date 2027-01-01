@@ -4676,12 +4676,21 @@ async fn boardd_compact_refuses_live_skips_unmarked_and_survives_mid_kill() -> T
         (pg_code, pg_out.trim()),
         (Some(0), "nothing to do: PostgreSQL store")
     );
+    let (code, _, err) = finished(compact_cmd("sqlite")).await?;
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.starts_with("not done: ") && err.contains("unable to open database file"),
+        "{err}"
+    );
+    assert!(!err.contains(&*home.to_string_lossy()), "{err}");
 
     let mut live = start(home)?;
     let info = ready(home, &mut live).await?;
-    let (code, _, stderr) = finished(compact_cmd("sqlite")).await?;
-    assert_eq!(code, Some(3), "refuses beside live daemon: {stderr}");
-    assert!(stderr.contains("already running"), "{stderr}");
+    for store in ["sqlite", "postgres"] {
+        let (code, _, err) = finished(compact_cmd(store)).await?;
+        assert_eq!(code, Some(3), "{store}: {err}");
+        assert!(err.contains("already running"), "{store}: {err}");
+    }
 
     let reg = rpc(
         &info.socket,
@@ -4697,6 +4706,17 @@ async fn boardd_compact_refuses_live_skips_unmarked_and_survives_mid_kill() -> T
     let (code, out, _) = finished(compact_cmd("sqlite")).await?;
     assert_eq!((code, out.trim()), (Some(0), "done"));
     assert_eq!(std::fs::read(&db)?, before, "unmarked DB unchanged");
+
+    let mut older = before.clone();
+    let cur = board_store_sqlite::SCHEMA_VERSION;
+    older[60..64].copy_from_slice(&(cur - 1).to_be_bytes());
+    std::fs::write(&db, &older)?;
+    let (code, _, err) = finished(compact_cmd("sqlite")).await?;
+    let want = format!("not done: schema {} != {cur}", cur - 1);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains(&want), "{err}");
+    assert_eq!(&std::fs::read(&db)?[60..64], &(cur - 1).to_be_bytes());
+    std::fs::write(&db, &before)?;
 
     let mut live = start(home)?;
     let info = ready(home, &mut live).await?;
