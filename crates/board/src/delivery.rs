@@ -141,8 +141,10 @@ fn confirm_interactive(channels: &[DeliveryChannelRegistration], clear: bool) ->
 }
 
 fn approve(description: &str) -> Result<()> {
-    eprint!("{description}\nApprove? [y/N] ");
-    std::io::stderr().flush()?;
+    let mut stderr = std::io::stderr().lock();
+    write!(stderr, "{description}\nApprove? [y/N] ")?;
+    stderr.flush()?;
+    drop(stderr);
     let mut response = String::new();
     std::io::stdin().read_line(&mut response)?;
     if !matches!(response.trim(), "y" | "Y" | "yes" | "YES") {

@@ -434,7 +434,7 @@ async fn watch(
                         if lines { println!("{line} — {}", frame(&sender_name(client, message.sender, &mut senders).await)); }
                         else { println!("{line}"); }
                     } else if !lines { println!("{} {}", event.seq.0, output::safe_text(&event.kind)); }
-                    std::io::Write::flush(&mut std::io::stdout())?;
+                    if crate::check_stdout(std::io::Write::flush(&mut std::io::stdout()))? { return Ok(0); }
                 }
                 Some(Ok(ClientInboxEvent::Reset { cursor })) => eprintln!("board: inbox: reset at {cursor}; re-listing inbox"),
                 Some(Ok(

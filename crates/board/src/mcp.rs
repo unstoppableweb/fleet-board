@@ -99,13 +99,7 @@ pub(crate) fn config(
             )
         }
     };
-    #[expect(
-        clippy::print_stdout,
-        reason = "the configuration is the command's output"
-    )]
-    {
-        println!("{text}");
-    }
+    println!("{text}");
     Ok(0)
 }
 

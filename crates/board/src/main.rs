@@ -1,5 +1,13 @@
 //! `board`: the fleet-board CLI for agents and scripts (ARCHITECTURE §8.1).
-#![allow(clippy::print_stdout, reason = "stdout is the CLI's requested output")]
+macro_rules! print {
+    ($($a:tt)*) => { crate::write_stdio(false, format_args!($($a)*)) };
+}
+macro_rules! println {
+    ($($a:tt)*) => { crate::write_stdio(false, format_args!("{}\n", format_args!($($a)*))) };
+}
+macro_rules! eprintln {
+    ($($a:tt)*) => { crate::write_stdio(true, format_args!("{}\n", format_args!($($a)*))) };
+}
 
 mod answer;
 mod args;
@@ -19,6 +27,7 @@ mod wiki;
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -81,6 +90,29 @@ use args::{
 
 const UNKNOWN_OUTCOME_MESSAGE: &str = "The request timed out. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.";
 const LOST_RESPONSE_MESSAGE: &str = "The connection closed after the request was sent. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.";
+
+static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
+
+fn check_stdout<T>(result: std::io::Result<T>) -> std::io::Result<bool> {
+    if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe) {
+        STDOUT_CLOSED.store(true, Ordering::Relaxed);
+        return Ok(true);
+    }
+    result.map(|_| STDOUT_CLOSED.load(Ordering::Relaxed))
+}
+
+fn write_stdio(stderr: bool, args: std::fmt::Arguments<'_>) {
+    if stderr {
+        if let Err(e) = std::io::stderr().lock().write_fmt(args)
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("failed printing to stderr: {e}");
+        }
+    } else if !STDOUT_CLOSED.load(Ordering::Relaxed) {
+        let _ = check_stdout(std::io::stdout().lock().write_fmt(args))
+            .unwrap_or_else(|e| panic!("failed printing to stdout: {e}"));
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
@@ -1017,7 +1049,7 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
                     Some(Ok(ClientEvent::Event(event))) => {
                         if app.json { println!("{}", serde_json::to_string(&event)?); }
                         else if !output::duplicate_subscriber_update(&event) { println!("{}", output::event_line(&event)); }
-                        std::io::Write::flush(&mut std::io::stdout())?;
+                        if check_stdout(std::io::stdout().flush())? { return Ok(0); }
                     }
                     Some(Ok(ClientEvent::Reset { cursor })) => eprintln!("board: watch: reset at {cursor}; refresh snapshots"),
                     Some(Ok(ClientEvent::Presence(_) | ClientEvent::PresenceResync)) => {},
