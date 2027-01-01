@@ -191,8 +191,7 @@ struct HttpState {
     /// per-agent caps shared by both listeners.
     mcp: Option<Arc<mcp::McpLimits>>,
     hosted_streams: HostedStreams,
-    /// Per-agent token bucket for `/api/v1/rpc` on the TCP listener.
-    /// Unix-socket calls are never rate-checked.
+    /// The TCP RPC rate limit and the shared download limits.
     rpc_limits: Arc<rate_limit::RpcLimits>,
     /// A test's hold on the SSE egress queues (`test_support::EgressGate`);
     /// `None` in production.
@@ -2512,6 +2511,15 @@ async fn download_attachment(
     let Some(id) = id else {
         return api_error(ApiError::malformed_request(Some("id")));
     };
+    let agent = identity.0.as_ref().map(|auth| auth.agent.id);
+    let Some(permit) = state
+        .rpc_limits
+        .download_permit(agent, state.board.shutdown_receiver())
+        .await
+    else {
+        let error = ApiError::unavailable("attachment download capacity is unavailable", true);
+        return api_error(error);
+    };
     let actor = identity.actor();
     let store = state.board.store();
     let opening = match state.board.hosted_read_member(&actor) {
@@ -2597,7 +2605,7 @@ async fn download_attachment(
         let gate = state.egress.clone();
         let authentication = identity.0.filter(|_| hosted).map(Arc::new);
         let membership = membership.clone();
-        ReaderStream::new(object.reader).scan((), move |(), chunk| {
+        ReaderStream::new(object.reader).scan(permit, move |_, chunk| {
             let store = Arc::clone(&store);
             let gate = gate.clone();
             let authentication = authentication.clone();
