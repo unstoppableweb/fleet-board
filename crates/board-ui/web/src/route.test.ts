@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { attachmentInHash, boardHash, itemHash, parseRoute, parseUnifiedRoute, routeKey, withAttachment, withQuery } from "./route";
+import { attachmentInHash, boardHash, hashQuery, itemHash, parseRoute, parseUnifiedRoute, routeKey, withAttachment, withQuery } from "./route";
 
 describe("routes", () => {
   it("names a board's task and project views", () => {
@@ -58,7 +58,10 @@ describe("routes", () => {
       const token = `bat_${"e6".repeat(26)}`;
       expect(withQuery("#/b/web", "login")).toBe("#/b/web?q=login");
       expect(withQuery("#/b/web", "   ")).toBe("#/b/web");
+      expect(decodeURIComponent(withQuery("#/b/web", "a=b"))).toBe("#/b/web?q=a=b");
+      expect(hashQuery(withQuery("#/b/web", "a=b"))).toBe("a=b");
       expect(decodeURIComponent(withQuery("#/b/web", `/?token=${sample}`))).toBe("#/b/web?q=/?token=…");
+      expect(hashQuery(withQuery("#/b/web", `/?token=${sample}`))).toBe("/?token=…");
       expect(decodeURIComponent(withQuery("#/b/web", `http://127.0.0.1:4567/#token=${sample}`))).toBe("#/b/web?q=http://127.0.0.1:4567/#token=…");
       expect(decodeURIComponent(withQuery("#/b/web", token))).toBe("#/b/web?q=bat_…");
     } finally {

@@ -574,6 +574,15 @@ test("the token gate G2 to G4: no surface shows a token", async ({ page }) => {
   await expect(noMatches).toContainText(`Search “${state.httpUrl}/#token=…” hides every task.`);
   const absUrl = decodeURIComponent(page.url());
   expect.soft(absUrl.includes(absTok.slice(0, 12)) || absUrl.includes(absTok.slice(-12)), "decoded address absolute access link").toBe(false);
+  await createTask(state, board, "Check a=b");
+  await search.fill("a=b");
+  await expect(page.locator("article.card", { hasText: "Check a=b" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator("article.card", { hasText: "Plain task" })).toHaveCount(0);
+  await expect.poll(() => decodeURIComponent(page.url())).toMatch(/\?q=a=b$/);
+  await page.locator("article.card", { hasText: "Check a=b" }).click();
+  await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+  await page.goBack();
+  await expect.poll(() => decodeURIComponent(page.url())).toMatch(/\?q=a=b$/);
   const attachment = await upload(state, { item: g1Ref, name: "notes.txt", type: "text/plain" }, Buffer.from("notes\n"));
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void ((window as unknown as { __copied?: string }).__copied = text) } });
