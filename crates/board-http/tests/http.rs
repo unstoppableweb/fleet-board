@@ -22723,6 +22723,113 @@ fn download_request(id: &str) -> TestResult<Request<Full<Bytes>>> {
         .body(Full::new(Bytes::new()))?)
 }
 
+#[test]
+fn a_paused_download_leaves_the_blocking_worker_free() -> TestResult {
+    use tower::ServiceExt as _;
+
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let h = Harness::start_with_attachments(256 * 1024).await?;
+            let item = create_item(&h, "download-worker").await?;
+            let comment = add_comment(&h, &item, "file").await?;
+            let bytes = Bytes::from(vec![b'x'; 256 * 1024]);
+            let id = upload_to_comment(&h, &item, &comment, "file.txt", bytes.clone()).await?;
+            let router = board_http::router(Arc::clone(&h.board), board_http::Transport::Unix);
+            let response = router.oneshot(download_request(&id)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body();
+            let first = body.frame().await.ok_or("missing first frame")??;
+            let first = first.into_data().map_err(|_| "missing first bytes")?;
+            assert!(first.len() < bytes.len());
+
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = held.blocking_recv();
+            });
+            tokio::time::timeout(Duration::from_secs(5), running).await??;
+            let mut next = body.frame();
+            assert!(futures::poll!(&mut next).is_pending());
+            release.send(()).map_err(|()| "missing worker")?;
+            worker.await?;
+            let next = next.await.ok_or("missing second frame")??;
+            let next = next.into_data().map_err(|_| "missing second bytes")?;
+            let rest = body.collect().await?.to_bytes();
+            assert_eq!(first.len() + next.len() + rest.len(), bytes.len());
+            h.finish().await
+        })
+}
+
+#[tokio::test]
+async fn download_capacity_limits_each_caller_independently() -> TestResult {
+    use tower::ServiceExt as _;
+
+    let h = Harness::start_with_attachments(1024).await?;
+    let item = create_item(&h, "download-capacity").await?;
+    let comment = add_comment(&h, &item, "file").await?;
+    let id =
+        upload_to_comment(&h, &item, &comment, "file.txt", Bytes::from_static(b"file")).await?;
+    let router = board_http::router(Arc::clone(&h.board), board_http::Transport::Unix);
+    let get = |bearer: Option<&str>| {
+        let mut request = download_request(&id)?;
+        if let Some(bearer) = bearer {
+            request
+                .headers_mut()
+                .insert("Authorization", bearer.parse()?);
+        }
+        TestResult::Ok(router.clone().oneshot(request))
+    };
+    let check_capacity = |response: Response<axum::body::Body>| async move {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let reply: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(reply["error"]["code"], "unavailable");
+        assert_eq!(reply["error"]["retryable"], true);
+        TestResult::Ok(())
+    };
+    let (_, second) = h.fixture_agent("reader-two").await?;
+    let (_, third) = h.fixture_agent("reader-three").await?;
+    let (_, next) = h.fixture_agent("reader-four").await?;
+    let second = format!("Bearer {second}");
+    let third = format!("Bearer {third}");
+    let next = format!("Bearer {next}");
+    let mut bodies = Vec::new();
+    for bearer in [Some(h.bearer.as_str()), Some(&second), Some(&third), None] {
+        for _ in 0..8 {
+            let response = get(bearer)?.await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            bodies.push(response.into_body());
+        }
+    }
+    let deadline = Duration::from_secs(10);
+    let check_wait = async |bearer| {
+        let started = tokio::time::Instant::now();
+        let response = tokio::time::timeout(deadline, get(bearer)?).await??;
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        check_capacity(response).await
+    };
+    tokio::try_join!(check_wait(Some(&h.bearer)), check_wait(None))?;
+
+    let response = tokio::time::timeout(deadline, get(Some(&next))?).await??;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "another caller can download"
+    );
+    assert_eq!(response.into_body().collect().await?.to_bytes(), "file");
+    drop(bodies.swap_remove(0));
+    assert_eq!(get(Some(&h.bearer))?.await?.status(), StatusCode::OK);
+
+    h.board.request_shutdown();
+    check_capacity(tokio::time::timeout(Duration::from_secs(1), get(Some(&next))?).await??).await?;
+    drop(bodies);
+    h.finish().await
+}
+
 /// G3: a download opens its file, then waits at its
 /// credential check while the comment delete removes the attachment and
 /// erases the file. After that await the download checks the attachment row

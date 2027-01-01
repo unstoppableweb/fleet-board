@@ -2305,6 +2305,14 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
 
 - Authorisation is checked when the response starts. A download in progress
   completes even if the token is revoked mid-stream (bounded by the file cap).
+- Each caller has eight download slots across both listeners. All requests
+  without a token on the Unix socket share the local administrator's slots.
+  The response body holds its slot. A paused client holds its own slot and
+  uses no blocking worker between reads. The 60 s write deadline closes a
+  client that stops reading; a slow reader keeps its slot. There is no process total, so
+  paused clients do not take slots from other callers. A request waits up
+  to 5 s for a slot. The deadline or daemon shutdown ends the wait with
+  retryable `unavailable` (HTTP 503).
 - Errors use the JSON error envelope.
 - **Metadata, listing and deletion** are JSON-RPC methods (see "Methods"). The
   manifest's optional `limits` object carries `attachment_max_bytes`,

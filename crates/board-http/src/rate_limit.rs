@@ -1,12 +1,15 @@
-//! Per-agent token-bucket admission for `/api/v1/rpc`.
+//! Admission for RPC calls and attachment downloads.
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
 use board_core::AgentId;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+const MAX_DOWNLOADS_PER_CALLER: usize = 8;
 
 /// Configuration for the per-agent token bucket.
 #[derive(Clone, Copy, Debug)]
@@ -77,11 +80,12 @@ impl Bucket {
     }
 }
 
-/// Per-agent token bucket gating `/api/v1/rpc` on the TCP listener.
+/// Limits shared by the HTTP listeners.
 #[derive(Debug)]
 pub struct RpcLimits {
     config: RpcLimitsConfig,
     buckets: Mutex<HashMap<AgentId, Bucket>>,
+    caller_downloads: Mutex<HashMap<Option<AgentId>, Weak<Semaphore>>>,
 }
 
 impl RpcLimits {
@@ -90,6 +94,35 @@ impl RpcLimits {
         Self {
             config,
             buckets: Mutex::new(HashMap::new()),
+            caller_downloads: Mutex::default(),
+        }
+    }
+
+    /// Waits for a download permit for this caller.
+    pub(crate) async fn download_permit(
+        &self,
+        agent: Option<AgentId>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Option<OwnedSemaphorePermit> {
+        let caller = {
+            let mut callers = self
+                .caller_downloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(caller) = callers.get(&agent).and_then(Weak::upgrade) {
+                caller
+            } else {
+                callers.retain(|_, caller| caller.strong_count() > 0);
+                let caller = Arc::new(Semaphore::new(MAX_DOWNLOADS_PER_CALLER));
+                callers.insert(agent, Arc::downgrade(&caller));
+                caller
+            }
+        };
+        tokio::select! {
+            biased;
+            () = super::wait_shutdown(shutdown) => None,
+            () = tokio::time::sleep(Duration::from_secs(5)) => None,
+            permit = caller.acquire_owned() => permit.ok(),
         }
     }
 
