@@ -3274,6 +3274,43 @@ pub async fn concurrent_event_order_contract(store: Arc<dyn Store>) -> CaseResul
     }
     assert_eq!(logged.keys().copied().collect::<HashSet<_>>(), created);
     assert!(logged.values().all(|count| *count == 1), "{logged:?}");
+
+    let boards: Vec<_> = logged.keys().copied().take(5).collect();
+    let item = make_item(&store, boards[0], None, "filtered-event", 2)
+        .await?
+        .item
+        .id;
+    let all = store
+        .events_after(&start, &EventFilter::default(), 500)
+        .await?;
+    for (boards, item) in [
+        (vec![boards[0]], None),
+        (vec![boards[1], boards[0], boards[1]], None),
+        (boards.clone(), None),
+        (vec![], Some(item)),
+        (vec![boards[0]], Some(item)),
+        (vec![boards[1], boards[2]], Some(item)),
+    ] {
+        let expected: Vec<_> = all
+            .iter()
+            .filter(|event| {
+                (boards.is_empty() || event.board.is_some_and(|id| boards.contains(&id)))
+                    && item.is_none_or(|id| event.item == Some(id))
+            })
+            .take(3)
+            .cloned()
+            .collect();
+        let filter = EventFilter {
+            boards,
+            item,
+            member: None,
+        };
+        assert_eq!(store.events_after(&start, &filter, 3).await?, expected);
+        assert_eq!(
+            store.events_after_budgeted(&start, &filter, 3).await?,
+            expected
+        );
+    }
     Ok(())
 }
 
