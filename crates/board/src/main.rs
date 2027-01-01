@@ -1,9 +1,15 @@
 //! `board`: the fleet-board CLI for agents and scripts (ARCHITECTURE §8.1).
 macro_rules! print {
-    ($($a:tt)*) => { crate::write_stdout(format_args!($($a)*)) };
+    ($($a:tt)*) => { crate::write_stdio(false, format_args!($($a)*)) };
 }
 macro_rules! println {
-    ($($a:tt)*) => { crate::write_stdout(format_args!("{}\n", format_args!($($a)*))) };
+    ($($a:tt)*) => { crate::write_stdio(false, format_args!("{}\n", format_args!($($a)*))) };
+}
+macro_rules! eprint {
+    ($($a:tt)*) => { crate::write_stdio(true, format_args!($($a)*)) };
+}
+macro_rules! eprintln {
+    ($($a:tt)*) => { crate::write_stdio(true, format_args!("{}\n", format_args!($($a)*))) };
 }
 
 mod answer;
@@ -98,8 +104,14 @@ fn check_stdout<T>(result: std::io::Result<T>) -> std::io::Result<bool> {
     result.map(|_| STDOUT_CLOSED.load(Ordering::Relaxed))
 }
 
-fn write_stdout(args: std::fmt::Arguments<'_>) {
-    if !STDOUT_CLOSED.load(Ordering::Relaxed) {
+fn write_stdio(stderr: bool, args: std::fmt::Arguments<'_>) {
+    if stderr {
+        if let Err(e) = std::io::stderr().lock().write_fmt(args)
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("failed printing to stderr: {e}");
+        }
+    } else if !STDOUT_CLOSED.load(Ordering::Relaxed) {
         let _ = check_stdout(std::io::stdout().lock().write_fmt(args))
             .unwrap_or_else(|e| panic!("failed printing to stdout: {e}"));
     }

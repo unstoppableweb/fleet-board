@@ -13558,5 +13558,13 @@ fn closed_stdout_exits_without_panicking_and_preserves_exit_codes() -> Result<()
     }
     let list = board.json(&["task", "list", "-b", "web"])?;
     assert_eq!(list["items"].as_array().map(Vec::len), Some(1));
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let mut cmd = board.cli().command();
+    let status = cmd
+        .args(["task", "show", "web#999"])
+        .stderr(Stdio::from(writer))
+        .status()?;
+    assert_eq!(status.code(), Some(5));
     Ok(())
 }
