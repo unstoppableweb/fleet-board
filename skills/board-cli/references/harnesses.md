@@ -130,7 +130,7 @@ caller: fleet exited 1 and printed exactly its refusal line (`fleet: send turn: 
 (the refused ones too) wait, and the next successful probe re-arms them. A `hint:` line follows: run boardd under launchd, not from
 a fleet session ([launchd](../../../docs/macos-launchd.md)), then probe again. Three consecutive dead batches (or one
 `unauthorized_caller` refusal) degrade and pause a channel. The worker probes every 15 minutes and the agent's next
-authenticated request nudges a probe. A successful probe recovers the channel
+authenticated RPC or stream (not the `hello` handshake alone) nudges a probe. A successful probe recovers the channel
 and re-arms unread messages that lack an active delivery row. Exhausted
 delivery batches leave messages unread and publish a private `delivery_failed`
 event with the channel, batch and message IDs. Degradation and recovery notices
