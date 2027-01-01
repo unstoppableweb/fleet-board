@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, Ordering},
@@ -1203,19 +1204,38 @@ pub(crate) fn events(
     if limit == 0 || limit > 500 {
         return Err(StoreError::Invalid("event limit must be 1 to 500".into()));
     }
+    let (after, limit) = (integer(after)?, i64::from(limit));
+    let item = filter.item.map(|id| id.to_string());
     let boards: Vec<String> = filter.boards.iter().map(ToString::to_string).collect();
-    let rows = c.rows(
-        &format!(
-            "SELECT {EVENT_COLUMNS} FROM @.events WHERE seq>$1 AND (cardinality($2::text[])=0 \
-             OR board_id=ANY($2)) AND ($3::text IS NULL OR item_id=$3) ORDER BY seq LIMIT $4"
-        ),
-        &[
-            &integer(after)?,
-            &boards,
-            &filter.item.map(|item| item.to_string()),
-            &i64::from(limit),
-        ],
-    )?;
+    let mut params: Vec<&(dyn ToSql + Sync)> = vec![&after, &limit];
+    let mut sql = match boards.as_slice() {
+        [board] => {
+            params.push(board);
+            format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE seq>$1 AND board_id=$3")
+        }
+        // Cap the work per board before the global sort. Use this scan for short lists only.
+        [_, _, ..] if boards.len() <= 4 && item.is_none() => {
+            params.push(&boards);
+            format!(
+                "SELECT {EVENT_COLUMNS} FROM \
+                 (SELECT DISTINCT id COLLATE pg_catalog.\"C\" FROM unnest($3::text[]) AS ids(id)) AS boards \
+                 CROSS JOIN LATERAL (SELECT {EVENT_COLUMNS} FROM @.events \
+                 WHERE seq>$1 AND board_id=boards.id ORDER BY seq LIMIT $2) AS e"
+            )
+        }
+        [] => format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE seq>$1"),
+        _ => {
+            params.push(&boards);
+            format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE seq>$1 AND board_id=ANY($3)")
+        }
+    };
+    if let Some(item) = &item {
+        let param = params.len() + 1;
+        params.push(item);
+        write!(sql, " AND item_id=${param}").map_err(invalid)?;
+    }
+    sql.push_str(" ORDER BY seq LIMIT $2");
+    let rows = c.rows(&sql, &params)?;
     let mut events = rows.iter().map(event).collect::<Result<Vec<_>>>()?;
     super::ops::items::hydrate_comment_events(c, &mut events, None)?;
     Ok(events.into_iter().map(Arc::new).collect())
