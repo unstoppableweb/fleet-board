@@ -4707,15 +4707,28 @@ async fn boardd_compact_refuses_live_skips_unmarked_and_survives_mid_kill() -> T
     assert_eq!((code, out.trim()), (Some(0), "done"));
     assert_eq!(std::fs::read(&db)?, before, "unmarked DB unchanged");
 
-    let mut older = before.clone();
+    let mut plain = before.clone();
+    plain[18..20].copy_from_slice(&[1, 1]);
+    std::fs::write(&db, &plain)?;
+    let _ = std::fs::remove_file(home.join("board.db-wal"));
+    let _ = std::fs::remove_file(home.join("board.db-shm"));
+    let (code, out, err) = finished(compact_cmd("sqlite")).await?;
+    assert_eq!((code, out.trim()), (Some(0), "done"), "{err}");
+    assert!(std::fs::read(&db)? == plain, "unmarked non-WAL unchanged");
+    std::fs::write(&db, &before)?;
+
     let cur = board_store_sqlite::SCHEMA_VERSION;
-    older[60..64].copy_from_slice(&(cur - 1).to_be_bytes());
-    std::fs::write(&db, &older)?;
-    let (code, _, err) = finished(compact_cmd("sqlite")).await?;
-    let want = format!("not done: schema {} != {cur}", cur - 1);
-    assert_eq!(code, Some(1), "{err}");
-    assert!(err.contains(&want), "{err}");
-    assert_eq!(&std::fs::read(&db)?[60..64], &(cur - 1).to_be_bytes());
+    for bad in [i32::try_from(cur - 1)?, -1] {
+        let mut alt = before.clone();
+        alt[18..20].copy_from_slice(&[1, 1]);
+        alt[60..64].copy_from_slice(&bad.to_be_bytes());
+        std::fs::write(&db, &alt)?;
+        let (code, _, err) = finished(compact_cmd("sqlite")).await?;
+        let want = format!("not done: schema {bad} != {cur}");
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains(&want), "{err}");
+        assert_eq!(std::fs::read(&db)?, alt, "refused store unchanged");
+    }
     std::fs::write(&db, &before)?;
 
     let mut live = start(home)?;
@@ -4758,6 +4771,17 @@ async fn boardd_compact_refuses_live_skips_unmarked_and_survives_mid_kill() -> T
             .any(|w| w == b"vacuum_pending"))
     };
     assert!(has_marker()?, "marker written before kill test");
+
+    let marked = std::fs::read(&db)?;
+    let mut non_wal = marked.clone();
+    non_wal[18..20].copy_from_slice(&[1, 1]);
+    std::fs::write(&db, &non_wal)?;
+    let _ = std::fs::remove_file(home.join("board.db-wal"));
+    let _ = std::fs::remove_file(home.join("board.db-shm"));
+    let (code, out, err) = finished(compact_cmd("sqlite")).await?;
+    assert_eq!((code, out.trim()), (Some(0), "done"), "{err}");
+    assert!(!has_marker()?, "non-WAL backup compacted");
+    std::fs::write(&db, &marked)?;
 
     let mut victim = compact_cmd("sqlite").kill_on_drop(true).spawn()?;
     let wal = home.join("board.db-wal");
