@@ -417,7 +417,7 @@ fn vacuum_within(
                 stops,
                 unfinished,
                 "sqlite.compaction.over_budget: the VACUUM rebuild stopped at its budget and \
-                 rolled back; the marker stays and a later idle pass tries again"
+                 rolled back; the marker stays"
             );
             if unfinished >= OVER_BUDGET_WARNING_UNFINISHED
                 && !hooks
@@ -432,8 +432,8 @@ fn vacuum_within(
                     stops,
                     "sqlite.compaction.over_budget_repeated: the VACUUM did not finish \
                      several times in a row and stopped at its time budget, so old bytes of deleted text stay in free \
-                     pages; the writer stops trying until the next start, and a VACUUM of the store \
-                     while boardd is stopped removes them"
+                     pages; after three budget stops the writer stops trying until the next start, \
+                     and a VACUUM of the store while boardd is stopped removes them"
                 );
                 hooks.over_budget_warned();
             }

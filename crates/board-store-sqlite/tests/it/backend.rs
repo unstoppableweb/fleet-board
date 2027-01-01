@@ -21586,10 +21586,11 @@ async fn an_open_compaction_over_its_budget_opens_and_backs_off() -> TestResult 
         "the stop at open counts as a failure: the next try waits 60 s"
     );
     compact_now(&store, &path, Duration::from_secs(61)).await?;
+    let counts = board_store_sqlite::test_support::compaction_counts(&store);
     assert_eq!(
-        board_store_sqlite::test_support::compaction_counts(&store).budget_stops,
-        0,
-        "a finished VACUUM resets the count"
+        (counts.unfinished, counts.budget_stops),
+        (0, 0),
+        "a finished VACUUM resets the run"
     );
     assert_eq!(free_pages(&path)?, 0, "the writer compacts later");
     store.close().await?;

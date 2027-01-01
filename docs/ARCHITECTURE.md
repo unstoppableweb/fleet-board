@@ -3757,7 +3757,7 @@ attempts logs one maintenance warning for that run,
 `stops` only; no path, key or text). After three budget stops in a row, the
 writer stops trying until the next start (a finished `VACUUM` resets the
 count); the marker stays and the next start runs it. On a large store the
-deleted bytes go at the next start or update, not at the delete.
+deleted bytes stay until a start finishes the compaction within its time limit.
 A `VACUUM` of the store while `boardd` is stopped removes those bytes.
 
 **The delay rule.** Deleted text is in no byte of `board.db`, `-wal` or
@@ -5844,10 +5844,11 @@ One database file `$BOARD_HOME/board.db`.
 
   The step also refuses while `meta.vacuum_pending` exists. Start the
   daemon again to finish compaction. The store tries when it opens.
-  If it cannot finish then, the writer tries again when idle. The store removes the
-  marker only after `VACUUM` and a verified WAL truncate. Do not remove
-  the marker by hand. Wait for the store to remove it. Then stop the
-  daemon and run the downgrade from the current schema version.
+  If it cannot finish then, the writer tries when idle (stopping after three
+  budget stops until the next start). The store removes the marker only after
+  `VACUUM` and a verified WAL truncate. Do not remove the marker by hand:
+  finish compaction (restart the daemon, or run `VACUUM` while stopped) first.
+  Then stop the daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
   above. To return to the schema-37 binary, run 50 → 49, 49 → 48, 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
