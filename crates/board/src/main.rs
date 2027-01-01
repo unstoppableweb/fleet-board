@@ -262,6 +262,9 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if !suppress_notice
+        && !result
+            .as_ref()
+            .is_err_and(|e| e.downcast_ref::<identity::IdentityMismatch>().is_some())
         && notice_enabled(
             std::env::var("BOARD_NOTICE").ok().as_deref(),
             std::io::stderr().is_terminal(),

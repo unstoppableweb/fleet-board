@@ -220,6 +220,7 @@ impl StdioBackend {
         let client = Client::connect(options)
             .await
             .map_err(|error| api_error(&error))?;
+        check_pinned(&self.agent, self.agent_id, client.welcome().agent.as_ref())?;
         let whoami =
             client
                 .call::<WhoamiMethod>(WhoamiParams {})

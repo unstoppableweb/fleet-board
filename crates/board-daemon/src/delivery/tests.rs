@@ -6127,6 +6127,26 @@ async fn a_channel_change_stops_a_local_probe_without_recording_a_failure() -> T
                 fleet_bin: None,
             },
         );
+        if !recovery {
+            let (tx, mut rx) = mpsc::channel(4);
+            daemon.delivery_nudges.set(tx).unwrap();
+            let req =
+                serde_json::json!({"method":"rotate_agent_token","params":{"agent":agent.id}});
+            let out = daemon
+                .dispatch(
+                    serde_json::from_value(req)?,
+                    &board_core::ActorRef::LocalAdmin,
+                )
+                .await?;
+            let tok = out["token"].as_str().ok_or("token")?;
+            let seen = || daemon.presence_for(agent.id, Timestamp::now());
+            let ro = daemon.authenticate_mode(tok, false).await?;
+            assert!(ro.agent.last_seen_at.is_none() && seen().is_none() && rx.try_recv().is_err());
+            let rw = daemon.authenticate(tok).await?;
+            assert!(rw.agent.last_seen_at.is_some());
+            assert_eq!(seen().unwrap().state, board_core::PresenceState::Active);
+            assert_eq!(rx.try_recv().ok(), Some(agent.id));
+        }
         let epochs = daemon.disables.watch(agent.id, inactive_shutdown());
         let (pause, due, resume) = SendPause::new();
         let seams = process::Seams {
