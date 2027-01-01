@@ -260,8 +260,14 @@ pub fn compact_pending(path: &Path, limit: Duration) -> std::result::Result<bool
     if ver != i64::from(CURRENT_SCHEMA_VERSION) {
         return Err(format!("schema {ver} != {CURRENT_SCHEMA_VERSION}"));
     }
-    conn.execute_batch("PRAGMA journal_mode=WAL;")
-        .map_err(sql)?;
+    if !vacuum_pending(&conn).map_err(|e| store_reason(&e))? {
+        return Ok(true);
+    }
+    let wal = "PRAGMA journal_mode=WAL";
+    let mode: String = conn.query_row(wal, [], |r| r.get(0)).map_err(sql)?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err("WAL mode refused".into());
+    }
     let hooks = crate::CompactionHooks::default();
     match finish_pending_vacuum(&mut conn, path, &hooks, limit).map_err(|e| store_reason(&e))? {
         (_, None) => Ok(true),
@@ -282,7 +288,8 @@ fn store_reason(error: &StoreError) -> String {
         | "attempt to write a readonly database"
         | "unable to open database file"
         | "file is not a database"
-        | "access permission denied" => s.clone(),
+        | "access permission denied"
+        | "out of memory" => s.clone(),
         _ => "SQLite error".into(),
     }
 }

@@ -4707,6 +4707,16 @@ async fn boardd_compact_refuses_live_skips_unmarked_and_survives_mid_kill() -> T
     assert_eq!((code, out.trim()), (Some(0), "done"));
     assert_eq!(std::fs::read(&db)?, before, "unmarked DB unchanged");
 
+    let mut plain = before.clone();
+    plain[18..20].copy_from_slice(&[1, 1]);
+    std::fs::write(&db, &plain)?;
+    let _ = std::fs::remove_file(home.join("board.db-wal"));
+    let _ = std::fs::remove_file(home.join("board.db-shm"));
+    let (code, out, err) = finished(compact_cmd("sqlite")).await?;
+    assert_eq!((code, out.trim()), (Some(0), "done"), "{err}");
+    assert!(std::fs::read(&db)? == plain, "unmarked non-WAL unchanged");
+    std::fs::write(&db, &before)?;
+
     let cur = board_store_sqlite::SCHEMA_VERSION;
     for bad in [i32::try_from(cur - 1)?, -1] {
         let mut alt = before.clone();
