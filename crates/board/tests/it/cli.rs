@@ -13532,3 +13532,31 @@ fn milestone_cli_json_exit_codes_and_guards() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn closed_stdout_exits_without_panicking_and_preserves_exit_codes() -> Result<()> {
+    let board = Board::new()?;
+    let created = board.board()?;
+    let cursor = created["cursor"].as_str().context("cursor")?;
+    let cases: &[(&[&str], i32)] = &[
+        (&["task", "next", "-b", "web", "--json"], 6),
+        (&["task", "create", "-b", "web", "Saved", "--json"], 0),
+        (
+            &["task", "list", "-b", "web", "--limit", "200", "--json"],
+            0,
+        ),
+        (&["watch", "-b", "web", "--json", "--after", cursor], 0),
+    ];
+    for (args, expected) in cases {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let mut cmd = board.cli().command();
+        let out = cmd.args(*args).stdout(Stdio::from(writer)).output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(*expected), "{args:?}: {stderr}");
+        assert!(out.stderr.is_empty(), "{args:?}: {stderr}");
+    }
+    let list = board.json(&["task", "list", "-b", "web"])?;
+    assert_eq!(list["items"].as_array().map(Vec::len), Some(1));
+    Ok(())
+}

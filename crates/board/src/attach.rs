@@ -711,11 +711,11 @@ async fn get(
             if let Err(error) = stage_download(&mut download, &temporary).await {
                 return Err(error_after_temp_cleanup(error, temporary).await);
             }
-            tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+            tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
                 let mut input = temporary.reopen()?;
                 input.seek(SeekFrom::Start(0))?;
                 let mut stdout = std::io::stdout().lock();
-                std::io::copy(&mut input, &mut stdout)
+                crate::check_stdout(std::io::copy(&mut input, &mut stdout))
             })
             .await
             .context("stdout download task")??;

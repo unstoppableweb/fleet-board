@@ -56,7 +56,7 @@ pub(crate) async fn run(app: &App, command: Wiki) -> Result<u8> {
             if app.json {
                 println!("{}", render_json(&page, terminal)?);
             } else {
-                write_markdown(&mut stdout.lock(), &page.markdown, terminal)?;
+                crate::check_stdout(write_markdown(&mut stdout.lock(), &page.markdown, terminal))?;
             }
             return Ok(0);
         }
