@@ -130,7 +130,10 @@ SIGHUP does not stop boardd, before or after ready: boardd logs it and ignores i
 - **Keep it down for maintenance:** unload the agent with
   `launchctl bootout gui/$(id -u)/<label>`, then use `board daemon stop` if a
   daemon still runs. Do not kill boardd: a kill is a crash to launchd, which
-  starts boardd again after 10 s.
+  starts boardd again after 10 s. During an update (after backup, before
+  installing the new binary), the update script may run
+  `boardd --home DIR compact` (60 s budget; no agent runs it by hand on a live
+  store) so deleted bytes go at the next start or update that finishes it.
 - **`already running` (exit 3):** another boardd (for example, one started by
   hand) holds the lock. launchd retries every 10 s and logs `already running`
   each time. When the other boardd exits, the next retry starts the agent's
@@ -187,9 +190,10 @@ session has the session credential.
   itself without them before it does anything else. The pid stays the same.
   The log then has one `daemon.fleet_env_removed` warning with the names
   only, never the values.
-- boardd never passes a `FLEET_*` or `CLAUDE_*` variable to a delivery
-  process. A new exec channel that names one in `env` is refused (exit 64).
-  An older one does not get it, and `board agent show` warns.
+- boardd passes no session `FLEET_*` or `CLAUDE_*` variable to a delivery
+  process (exec deliveries set `FLEET_NO_START=1`). A new exec channel that
+  names one in `env` is refused (exit 64); an older one does not get it, and
+  `board agent show` warns.
 
 When fleetd refuses boardd as an unverified caller, `board agent test-delivery`
 and `board agent show` give the reason `unauthorized_caller` and a hint. Run

@@ -6,12 +6,13 @@ use board_core::{
     SubscriptionRef, TaskId, Timestamp,
 };
 use board_store::{StoreError, WriteCtx};
-use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::Duration,
 };
 
 const BOARD_ALIASES_SCHEMA_VERSION: u32 = 25;
@@ -165,6 +166,8 @@ pub(crate) enum PendingVacuum {
     /// The vacuum did not run (a pending or failed truncate, low disk or an
     /// unknown size): the marker waits for the writer's next compaction.
     Compaction,
+    /// Free disk was too low or a size probe failed.
+    LowDisk,
     /// The vacuum failed or used up its time budget: the marker waits for
     /// the writer's next compaction, after the back-off of one failure.
     Failed,
@@ -209,6 +212,7 @@ pub(crate) fn finish_pending_vacuum(
     conn: &mut Connection,
     path: &Path,
     hooks: &crate::CompactionHooks,
+    budget: Duration,
 ) -> Result<PendingVacuum> {
     if !vacuum_pending(conn)? {
         return Ok(PendingVacuum::None);
@@ -217,9 +221,9 @@ pub(crate) fn finish_pending_vacuum(
         tracing::warn!("sqlite.vacuum.wal_busy: the writer compacts after its truncate");
         return Ok(PendingVacuum::Compaction);
     }
-    match compact(conn, path, hooks, hooks.vacuum_budget(OPEN_VACUUM_BUDGET)) {
+    match compact(conn, path, hooks, hooks.vacuum_budget(budget)) {
         Ok(true) => {}
-        Ok(false) => return Ok(PendingVacuum::Compaction),
+        Ok(false) => return Ok(PendingVacuum::LowDisk),
         Err(error) => {
             tracing::warn!(error = %error, "sqlite.compaction.failed");
             return Ok(PendingVacuum::Failed);
@@ -239,6 +243,33 @@ pub(crate) fn finish_pending_vacuum(
             PendingVacuum::Truncate
         },
     )
+}
+
+/// One-shot compaction for a stopped SQLite store; never migrates.
+pub fn compact_pending(path: &Path, limit: Duration) -> std::result::Result<bool, String> {
+    let s = |e: rusqlite::Error| e.to_string();
+    let mut conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(s)?;
+    conn.execute_batch("PRAGMA busy_timeout=5000;").map_err(s)?;
+    let ver: u32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(s)?;
+    if ver != CURRENT_SCHEMA_VERSION {
+        return Err(format!("schema {ver} != {CURRENT_SCHEMA_VERSION}"));
+    }
+    if !vacuum_pending(&conn).map_err(|e| e.to_string())? {
+        return Ok(true);
+    }
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
+        .map_err(s)?;
+    let hooks = crate::CompactionHooks::default();
+    match finish_pending_vacuum(&mut conn, path, &hooks, limit).map_err(|e| e.to_string())? {
+        PendingVacuum::None => Ok(true),
+        PendingVacuum::Failed if hooks.budget_stops.load(Relaxed) > 0 => Ok(false),
+        PendingVacuum::LowDisk => Err("too little free disk".into()),
+        PendingVacuum::Compaction | PendingVacuum::Truncate => Err("WAL busy".into()),
+        PendingVacuum::Failed => Err("VACUUM failed".into()),
+    }
 }
 
 /// One truncate at open; whether it finished (see [`checkpoint_done`]).

@@ -48,6 +48,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 /// The schema version this build migrates a database to; migration files
 /// `0001` through this number run in order.
 pub const SCHEMA_VERSION: u32 = db::CURRENT_SCHEMA_VERSION;
+pub use db::compact_pending;
 
 /// The read connections of the pool.
 const READERS: usize = 5;
@@ -757,7 +758,8 @@ impl SqliteStore {
             .map_err(db::error)?;
         db::migrate(&mut connection, path, existing_nonempty)?;
         // After the migration commits and before any reader opens.
-        let vacuum = db::finish_pending_vacuum(&mut connection, path, &compaction)?;
+        let vacuum =
+            db::finish_pending_vacuum(&mut connection, path, &compaction, db::OPEN_VACUUM_BUDGET)?;
         delivery::recover(&connection)?;
         let store_id = db::store_id(&connection)?;
         let mut readers = Vec::with_capacity(READERS);
@@ -798,7 +800,7 @@ impl SqliteStore {
         };
         if matches!(
             vacuum,
-            db::PendingVacuum::Compaction | db::PendingVacuum::Failed
+            db::PendingVacuum::Compaction | db::PendingVacuum::LowDisk | db::PendingVacuum::Failed
         ) {
             writer_compaction.mark();
         }

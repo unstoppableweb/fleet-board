@@ -3757,8 +3757,9 @@ attempts logs one maintenance warning for that run,
 `stops` only; no path, key or text). After three budget stops in a row, the
 writer stops trying until the next start (a finished `VACUUM` resets the
 count); the marker stays and the next start runs it. On a large store the
-deleted bytes stay until a start finishes the compaction within its time limit.
-A `VACUUM` of the store while `boardd` is stopped removes those bytes.
+deleted bytes stay until a start or update finishes the compaction within its
+time limit. Update scripts run `boardd compact` (60 s budget, SQLite only,
+never migrates, never by hand on a live store) while `boardd` is stopped.
 
 **The delay rule.** Deleted text is in no byte of `board.db`, `-wal` or
 `-shm` once the compaction after the delete has finished and no reader holds

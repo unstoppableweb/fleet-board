@@ -21797,6 +21797,48 @@ async fn a_checkpoint_error_after_the_marker_at_open_defers_the_truncate() -> Te
     Ok(())
 }
 
+/// Store contract: `compact_pending` never migrates, leaves an unmarked store
+/// untouched, returns `false` when stopped at its budget, and clears the marker
+/// once `VACUUM` and WAL truncation finish.
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_pending_respects_schema_marker_and_budget() -> TestResult {
+    use std::time::Duration;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("compact-cmd.db");
+    marked_store_file(&path).await?;
+    let ver: u32 =
+        Connection::open(&path)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    Connection::open(&path)?.pragma_update(None, "user_version", ver - 1)?;
+    assert!(board_store_sqlite::compact_pending(&path, Duration::from_secs(60)).is_err());
+    let after: u32 =
+        Connection::open(&path)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    assert_eq!(after, ver - 1, "never migrates");
+    Connection::open(&path)?.pragma_update(None, "user_version", ver)?;
+
+    Connection::open(&path)?.execute("DELETE FROM meta WHERE key='vacuum_pending'", [])?;
+    assert!(board_store_sqlite::compact_pending(
+        &path,
+        Duration::from_secs(60)
+    )?);
+    assert!(free_pages(&path)? > 0, "unmarked store unchanged");
+
+    Connection::open(&path)?.execute(
+        "INSERT INTO meta(key,value) VALUES('vacuum_pending','delete')",
+        [],
+    )?;
+    assert!(!board_store_sqlite::compact_pending(&path, Duration::ZERO)?);
+    assert!(vacuum_marker(&path)?, "budget stop keeps marker");
+    assert!(free_pages(&path)? > 0);
+
+    assert!(board_store_sqlite::compact_pending(
+        &path,
+        Duration::from_secs(60)
+    )?);
+    assert!(!vacuum_marker(&path)?, "done clears marker");
+    assert_eq!(free_pages(&path)?, 0);
+    Ok(())
+}
+
 /// A token as `board` issues it, built at run time (no token in the source).
 fn issued_token(seed: usize) -> String {
     let alphabet = b"abcdefghijklmnopqrstuvwxyz234567";

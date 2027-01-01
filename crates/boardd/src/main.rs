@@ -214,6 +214,9 @@ enum Command {
         with no group or other permission bit). The URL is not an \
         argument.")]
     Migrate(database::MigrateArgs),
+    /// Update-script use only: finishes pending SQLite compaction while boardd
+    /// is stopped (60 s budget). No agent runs this by hand on a live store.
+    Compact,
 }
 
 /// Names of the `FLEET_*` and `CLAUDE_*` variables that a re-executed boardd
@@ -336,10 +339,14 @@ async fn serve() -> ExitCode {
             }
         };
     }
-    let result = run(cli).await;
+    let result = if matches!(cli.command, Some(Command::Compact)) {
+        run_compact(cli.home, cli.store)
+    } else {
+        run(cli).await.map(|()| ExitCode::SUCCESS)
+    };
     log_queue::flush(LOG_FLUSH_WAIT);
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error)
             if error
                 .downcast_ref::<RunError>()
@@ -1050,6 +1057,28 @@ fn spawn_heartbeat(
             }
         }
     })
+}
+
+fn run_compact(home: Option<PathBuf>, store: database::StoreArg) -> Result<ExitCode> {
+    use std::io::Write as _;
+    let line = if matches!(store, database::StoreArg::Postgres) {
+        "nothing to do: PostgreSQL store"
+    } else {
+        let home = home
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".fleet-board")))
+            .context("HOME is unset; pass --home DIR")?;
+        let _owner = RunDir::acquire(&home)?;
+        match board_store_sqlite::compact_pending(&home.join("board.db"), Duration::from_secs(60)) {
+            Ok(true) => "done",
+            Ok(false) => "stopped at 60 seconds",
+            Err(reason) => {
+                report(&format!("not done: {reason}"));
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+    };
+    let _ = writeln!(std::io::stdout(), "{line}");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `boardd redact-tokens --count DB`: counts the agent tokens in a database
