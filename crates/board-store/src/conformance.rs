@@ -3280,6 +3280,9 @@ pub async fn concurrent_event_order_contract(store: Arc<dyn Store>) -> CaseResul
         .await?
         .item
         .id;
+    // Both boards of the pair get an event after both creations, so a read
+    // that returns one board after the other is out of order.
+    make_item(&store, boards[1], None, "filtered-event-two", 3).await?;
     let all = store
         .events_after(&start, &EventFilter::default(), 500)
         .await?;
@@ -3290,26 +3293,36 @@ pub async fn concurrent_event_order_contract(store: Arc<dyn Store>) -> CaseResul
         (vec![], Some(item)),
         (vec![boards[0]], Some(item)),
         (vec![boards[1], boards[2]], Some(item)),
+        (vec![boards[0], boards[1]], Some(item)),
     ] {
-        let expected: Vec<_> = all
-            .iter()
-            .filter(|event| {
-                (boards.is_empty() || event.board.is_some_and(|id| boards.contains(&id)))
-                    && item.is_none_or(|id| event.item == Some(id))
-            })
-            .take(3)
-            .cloned()
-            .collect();
-        let filter = EventFilter {
-            boards,
-            item,
-            member: None,
-        };
-        assert_eq!(store.events_after(&start, &filter, 3).await?, expected);
-        assert_eq!(
-            store.events_after_budgeted(&start, &filter, 3).await?,
-            expected
-        );
+        // A small page cuts inside a board; a large one holds every board.
+        for limit_u32 in [3_u32, 500] {
+            let limit = limit_u32 as usize;
+            let expected: Vec<_> = all
+                .iter()
+                .filter(|event| {
+                    (boards.is_empty() || event.board.is_some_and(|id| boards.contains(&id)))
+                        && item.is_none_or(|id| event.item == Some(id))
+                })
+                .take(limit)
+                .cloned()
+                .collect();
+            let filter = EventFilter {
+                boards: boards.clone(),
+                item,
+                member: None,
+            };
+            assert_eq!(
+                store.events_after(&start, &filter, limit_u32).await?,
+                expected
+            );
+            assert_eq!(
+                store
+                    .events_after_budgeted(&start, &filter, limit_u32)
+                    .await?,
+                expected
+            );
+        }
     }
     Ok(())
 }
