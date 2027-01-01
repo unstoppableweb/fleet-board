@@ -1799,7 +1799,9 @@ async fn refuse_adoption(
         restore the marker only if every file is known to belong to this database; \
         otherwise move the blob files and every other entry of the object directory \
         (a file, a folder or a link that is not a blob) out without marking them; \
-        see the restore guide";
+        see the restore guide. \
+        Restore attachments/store_id from the backup copy only if every file in \
+        attachments/ belongs to this database.";
     const REFUSAL: &str = "attachment storage has files but no owner record; see the daemon log and the restore guide";
 
     match prove_owner(pin, store_id).await {

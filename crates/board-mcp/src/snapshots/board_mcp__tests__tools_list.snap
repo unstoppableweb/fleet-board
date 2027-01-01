@@ -6444,7 +6444,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Change a board's name, slug, description, instructions, move policy, estimate scale, icon or color (board admins). Null clears the icon or color. A scale change keeps stored estimates.",
+    "description": "Change a board's name, slug, description, instructions, move policy, estimate scale, icon or color (board admins). Null clears the icon or color. A scale change keeps stored estimates. To replace `instructions`, pass the board `id` in `board` (not the slug) and `if_instructions_version` from the read's `instructions_version`. A slug can move to another board.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `update_board`.",
