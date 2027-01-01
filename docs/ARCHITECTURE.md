@@ -5847,7 +5847,7 @@ One database file `$BOARD_HOME/board.db`.
   If it cannot finish then, the writer tries when idle (stopping after three
   budget stops until the next start). The store removes the marker only after
   `VACUUM` and a verified WAL truncate. Do not remove the marker by hand:
-  finish compaction (restart the daemon, or run `VACUUM` while stopped) first.
+  finish compaction (restart the daemon) first.
   Then stop the daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
