@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { attachmentInHash, boardHash, itemHash, parseRoute, parseUnifiedRoute, routeKey, withAttachment } from "./route";
+import { describe, expect, it, vi } from "vitest";
+import { attachmentInHash, boardHash, itemHash, parseRoute, parseUnifiedRoute, routeKey, withAttachment, withQuery } from "./route";
 
 describe("routes", () => {
   it("names a board's task and project views", () => {
@@ -48,6 +48,21 @@ describe("routes", () => {
     expect(parseWaitingRoute("#/waiting/b/%E0%A4%A/i/7")).toEqual({});
     for (const bad of ["#/waiting/b/web", "#/waiting/b/web/i/0", "#/waiting/b/web/i/x", "#/waiting/i/7", "#/waitingx", "#/b/web", "#/waiting/b/web/a/att_1", "#/waiting/b/web/i/7/a/javascript:alert(1)"]) {
       expect(parseWaitingRoute(bad)).toBeNull();
+    }
+  });
+
+  it("normalizes search values before writing them into the hash", () => {
+    vi.stubGlobal("location", { origin: "http://127.0.0.1:4567", port: "4567", protocol: "http:" });
+    try {
+      const sample = "opaque_route_sample_123456";
+      const token = `bat_${"e6".repeat(26)}`;
+      expect(withQuery("#/b/web", "login")).toBe("#/b/web?q=login");
+      expect(withQuery("#/b/web", "   ")).toBe("#/b/web");
+      expect(decodeURIComponent(withQuery("#/b/web", `/?token=${sample}`))).toBe("#/b/web?q=/?token=…");
+      expect(decodeURIComponent(withQuery("#/b/web", `http://127.0.0.1:4567/#token=${sample}`))).toBe("#/b/web?q=http://127.0.0.1:4567/#token=…");
+      expect(decodeURIComponent(withQuery("#/b/web", token))).toBe("#/b/web?q=bat_…");
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

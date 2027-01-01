@@ -553,19 +553,27 @@ test("the token gate G2 to G4: no surface shows a token", async ({ page }) => {
   expect.soft(await readerFindsOnPage(page, parts), "G3 slug").toEqual(none);
   await page.goto(`${boardUrl(state, board)}?q=${encodeURIComponent(gateForm("G3", body))}`);
   await expect(page.locator('[role="searchbox"]').first()).toBeVisible({ timeout: 15_000 });
+  const noMatches = page.getByTestId("no-matches");
+  await expect(noMatches).toBeVisible({ timeout: 15_000 });
   expect.soft(await readerFindsOnPage(page, parts), "G3 query").toEqual(none);
-  // A relative access link typed into search leaves no token part in the no-matches banner.
+  // Access links typed into search leave no value in the banner or decoded address.
   await expect(page.getByTestId("new-item")).toBeVisible({ timeout: 15_000 });
   const relTok = "opaque_no_matches_token_9876543210";
   const relInput = `/?token=${relTok}`;
   const search = page.getByTestId("board-search");
   await search.fill(relInput);
   await expect(search).toHaveValue(relInput);
-  const noMatches = page.getByTestId("no-matches");
   await expect(noMatches).toBeVisible({ timeout: 15_000 });
   await expect(noMatches).toContainText("Search “/?token=…” hides every task.");
   const bannerText = (await noMatches.textContent()) ?? "";
   expect.soft(bannerText.includes(relTok.slice(0, 12)) || bannerText.includes(relTok.slice(-12)), "no-matches relative access link").toBe(false);
+  const relUrl = decodeURIComponent(page.url());
+  expect.soft(relUrl.includes(relTok.slice(0, 12)) || relUrl.includes(relTok.slice(-12)), "decoded address relative access link").toBe(false);
+  const absTok = "opaque_abs_search_token_9876543210";
+  await search.fill(`${state.httpUrl}/#token=${absTok}`);
+  await expect(noMatches).toContainText(`Search “${state.httpUrl}/#token=…” hides every task.`);
+  const absUrl = decodeURIComponent(page.url());
+  expect.soft(absUrl.includes(absTok.slice(0, 12)) || absUrl.includes(absTok.slice(-12)), "decoded address absolute access link").toBe(false);
   const attachment = await upload(state, { item: g1Ref, name: "notes.txt", type: "text/plain" }, Buffer.from("notes\n"));
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void ((window as unknown as { __copied?: string }).__copied = text) } });
