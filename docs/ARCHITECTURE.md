@@ -2308,7 +2308,8 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
 - Each caller has eight download slots across both listeners. All requests
   without a token on the Unix socket share the local administrator's slots.
   The response body holds its slot. A paused client holds its own slot and
-  uses no blocking worker between reads. There is no process total, so
+  uses no blocking worker between reads. The 60 s write deadline closes a
+  client that stops reading; a slow reader keeps its slot. There is no process total, so
   paused clients do not take slots from other callers. A request waits up
   to 5 s for a slot. The deadline or daemon shutdown ends the wait with
   retryable `unavailable` (HTTP 503).
